@@ -213,6 +213,17 @@ impl<'db> SqlEngine<'db> {
     }
 
     pub(crate) fn eval_select_constant_expr(&self, expr: &Expr) -> Result<SqlValue> {
+        self.eval_select_expr(expr, false)
+    }
+
+    // Projection and row filtering are execution paths. Callers that inspect
+    // constants, including cardinality estimates, must not allocate a sequence.
+    pub(crate) fn eval_select_output_expr(&self, expr: &Expr) -> Result<SqlValue> {
+        self.eval_select_expr(expr, true)
+    }
+
+    fn eval_select_expr(&self, expr: &Expr, execute_projection: bool) -> Result<SqlValue> {
+        let eval = |expr: &Expr| self.eval_select_expr(expr, execute_projection);
         if let Expr::Identifier(ident) = expr {
             if ident.value.eq_ignore_ascii_case("current_date") {
                 return Ok(SqlValue::String(unix_now_date_string()));
@@ -272,13 +283,13 @@ impl<'db> SqlEngine<'db> {
                 select_common_pg_type(self.db_ref(), &branch_types, "CASE")?;
                 let operand_value = operand
                     .as_deref()
-                    .map(|operand| self.eval_select_constant_expr(operand))
+                    .map(|operand| eval(operand))
                     .transpose()?;
                 for condition in conditions {
                     let matched = if let Some(operand_value) = &operand_value {
                         simple_case_values_equal(
                             operand_value,
-                            &self.eval_select_constant_expr(&condition.condition)?,
+                            &eval(&condition.condition)?,
                             operand
                                 .as_deref()
                                 .and_then(|expr| self.constant_expr_pg_type(expr))
@@ -286,16 +297,15 @@ impl<'db> SqlEngine<'db> {
                             self.constant_expr_pg_type(&condition.condition).as_deref(),
                         )?
                     } else {
-                        sql_value_truth(self.eval_select_constant_expr(&condition.condition)?)?
-                            .unwrap_or(false)
+                        sql_value_truth(eval(&condition.condition)?)?.unwrap_or(false)
                     };
                     if matched {
-                        return self.eval_select_constant_expr(&condition.result);
+                        return eval(&condition.result);
                     }
                 }
                 else_result
                     .as_deref()
-                    .map(|result| self.eval_select_constant_expr(result))
+                    .map(|result| eval(result))
                     .unwrap_or(Ok(SqlValue::Null))
             }
             Expr::Function(function) => {
@@ -313,7 +323,7 @@ impl<'db> SqlEngine<'db> {
                         .collect::<Vec<_>>();
                     let common_type = select_common_pg_type(self.db_ref(), &types, "COALESCE")?;
                     for argument in arguments.iter() {
-                        let value = self.eval_select_constant_expr(argument)?;
+                        let value = eval(argument)?;
                         if !matches!(value, SqlValue::Null) {
                             return coerce_common_json_value(value, Some(&common_type));
                         }
@@ -354,7 +364,7 @@ impl<'db> SqlEngine<'db> {
                 }
                 let args = arg_exprs
                     .iter()
-                    .map(|arg| self.eval_select_constant_expr(arg))
+                    .map(|arg| eval(arg))
                     .collect::<Result<Vec<_>>>()?;
                 if is_row_constructor(function) {
                     return Ok(anonymous_record_value(args, arg_types));
@@ -377,6 +387,13 @@ impl<'db> SqlEngine<'db> {
                     {
                         return Ok(value);
                     }
+                }
+                if execute_projection
+                    && self.sequence_values.is_some()
+                    && is_sequence_function_name(&name)
+                {
+                    return SqlSession::for_row_routine_call(self)
+                        .eval_sequence_values(&name, &args);
                 }
                 if let Some(value) = self.eval_runtime_function_value(&name, &args)? {
                     return Ok(value);
@@ -461,24 +478,18 @@ impl<'db> SqlEngine<'db> {
                 expr, data_type, ..
             } => {
                 if let Some(source) = regtype_text_cast_source(expr, data_type)? {
-                    let value = self.eval_select_constant_expr(source)?;
+                    let value = eval(source)?;
                     return regtype_text_value(self.db_ref(), value);
                 }
                 if let Some(source) = regclass_text_cast_source(expr, data_type)? {
-                    let value = self.eval_select_constant_expr(source)?;
+                    let value = eval(source)?;
                     return regclass_text_value(self.db_ref(), value);
                 }
-                cast_expr_value_with_db(
-                    self.db_ref(),
-                    self.eval_select_constant_expr(expr)?,
-                    expr,
-                    data_type,
-                    None,
-                )
+                cast_expr_value_with_db(self.db_ref(), eval(expr)?, expr, data_type, None)
             }
             Expr::Position { expr, r#in } => eval_position_typed_value(
-                self.eval_select_constant_expr(expr)?,
-                self.eval_select_constant_expr(r#in)?,
+                eval(expr)?,
+                eval(r#in)?,
                 [
                     self.constant_expr_pg_type(expr).as_deref(),
                     self.constant_expr_pg_type(r#in).as_deref(),
@@ -494,9 +505,9 @@ impl<'db> SqlEngine<'db> {
                 trim_what.as_deref(),
                 expr,
                 trim_characters.as_deref(),
-                |expr| self.eval_select_constant_expr(expr),
+                |expr| eval(expr),
             ),
-            Expr::Nested(expr) => self.eval_select_constant_expr(expr),
+            Expr::Nested(expr) => eval(expr),
             Expr::Array(array) => sql_array_value({
                 let types = array
                     .elem
@@ -507,13 +518,13 @@ impl<'db> SqlEngine<'db> {
                 array
                     .elem
                     .iter()
-                    .map(|expr| self.eval_select_constant_expr(expr))
+                    .map(|expr| eval(expr))
                     .collect::<Result<Vec<_>>>()?
             }),
             Expr::Tuple(exprs) => Ok(anonymous_record_value(
                 exprs
                     .iter()
-                    .map(|expr| self.eval_select_constant_expr(expr))
+                    .map(|expr| eval(expr))
                     .collect::<Result<Vec<_>>>()?,
                 exprs
                     .iter()
@@ -524,7 +535,7 @@ impl<'db> SqlEngine<'db> {
                 root,
                 access_chain,
                 self.constant_expr_pg_type(root).as_deref(),
-                |expr| self.eval_select_constant_expr(expr),
+                |expr| eval(expr),
             ),
             Expr::Exists { subquery, negated } => {
                 let result = self.execute_query(subquery)?;

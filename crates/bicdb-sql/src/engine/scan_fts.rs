@@ -4327,7 +4327,7 @@ impl<'db> SqlEngine<'db> {
         let include_row = !candidates.is_empty()
             && match &select.selection {
                 Some(selection) => {
-                    sql_value_truth(self.eval_select_constant_expr(selection)?)?.unwrap_or(false)
+                    sql_value_truth(self.eval_select_output_expr(selection)?)?.unwrap_or(false)
                 }
                 None => true,
             };
@@ -4340,14 +4340,14 @@ impl<'db> SqlEngine<'db> {
                     columns.push(select_expr_column_name(expr));
                     column_types.push(self.constant_expr_pg_type(expr));
                     if include_row {
-                        row.push(self.eval_select_constant_expr(expr)?);
+                        row.push(self.eval_select_output_expr(expr)?);
                     }
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
                     columns.push(alias.value.clone());
                     column_types.push(self.constant_expr_pg_type(expr));
                     if include_row {
-                        row.push(self.eval_select_constant_expr(expr)?);
+                        row.push(self.eval_select_output_expr(expr)?);
                     }
                 }
                 other => {

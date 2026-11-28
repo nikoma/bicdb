@@ -1492,3 +1492,206 @@ fn xpath_namespace_resolution_is_fallible_and_lazy() {
         .unwrap();
     assert!(no_rows.rows.is_empty());
 }
+
+#[test]
+fn combined_xml_mapping_embeds_the_schema_without_reexecuting_the_query() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute(
+            "CREATE SCHEMA combined_scope;
+         CREATE TABLE combined_scope.items(id int);
+         INSERT INTO combined_scope.items VALUES (42), (NULL);
+         CREATE SEQUENCE combined_scope.seq",
+        )
+        .unwrap();
+
+    let query = session
+        .execute("SELECT query_to_xml_and_xmlschema('SELECT nextval(''combined_scope.seq'') AS n',false,false,'')")
+        .unwrap().rows[0][0].to_cell();
+    assert!(query.starts_with("<table xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:noNamespaceSchemaLocation=\"#\">\n\n<xsd:schema"));
+    assert!(query.contains("</xsd:schema>\n\n<row>\n  <n>1</n>"));
+    assert_eq!(
+        session
+            .execute("SELECT currval('combined_scope.seq')")
+            .unwrap()
+            .rows,
+        [[SqlValue::Int(1)]]
+    );
+
+    let table = session
+        .execute("SELECT table_to_xml_and_xmlschema('combined_scope.items',true,true,'urn:scope')")
+        .unwrap()
+        .rows[0][0]
+        .to_cell();
+    assert!(table.starts_with("<xsd:schema"));
+    assert!(table.contains("</xsd:schema>\n\n<items xmlns:xsi="));
+    assert!(table.contains("<id xsi:nil=\"true\"/>"));
+    assert!(!table.contains("xsi:schemaLocation"));
+
+    let database = session.execute("SELECT current_database()").unwrap().rows[0][0].to_cell();
+    let database_root = format!("<{database} ");
+    for (call, root, kind) in [
+        (
+            "SELECT schema_to_xml_and_xmlschema('combined_scope',true,true,'urn:scope')",
+            "<combined_scope ",
+            "SchemaType.",
+        ),
+        (
+            "SELECT database_to_xml_and_xmlschema(true,true,'urn:scope')",
+            database_root.as_str(),
+            "CatalogType.",
+        ),
+    ] {
+        let xml = session.execute(call).unwrap().rows[0][0].to_cell();
+        assert!(
+            xml.starts_with(root),
+            "{call}: expected XML to begin with {root}"
+        );
+        assert!(xml.contains("xsi:schemaLocation=\"urn:scope #\">\n\n<xsd:schema"));
+        assert!(xml.contains(kind));
+        assert!(xml.contains("<items>\n  <id>42</id>"));
+        assert_eq!(xml.matches("xmlns:xsi=").count(), 1);
+    }
+}
+
+#[test]
+fn xml_schema_names_authored_types_and_preserves_domain_base_modifiers() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute(
+            "CREATE SCHEMA \"dom.zone\";
+         CREATE DOMAIN \"dom.zone\".\"small.num\" AS numeric(6,2) CHECK (VALUE >= 0);
+         CREATE DOMAIN \"dom.zone\".outer_num AS \"dom.zone\".\"small.num\";
+         CREATE TYPE \"dom.zone\".\"x.level\" AS ENUM ('one', 'two');
+         CREATE TABLE \"dom.zone\".details(
+             a \"dom.zone\".\"small.num\",
+             b \"dom.zone\".outer_num,
+             c \"dom.zone\".\"x.level\"
+         );
+         CREATE TABLE public_row(id int)",
+        )
+        .unwrap();
+
+    let query = session
+        .execute(
+            "SELECT query_to_xmlschema(
+           'SELECT NULL::\"dom.zone\".\"small.num\" AS a,
+                   NULL::\"dom.zone\".outer_num AS b,
+                   NULL::\"dom.zone\".\"x.level\" AS c', false, false, '')",
+        )
+        .unwrap()
+        .rows[0][0]
+        .to_cell();
+    let table = session
+        .execute("SELECT table_to_xmlschema('\"dom.zone\".details', false, false, '')")
+        .unwrap()
+        .rows[0][0]
+        .to_cell();
+
+    for schema in [query, table] {
+        assert!(schema.contains(".dom_x002E_zone.small_x002E_num\""));
+        assert!(schema.contains(".dom_x002E_zone.outer_num\""));
+        assert!(schema.contains(".dom_x002E_zone.x_x002E_level\""));
+        assert!(schema.contains("name=\"Domain."));
+        assert!(schema.contains("name=\"UDT."));
+        assert_eq!(
+            schema.matches("restriction base=\"NUMERIC_6_2\"").count(),
+            2
+        );
+        assert_eq!(schema.matches("simpleType name=\"NUMERIC\"").count(), 1);
+        let last_domain = schema.rfind("restriction base=\"NUMERIC_6_2\"").unwrap();
+        assert!(last_domain < schema.find("simpleType name=\"NUMERIC\"").unwrap());
+    }
+    let records = session
+        .execute(
+            "SELECT query_to_xmlschema(
+           'SELECT NULL::\"dom.zone\".details AS d, NULL::public_row AS p',
+           false, true, '')",
+        )
+        .unwrap()
+        .rows[0][0]
+        .to_cell();
+    assert!(records.contains(".dom_x002E_zone.details\""));
+    assert!(records.contains(".public.public_row\""));
+    assert!(!records.contains("pg_catalog.public_row"));
+}
+
+#[test]
+fn xml_query_mapping_uses_session_sequence_values_only_during_execution() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+    session.execute("CREATE SEQUENCE xml_seq START 11").unwrap();
+    session
+        .execute("SELECT query_to_xmlschema('SELECT nextval(''xml_seq'') AS n',false,false,'')")
+        .unwrap();
+    session
+        .execute(
+            "EXPLAIN SELECT * FROM (SELECT 1) AS q CROSS JOIN
+          unnest(ARRAY[query_to_xml('SELECT nextval(''xml_seq'')',false,false,'')])",
+        )
+        .unwrap();
+    assert_eq!(
+        session
+            .execute("SELECT currval('xml_seq')")
+            .unwrap_err()
+            .sqlstate(),
+        "55000"
+    );
+    let xml = session
+        .execute("SELECT query_to_xml('SELECT nextval(''xml_seq'') AS n',false,false,'')")
+        .unwrap()
+        .rows[0][0]
+        .to_cell();
+    assert!(xml.contains("<n>11</n>"));
+    assert!(session
+        .execute("SELECT query_to_xml('SELECT setval(''xml_seq'',20,false) AS n',false,false,'')")
+        .unwrap()
+        .rows[0][0]
+        .to_cell()
+        .contains("<n>20</n>"));
+    let xml = session
+        .execute(
+            "SELECT query_to_xml_and_xmlschema('SELECT nextval(''xml_seq'') AS n',false,false,'')",
+        )
+        .unwrap()
+        .rows[0][0]
+        .to_cell();
+    assert!(xml.contains("<n>20</n>"));
+    assert_eq!(
+        session.execute("SELECT currval('xml_seq')").unwrap().rows,
+        [[SqlValue::Int(20)]]
+    );
+}
+
+#[test]
+fn xpath_atomic_strings_are_escaped_as_xml_text() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+    let result = session
+        .execute(
+            r#"SELECT xpath('''<<invalid>>''', '<root/>'),
+                      xpath($xp$concat('<','>','&','"',"'")$xp$, '<r/>'),
+                      xpath('''&lt;&amp;''', '<r/>'),
+                      xpath('string(/r)', '<r>&lt;&gt;&amp;</r>'),
+                      xpath('/r/@a', '<r a="&lt;&quot;&amp;"/>'),
+                      xpath('true()', '<r/>'),
+                      xpath('42', '<r/>')"#,
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            SqlValue::json(json!(["&lt;&lt;invalid&gt;&gt;"])),
+            SqlValue::json(json!([r#"&lt;&gt;&amp;"'"#])),
+            SqlValue::json(json!(["&amp;lt;&amp;amp;"])),
+            SqlValue::json(json!(["&lt;&gt;&amp;"])),
+            SqlValue::json(json!([r#"&lt;"&amp;"#])),
+            SqlValue::json(json!(["true"])),
+            SqlValue::json(json!(["42"])),
+        ]],
+    );
+}

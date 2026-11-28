@@ -234,13 +234,17 @@ pub(crate) fn eval_db_catalog_function_value_with_engine(
         "table_to_xml"
             | "query_to_xml"
             | "table_to_xmlschema"
+            | "table_to_xml_and_xmlschema"
             | "query_to_xmlschema"
+            | "query_to_xml_and_xmlschema"
             | "cursor_to_xmlschema"
             | "schema_to_xml"
             | "schema_to_xmlschema"
+            | "schema_to_xml_and_xmlschema"
             | "cursor_to_xml"
             | "database_to_xml"
             | "database_to_xmlschema"
+            | "database_to_xml_and_xmlschema"
     ) {
         if let Some(engine) = query_engine {
             return engine.eval_xml_mapping(bare_name, args);

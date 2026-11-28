@@ -1909,27 +1909,28 @@ pub(crate) fn expr_contains_volatile_function(expr: &Expr) -> bool {
                 .map(|name| name.to_ascii_lowercase())
                 .unwrap_or_default();
             matches!(
-                name.as_str(),
-                "random"
-                    | "pg_catalog.random"
+                name.strip_prefix("pg_catalog.").unwrap_or(&name),
+                "nextval"
+                    | "setval"
+                    | "currval"
+                    | "lastval"
+                    | "query_to_xml"
+                    | "query_to_xml_and_xmlschema"
+                    | "query_to_xmlschema"
+                    | "cursor_to_xml"
+                    | "cursor_to_xmlschema"
+                    | "random"
                     | "random_normal"
-                    | "pg_catalog.random_normal"
                     | "setseed"
-                    | "pg_catalog.setseed"
                     | "now"
-                    | "pg_catalog.now"
                     | "current_timestamp"
-                    | "pg_catalog.current_timestamp"
                     | "statement_timestamp"
-                    | "pg_catalog.statement_timestamp"
                     | "clock_timestamp"
-                    | "pg_catalog.clock_timestamp"
                     | "bicdb_oracle_current_timestamp_v26"
                     | "bicdb_oracle_localtimestamp_v26"
                     | "bicdb_oracle_current_sqlcode"
                     | "bicdb_oracle_current_sqlerrm"
                     | "gen_random_uuid"
-                    | "pg_catalog.gen_random_uuid"
                     | "gen_random_bytes"
                     | "public.gen_random_bytes"
                     | "gen_salt"
@@ -1937,9 +1938,7 @@ pub(crate) fn expr_contains_volatile_function(expr: &Expr) -> bool {
                     | "uuid_generate_v4"
                     | "public.uuid_generate_v4"
                     | "uuidv4"
-                    | "pg_catalog.uuidv4"
                     | "uuidv7"
-                    | "pg_catalog.uuidv7"
             ) || function_args(function)
                 .iter()
                 .any(expr_contains_volatile_function)

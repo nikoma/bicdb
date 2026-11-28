@@ -1126,7 +1126,7 @@ fn xpath_results(
             .into_iter()
             .map(xpath_node_xml)
             .collect(),
-        other => vec![other.string()],
+        other => vec![escape_text(&other.string())],
     })
 }
 
@@ -1799,13 +1799,19 @@ pub(crate) fn eval_xml_function_value(
     Ok(Some(value))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct XmlMappingRoot<'a> {
+    pub(crate) namespace: &'a str,
+    pub(crate) schema: Option<&'a str>,
+}
+
 pub(crate) fn map_query_rows(
     result: &crate::SqlResult,
     document_name: &str,
     row_name: &str,
     nulls: bool,
     forest: bool,
-    namespace: Option<&str>,
+    root: Option<XmlMappingRoot<'_>>,
     check_cancellation: impl Fn() -> Result<()>,
 ) -> Result<String> {
     use std::fmt::Write as _;
@@ -1816,13 +1822,21 @@ pub(crate) fn map_query_rows(
         .iter()
         .map(|label| map_sql_identifier_to_xml_name(label, true))
         .collect::<Vec<_>>();
-    let attributes = xml_mapping_attributes(namespace);
+    let row_attributes = if forest {
+        xml_mapping_attributes(root.map(|root| root.namespace))
+    } else {
+        String::new()
+    };
     let mut output = String::new();
+    if forest {
+        if let Some(schema) = root.and_then(|root| root.schema) {
+            write!(output, "{schema}\n\n").unwrap();
+        }
+    }
     for (index, row) in result.rows.iter().enumerate() {
         if index % 1024 == 0 {
             check_cancellation()?;
         }
-        let row_attributes = if forest { attributes.as_str() } else { "" };
         writeln!(output, "<{row_name}{row_attributes}>").unwrap();
         for (index, (value, column)) in row.iter().zip(&columns).enumerate() {
             if matches!(value, SqlValue::Null) {
@@ -1840,7 +1854,7 @@ pub(crate) fn map_query_rows(
     if forest {
         Ok(output)
     } else {
-        Ok(wrap_xml_mapping(&output, document_name, namespace))
+        Ok(wrap_xml_mapping(&output, document_name, root))
     }
 }
 
@@ -1858,11 +1872,24 @@ fn xml_mapping_attributes(namespace: Option<&str>) -> String {
 pub(crate) fn wrap_xml_mapping(
     contents: &str,
     document_name: &str,
-    namespace: Option<&str>,
+    root: Option<XmlMappingRoot<'_>>,
 ) -> String {
+    use std::fmt::Write as _;
+
     let document = map_sql_identifier_to_xml_name(document_name, true);
-    let attributes = xml_mapping_attributes(namespace);
-    format!("<{document}{attributes}>\n\n{contents}</{document}>\n")
+    let mut attributes = xml_mapping_attributes(root.map(|root| root.namespace));
+    let mut prefix = String::new();
+    if let Some(root) = root {
+        if let Some(schema) = root.schema {
+            if root.namespace.is_empty() {
+                attributes.push_str(" xsi:noNamespaceSchemaLocation=\"#\"");
+            } else {
+                write!(attributes, " xsi:schemaLocation=\"{} #\"", root.namespace).unwrap();
+            }
+            write!(prefix, "{schema}\n\n").unwrap();
+        }
+    }
+    format!("<{document}{attributes}>\n\n{prefix}{contents}</{document}>\n")
 }
 
 pub(crate) fn xml_function_pg_type(name: &str) -> Option<&'static str> {
@@ -1888,13 +1915,17 @@ pub(crate) fn xml_function_pg_type(name: &str) -> Option<&'static str> {
         | "table_to_xml"
         | "query_to_xml"
         | "table_to_xmlschema"
+        | "table_to_xml_and_xmlschema"
         | "query_to_xmlschema"
+        | "query_to_xml_and_xmlschema"
         | "cursor_to_xmlschema"
         | "schema_to_xml"
         | "schema_to_xmlschema"
+        | "schema_to_xml_and_xmlschema"
         | "cursor_to_xml"
         | "database_to_xml"
         | "database_to_xmlschema"
+        | "database_to_xml_and_xmlschema"
         | "xmlcomment"
         | "xmltext"
         | "xml_in"

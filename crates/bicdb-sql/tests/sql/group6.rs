@@ -201,6 +201,45 @@ fn rollback_restores_row_rewrites_from_alter_table_operations() {
 }
 
 #[test]
+fn postgres_truncate_rolls_back_multiple_delete_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute("CREATE TABLE truncate_chunks (id int PRIMARY KEY, name text UNIQUE)")
+        .unwrap();
+    session
+        .execute(
+            "INSERT INTO truncate_chunks SELECT n, n::text FROM generate_series(1, 1025) AS t(n)",
+        )
+        .unwrap();
+    session.execute("BEGIN").unwrap();
+    session.execute("TRUNCATE truncate_chunks").unwrap();
+    assert_eq!(
+        session
+            .execute("SELECT count(*) FROM truncate_chunks")
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::Int(0)]]
+    );
+    session.execute("ROLLBACK").unwrap();
+    assert_eq!(
+        session
+            .execute("SELECT count(*) FROM truncate_chunks")
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::Int(1025)]]
+    );
+    assert_eq!(
+        session
+            .execute("SELECT id FROM truncate_chunks WHERE name = '1025'")
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::Int(1025)]]
+    );
+}
+
+#[test]
 fn postgres_truncate_table_deletes_rows_transactionally_and_preserves_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = BicDb::open(dir.path()).unwrap();

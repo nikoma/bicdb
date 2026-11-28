@@ -422,35 +422,15 @@ pub(crate) fn stable_name_hash_wide(base: i64, name: &str, modulo: i64) -> i64 {
     base + (hash.unsigned_abs() % modulo as u64) as i64
 }
 
-pub(crate) fn routine_language(language: Option<&Ident>, _return_type: &str) -> Result<String> {
-    let language = language
-        .map(ident_value)
-        .unwrap_or_else(|| "sql".to_string())
-        .to_ascii_lowercase();
-    if language == "sql"
-        || language == "plpgsql"
-        || oracle::preview_routine_language_version(&language).is_some()
-    {
-        Ok(language)
-    } else {
-        Err(SqlError::Unsupported(format!(
-            "procedural language {language} is not supported"
-        )))
-    }
-}
-
-pub(crate) fn raw_routine_language(sql: &str) -> Result<String> {
+pub(crate) fn raw_routine_language(sql: &str) -> Result<Option<Ident>> {
     let Some(language_idx) = find_top_level_keyword(sql, "LANGUAGE") else {
-        return Ok("sql".to_string());
+        return Ok(None);
     };
-    let after_language = sql[language_idx + "LANGUAGE".len()..].trim_start();
-    let language = after_language
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| SqlError::InvalidSql("CREATE PROCEDURE requires a language".to_string()))?
-        .trim_matches(|ch| matches!(ch, '"' | '\'' | ';'))
-        .to_ascii_lowercase();
-    Ok(language)
+    Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(&sql[language_idx + "LANGUAGE".len()..])
+        .and_then(|mut parser| parser.parse_identifier())
+        .map(Some)
+        .map_err(|error| SqlError::InvalidSql(error.to_string()))
 }
 
 pub(crate) fn raw_routine_return_type(sql: &str) -> Result<(String, bool)> {

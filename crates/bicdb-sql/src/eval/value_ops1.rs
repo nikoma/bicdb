@@ -1347,10 +1347,25 @@ pub(crate) fn eval_db_catalog_function_value_with_engine(
                     args.len()
                 )));
             }
+            if args.iter().any(|value| matches!(value, SqlValue::Null)) {
+                return Ok(Some(SqlValue::Null));
+            }
+            let pretty = args
+                .get(1)
+                .map(|value| {
+                    sql_value_bool(value).ok_or_else(|| {
+                        SqlError::invalid_text_representation(
+                            "boolean",
+                            format!("\"{}\"", value.to_cell()),
+                        )
+                    })
+                })
+                .transpose()?
+                .unwrap_or(false);
             let definition = args
                 .first()
                 .and_then(sql_value_i64)
-                .map(|oid| pg_constraint_definition_for_oid(db, oid))
+                .map(|oid| pg_constraint_definition_for_oid(db, oid, pretty))
                 .transpose()?
                 .flatten()
                 .map(SqlValue::String)
@@ -3309,6 +3324,8 @@ pub(crate) fn default_session_guc(name: &str) -> Option<&'static str> {
         "application_name" => Some("bicdb"),
         "client_encoding" => Some("UTF8"),
         "client_min_messages" => Some("notice"),
+        "datestyle" => Some("ISO, MDY"),
+        "timezone" => Some("UTC"),
         "bytea_output" => Some("hex"),
         "xmlbinary" => Some("base64"),
         "xmloption" => Some("content"),

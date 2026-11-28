@@ -4754,12 +4754,7 @@ impl<'db> SqlSession<'db> {
             .map(routine_return_type)
             .transpose()?
             .unwrap_or_else(|| ("void".to_string(), false));
-        let requested_language = create_function
-            .language
-            .as_ref()
-            .map(ident_value)
-            .unwrap_or_else(|| "sql".to_string())
-            .to_ascii_lowercase();
+        let requested_language = self.routine_language_name(create_function.language.as_ref())?;
         let inline_sql = matches!(
             create_function.function_body,
             Some(CreateFunctionBody::Return(_) | CreateFunctionBody::AsBeginEnd(_))
@@ -4785,10 +4780,8 @@ impl<'db> SqlSession<'db> {
             }
             (requested_language, Some(symbol))
         } else {
-            (
-                routine_language(create_function.language.as_ref(), &return_type)?,
-                None,
-            )
+            self.ensure_routine_language_supported(&requested_language)?;
+            (requested_language, None)
         };
         let (return_type_schema, return_type_declaration) = create_function
             .return_type

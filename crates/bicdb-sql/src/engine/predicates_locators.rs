@@ -8010,6 +8010,9 @@ impl<'db> SqlEngine<'db> {
     }
 
     pub(crate) fn estimate_unnest_rows(&self, array_exprs: &[Expr]) -> Result<usize> {
+        if array_exprs.iter().any(expr_contains_volatile_function) {
+            return Ok(usize::MAX / 2);
+        }
         let mut estimate = 0;
         for expr in array_exprs {
             match self

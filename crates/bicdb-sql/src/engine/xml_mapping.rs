@@ -1,8 +1,10 @@
+use crate::xml::{schema_mapping::XmlSchemaType, XmlMappingRoot};
 use crate::*;
 use sqlparser::ast::{Visit, Visitor};
 use std::ops::ControlFlow;
 
-type XmlRelationDescriptor = (String, String, Vec<(String, Option<String>)>);
+type XmlColumns = Vec<(String, XmlSchemaType)>;
+type XmlRelationDescriptor = (String, String, XmlColumns);
 
 struct ReadOnlyXmlQuery;
 
@@ -53,16 +55,20 @@ impl SqlEngine<'_> {
                 "table_to_xml"
                 | "query_to_xml"
                 | "table_to_xmlschema"
+                | "table_to_xml_and_xmlschema"
                 | "query_to_xmlschema"
+                | "query_to_xml_and_xmlschema"
                 | "cursor_to_xmlschema"
                 | "schema_to_xml"
-                | "schema_to_xmlschema",
+                | "schema_to_xmlschema"
+                | "schema_to_xml_and_xmlschema",
                 [source, nulls, forest, namespace],
             ) => (Some(source), None, nulls, forest, namespace),
-            ("database_to_xml" | "database_to_xmlschema", [nulls, forest, namespace]) => {
-                (None, None, nulls, forest, namespace)
-            }
-            ("database_to_xml" | "database_to_xmlschema", _) => {
+            (
+                "database_to_xml" | "database_to_xmlschema" | "database_to_xml_and_xmlschema",
+                [nulls, forest, namespace],
+            ) => (None, None, nulls, forest, namespace),
+            ("database_to_xml" | "database_to_xmlschema" | "database_to_xml_and_xmlschema", _) => {
                 return Err(SqlError::undefined_function(format!(
                     "{name} expects three arguments"
                 )));
@@ -76,10 +82,13 @@ impl SqlEngine<'_> {
                 "table_to_xml"
                 | "query_to_xml"
                 | "table_to_xmlschema"
+                | "table_to_xml_and_xmlschema"
                 | "query_to_xmlschema"
+                | "query_to_xml_and_xmlschema"
                 | "cursor_to_xmlschema"
                 | "schema_to_xml"
-                | "schema_to_xmlschema",
+                | "schema_to_xmlschema"
+                | "schema_to_xml_and_xmlschema",
                 _,
             ) => {
                 return Err(SqlError::undefined_function(format!(
@@ -100,7 +109,19 @@ impl SqlEngine<'_> {
             let value = if name == "database_to_xmlschema" {
                 self.map_database_schema(&namespace)?
             } else {
-                self.map_database_rows(nulls, forest, &namespace)?
+                let schema = if name == "database_to_xml_and_xmlschema" {
+                    Some(self.map_database_schema(&namespace)?)
+                } else {
+                    None
+                };
+                self.map_database_rows(
+                    nulls,
+                    forest,
+                    XmlMappingRoot {
+                        namespace: &namespace,
+                        schema: schema.as_deref(),
+                    },
+                )?
             };
             return Ok(Some(SqlValue::String(value)));
         };
@@ -118,7 +139,10 @@ impl SqlEngine<'_> {
                 "row",
                 nulls,
                 forest,
-                Some(&namespace),
+                Some(XmlMappingRoot {
+                    namespace: &namespace,
+                    schema: None,
+                }),
                 || self.check_cancellation(),
             )
             .map(|value| Some(SqlValue::String(value)));
@@ -126,7 +150,10 @@ impl SqlEngine<'_> {
         if matches!(name, "query_to_xmlschema" | "cursor_to_xmlschema") {
             let source = source.to_cell();
             let columns = if name == "cursor_to_xmlschema" {
-                crate::session::describe_xml_cursor(&source)?
+                self.resolve_xml_schema_columns(
+                    crate::session::describe_xml_cursor(&source)?,
+                    None,
+                )?
             } else {
                 self.describe_xml_query(&source)?
             };
@@ -145,41 +172,77 @@ impl SqlEngine<'_> {
                 &namespace,
             ))));
         }
-        if matches!(name, "schema_to_xml" | "schema_to_xmlschema") {
+        if matches!(
+            name,
+            "schema_to_xml" | "schema_to_xmlschema" | "schema_to_xml_and_xmlschema"
+        ) {
             let requested = source.to_cell();
             let schema = self.require_xml_namespace(&requested)?;
             let value = if name == "schema_to_xmlschema" {
                 self.map_namespace_schema(&schema, forest, &namespace)?
             } else {
-                self.map_schema_rows(&schema, nulls, forest, Some(&namespace))?
+                let xsd = if name == "schema_to_xml_and_xmlschema" {
+                    Some(self.map_namespace_schema(&schema, forest, &namespace)?)
+                } else {
+                    None
+                };
+                self.map_schema_rows(
+                    &schema,
+                    nulls,
+                    forest,
+                    Some(XmlMappingRoot {
+                        namespace: &namespace,
+                        schema: xsd.as_deref(),
+                    }),
+                )?
             };
             return Ok(Some(SqlValue::String(value)));
         }
-        let (query, document_name, row_name) = if name == "table_to_xml" {
-            let oid = i64::from(oid_alias_numeric_value(self.db_ref(), "regclass", source)?);
-            let relation = resolve_regclass_name(self.db_ref(), oid)?.ok_or_else(|| {
-                SqlError::data_exception_public(
-                    "XX000",
-                    format!("cache lookup failed for relation {oid}"),
-                    None,
-                )
-            })?;
-            let parts = crate::virtual_tables::sql_identifier_parts(&relation)?;
-            let label = parts.last().expect("resolved relation has a name").clone();
-            let relation = parts
-                .iter()
-                .map(|part| pg_quote_ident(part))
-                .collect::<Vec<_>>()
-                .join(".");
-            let row_name = if forest {
-                label.clone()
+        let (query, document_name, row_name, schema) =
+            if matches!(name, "table_to_xml" | "table_to_xml_and_xmlschema") {
+                let oid = i64::from(oid_alias_numeric_value(self.db_ref(), "regclass", source)?);
+                let schema = if name == "table_to_xml_and_xmlschema" {
+                    let (schema, table, columns) = self.describe_xml_relation(oid)?;
+                    Some(self.render_xml_schema(
+                        &columns,
+                        Some((&schema, &table)),
+                        nulls,
+                        forest,
+                        &namespace,
+                    ))
+                } else {
+                    None
+                };
+                let relation = resolve_regclass_name(self.db_ref(), oid)?.ok_or_else(|| {
+                    SqlError::data_exception_public(
+                        "XX000",
+                        format!("cache lookup failed for relation {oid}"),
+                        None,
+                    )
+                })?;
+                let parts = crate::virtual_tables::sql_identifier_parts(&relation)?;
+                let label = parts.last().expect("resolved relation has a name").clone();
+                let relation = parts
+                    .iter()
+                    .map(|part| pg_quote_ident(part))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                let row_name = if forest {
+                    label.clone()
+                } else {
+                    "row".to_string()
+                };
+                (format!("SELECT * FROM {relation}"), label, row_name, schema)
             } else {
-                "row".to_string()
+                let query = source.to_cell();
+                let schema = if name == "query_to_xml_and_xmlschema" {
+                    let columns = self.describe_xml_query(&query)?;
+                    Some(self.render_xml_schema(&columns, None, nulls, forest, &namespace))
+                } else {
+                    None
+                };
+                (query, "table".to_string(), "row".to_string(), schema)
             };
-            (format!("SELECT * FROM {relation}"), label, row_name)
-        } else {
-            (source.to_cell(), "table".to_string(), "row".to_string())
-        };
 
         let result = self.xml_query_result(&query)?;
         crate::xml::map_query_rows(
@@ -188,13 +251,16 @@ impl SqlEngine<'_> {
             &row_name,
             nulls,
             forest,
-            Some(&namespace),
+            Some(XmlMappingRoot {
+                namespace: &namespace,
+                schema: schema.as_deref(),
+            }),
             || self.check_cancellation(),
         )
         .map(|value| Some(SqlValue::String(value)))
     }
 
-    fn describe_xml_query(&self, query: &str) -> Result<Vec<(String, Option<String>)>> {
+    fn describe_xml_query(&self, query: &str) -> Result<XmlColumns> {
         let multi_query_error = || {
             SqlError::data_exception_public("42P11", "cannot open multi-query plan as cursor", None)
         };
@@ -209,8 +275,119 @@ impl SqlEngine<'_> {
         let query = queries.pop().expect("one cursor query");
         self.authorize_read_relations(&query)?;
         // A schema-only call describes the cursor without consuming it.
-        self.query_describe_output_columns(&query)
-            .ok_or_else(multi_query_error)
+        let columns = self
+            .query_describe_output_columns(&query)
+            .ok_or_else(multi_query_error)?;
+        let projection = query.body.as_select().filter(|select| {
+            select.projection.len() == columns.len()
+                && select.projection.iter().all(|item| {
+                    matches!(
+                        item,
+                        SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+                    )
+                })
+        });
+        self.resolve_xml_schema_columns(
+            columns,
+            projection.map(|select| select.projection.as_slice()),
+        )
+    }
+
+    fn resolve_xml_schema_columns(
+        &self,
+        columns: Vec<(String, Option<String>)>,
+        projection: Option<&[SelectItem]>,
+    ) -> Result<XmlColumns> {
+        let mut authored_types = None;
+        let mut result = Vec::with_capacity(columns.len());
+        for (index, (name, kind)) in columns.into_iter().enumerate() {
+            let expression = projection.and_then(|items| match &items[index] {
+                SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                    Some(expr)
+                }
+                _ => None,
+            });
+            let directly_cast = match expression {
+                Some(
+                    Expr::Cast { data_type, .. } | Expr::TypedString(TypedString { data_type, .. }),
+                ) => {
+                    // Retain the identity of quoted components even when the generic
+                    // query descriptor has flattened their display spelling.
+                    user_type_column_from_data_type(self.db_ref(), data_type)?
+                }
+                _ => None,
+            };
+            let kind = if let Some(directly_cast) = directly_cast {
+                XmlSchemaType::from_authored(&directly_cast)
+            } else {
+                self.resolve_xml_schema_type(
+                    kind.as_deref().unwrap_or("text"),
+                    &mut authored_types,
+                )?
+            };
+            result.push((name, kind));
+        }
+        Ok(result)
+    }
+
+    fn resolve_xml_schema_type(
+        &self,
+        spelling: &str,
+        authored_types: &mut Option<Vec<UserTypeSchema>>,
+    ) -> Result<XmlSchemaType> {
+        if let Some(oid) = crate::pg_types::pg_type_oid_by_name(spelling) {
+            if let Some(spec) = crate::pg_types::pg_type_spec_by_oid(oid) {
+                return Ok(XmlSchemaType::Builtin(spec.name.to_string()));
+            }
+            if let Some(spec) = crate::pg_types::pg_array_element_spec_by_oid(oid) {
+                return Ok(XmlSchemaType::Builtin(format!("_{}", spec.name)));
+            }
+        }
+        let db = self.db_ref();
+        if let Some(oid) = pg_user_type_oid_by_name(db, spelling)?.map(i64::from) {
+            if let Some(ty) = load_user_type_by_oid(db, oid)? {
+                return Ok(XmlSchemaType::from_authored(
+                    &ty.column_type(oid == ty.array_oid),
+                ));
+            }
+            if let Some(row_type) = pg_table_row_regtype_name(db, oid)? {
+                let (name, array) = row_type
+                    .strip_suffix("[]")
+                    .map_or((row_type.as_str(), false), |name| (name, true));
+                if let Ok(parts) = crate::sql_identifier_parts(name) {
+                    let (schema, name) = match parts.as_slice() {
+                        [name] => ("public", name.as_str()),
+                        [schema, name] => (schema.as_str(), name.as_str()),
+                        _ => return Ok(XmlSchemaType::Builtin(spelling.to_string())),
+                    };
+                    let prefix = if array { "_" } else { "" };
+                    return Ok(XmlSchemaType::from_catalog_name(
+                        schema.to_string(),
+                        format!("{prefix}{name}"),
+                    ));
+                }
+            }
+        }
+        let array = spelling.ends_with("[]");
+        let scalar = spelling.strip_suffix("[]").unwrap_or(spelling);
+        // Result descriptors may retain only a display spelling with dots
+        // from quoted catalog names. Recover it from exact authored names.
+        if authored_types.is_none() {
+            *authored_types = Some(list_user_types(db)?);
+        }
+        if let Some(ty) = authored_types.iter().flatten().find(|ty| {
+            if ty.schema_name == "public" {
+                scalar == ty.name
+            } else {
+                scalar
+                    .strip_prefix(&ty.schema_name)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    == Some(ty.name.as_str())
+            }
+        }) {
+            return Ok(XmlSchemaType::from_authored(&ty.column_type(array)));
+        }
+        Ok(XmlSchemaType::Builtin(spelling.to_string()))
     }
 
     fn describe_xml_relation(&self, oid: i64) -> Result<XmlRelationDescriptor> {
@@ -249,42 +426,42 @@ impl SqlEngine<'_> {
         Ok((schema, table, self.describe_xml_relation_columns(oid)?))
     }
 
-    fn describe_xml_relation_columns(&self, oid: i64) -> Result<Vec<(String, Option<String>)>> {
+    fn describe_xml_relation_columns(&self, oid: i64) -> Result<XmlColumns> {
         // A schema-only operation reads the public catalog descriptor. The
         // data export separately applies relation and column access checks.
         let attributes = self.xml_query_result(&format!(
-            "SELECT a.attname, n.nspname, t.typname
+            "SELECT a.attname, n.nspname, t.typname, t.oid
                FROM pg_catalog.pg_attribute AS a
                JOIN pg_catalog.pg_type AS t ON t.oid = a.atttypid
                JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace
               WHERE a.attrelid = {oid} AND a.attnum > 0 AND NOT a.attisdropped
               ORDER BY a.attnum"
         ))?;
-        let columns = attributes
+        attributes
             .rows
             .into_iter()
             .map(|row| {
                 let name = row[0].to_cell();
                 let namespace = row[1].to_cell();
                 let pg_type = row[2].to_cell();
-                let pg_type = if namespace == "pg_catalog" {
-                    pg_type
+                let oid = sql_value_i64(&row[3]).expect("pg_type.oid is an integer");
+                let kind = if namespace != "pg_catalog" {
+                    load_user_type_by_oid(self.db_ref(), oid)?
+                        .map(|ty| {
+                            XmlSchemaType::from_authored(&ty.column_type(oid == ty.array_oid))
+                        })
+                        .unwrap_or_else(|| XmlSchemaType::from_catalog_name(namespace, pg_type))
                 } else {
-                    format!(
-                        "{}.{}",
-                        pg_quote_ident(&namespace),
-                        pg_quote_ident(&pg_type)
-                    )
+                    XmlSchemaType::from_catalog_name(namespace, pg_type)
                 };
-                (name, Some(pg_type))
+                Ok((name, kind))
             })
-            .collect();
-        Ok(columns)
+            .collect()
     }
 
     fn render_xml_schema(
         &self,
-        columns: &[(String, Option<String>)],
+        columns: &[(String, XmlSchemaType)],
         relation: Option<(&str, &str)>,
         nulls: bool,
         forest: bool,
@@ -381,7 +558,7 @@ impl SqlEngine<'_> {
             .collect())
     }
 
-    fn xml_visible_column_types(&self, tables: &[(i64, String)]) -> Result<Vec<Option<String>>> {
+    fn xml_visible_column_types(&self, tables: &[(i64, String)]) -> Result<Vec<XmlSchemaType>> {
         let mut types = Vec::new();
         for (oid, _) in tables {
             self.check_cancellation()?;
@@ -422,7 +599,12 @@ impl SqlEngine<'_> {
         ))
     }
 
-    fn map_database_rows(&self, nulls: bool, forest: bool, namespace: &str) -> Result<String> {
+    fn map_database_rows(
+        &self,
+        nulls: bool,
+        forest: bool,
+        root: XmlMappingRoot<'_>,
+    ) -> Result<String> {
         let mut contents = String::new();
         for schema in self.xml_visible_namespaces()? {
             contents.push_str(&self.map_schema_rows(&schema, nulls, forest, None)?);
@@ -432,7 +614,7 @@ impl SqlEngine<'_> {
         Ok(crate::xml::wrap_xml_mapping(
             &contents,
             &database,
-            Some(namespace),
+            Some(root),
         ))
     }
 
@@ -441,7 +623,7 @@ impl SqlEngine<'_> {
         schema: &str,
         nulls: bool,
         forest: bool,
-        namespace: Option<&str>,
+        root: Option<XmlMappingRoot<'_>>,
     ) -> Result<String> {
         let tables = self.xml_visible_tables(&[schema], true)?;
         let source_schema = pg_quote_ident(schema);
@@ -463,7 +645,7 @@ impl SqlEngine<'_> {
             )?);
             contents.push('\n');
         }
-        Ok(crate::xml::wrap_xml_mapping(&contents, schema, namespace))
+        Ok(crate::xml::wrap_xml_mapping(&contents, schema, root))
     }
 
     fn xml_query_result(&self, query: &str) -> Result<SqlResult> {

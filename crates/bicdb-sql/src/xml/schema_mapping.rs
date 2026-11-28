@@ -3,9 +3,121 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use super::map_sql_identifier_to_xml_name as xml_name;
+use crate::{PgTypeModifier, UserTypeColumnSchema, UserTypeKind};
+
+pub(crate) enum XmlSchemaType {
+    Builtin(String),
+    Authored {
+        schema: String,
+        name: String,
+        restriction: Option<(Box<XmlSchemaType>, Option<PgTypeModifier>)>,
+    },
+}
+
+impl XmlSchemaType {
+    pub(crate) fn from_catalog_name(schema: String, name: String) -> Self {
+        if schema == "pg_catalog" {
+            Self::Builtin(name)
+        } else {
+            Self::Authored {
+                schema,
+                name,
+                restriction: None,
+            }
+        }
+    }
+
+    pub(crate) fn from_authored(column: &UserTypeColumnSchema) -> Self {
+        let mut name = if matches!(
+            column.kind,
+            UserTypeKind::Composite {
+                relation_oid: 0,
+                ..
+            }
+        ) {
+            crate::catalog_rows::catalog_display_name(&column.name)
+        } else {
+            column.name.clone()
+        };
+        let mut restriction = None;
+        if column.array {
+            name.insert(0, '_');
+        } else if let UserTypeKind::Domain {
+            base_type,
+            base_user_type,
+            type_modifier,
+            ..
+        } = &column.kind
+        {
+            let base = base_user_type
+                .as_deref()
+                .map_or_else(|| Self::Builtin(base_type.clone()), Self::from_authored);
+            restriction = Some(match base {
+                Self::Authored {
+                    restriction: Some(restriction),
+                    ..
+                } => restriction,
+                _ => (Box::new(base), type_modifier.clone()),
+            });
+        }
+
+        Self::Authored {
+            schema: column.schema_name.clone(),
+            name,
+            restriction,
+        }
+    }
+
+    fn definition(&self, database: &str, binary_hex: bool) -> (String, String) {
+        let (schema, name, restriction) = match self {
+            Self::Builtin(pg_type) => return type_definition(pg_type, database, binary_hex),
+            Self::Authored {
+                schema,
+                name,
+                restriction,
+            } => (schema, name, restriction),
+        };
+        let prefix = if restriction.is_some() {
+            "Domain"
+        } else {
+            "UDT"
+        };
+        let name = format!(
+            "{prefix}.{}.{}.{}",
+            qualified_component(database),
+            qualified_component(schema),
+            qualified_component(name),
+        );
+        let body = restriction
+            .as_ref()
+            .map_or_else(String::new, |(base, modifier)| {
+                let (mut base_name, _) = base.definition(database, binary_hex);
+                match (base_name.as_str(), modifier) {
+                    ("VARCHAR" | "CHAR", Some(PgTypeModifier::Character { length })) => {
+                        write!(base_name, "_{length}").unwrap();
+                    }
+                    ("NUMERIC", Some(PgTypeModifier::Numeric { precision, scale })) => {
+                        // PostgreSQL's XSD spelling reads the unsigned encoded scale.
+                        let encoded_scale = i32::from(*scale) & 0x7ff;
+                        write!(base_name, "_{precision}_{encoded_scale}").unwrap();
+                    }
+                    (
+                        "TIME" | "TIME_WTZ" | "TIMESTAMP" | "TIMESTAMP_WTZ",
+                        Some(PgTypeModifier::Temporal { precision }),
+                    ) => {
+                        write!(base_name, "_{precision}").unwrap();
+                    }
+                    _ => {}
+                }
+                format!("  <xsd:restriction base=\"{base_name}\"/>\n")
+            });
+        let definition = format!("<xsd:simpleType name=\"{name}\">\n{body}</xsd:simpleType>\n\n");
+        (name, definition)
+    }
+}
 
 pub(crate) fn query_schema(
-    columns: &[(String, Option<String>)],
+    columns: &[(String, XmlSchemaType)],
     database: &str,
     relation: Option<(&str, &str)>,
     namespace: &str,
@@ -14,13 +126,16 @@ pub(crate) fn query_schema(
     binary_hex: bool,
 ) -> String {
     let mut output = start_schema(namespace);
-    let mut definitions = BTreeSet::new();
-    let types = columns
-        .iter()
-        .map(|(_, pg_type)| {
-            add_column_type(&mut output, &mut definitions, pg_type, database, binary_hex)
-        })
-        .collect::<Vec<_>>();
+    let mut types = Vec::with_capacity(columns.len());
+    add_column_types(
+        &mut output,
+        columns.iter().map(|(_, pg_type)| pg_type),
+        database,
+        binary_hex,
+        |name| {
+            types.push(name);
+        },
+    );
 
     let suffix = relation.map_or_else(String::new, |(schema, relation)| {
         format!(
@@ -89,7 +204,7 @@ pub(crate) fn query_schema(
 
 pub(crate) fn namespace_schema<'a>(
     tables: impl Iterator<Item = &'a str>,
-    columns: impl Iterator<Item = &'a Option<String>>,
+    columns: impl Iterator<Item = &'a XmlSchemaType>,
     database: &str,
     schema: &str,
     namespace: &str,
@@ -97,10 +212,7 @@ pub(crate) fn namespace_schema<'a>(
     binary_hex: bool,
 ) -> String {
     let mut output = start_schema(namespace);
-    let mut definitions = BTreeSet::new();
-    for pg_type in columns {
-        add_column_type(&mut output, &mut definitions, pg_type, database, binary_hex);
-    }
+    add_column_types(&mut output, columns, database, binary_hex, drop);
     let database = qualified_component(database);
     let qualified_schema = qualified_component(schema);
     let child_type = if forest { "RowType" } else { "TableType" };
@@ -123,16 +235,13 @@ pub(crate) fn namespace_schema<'a>(
 
 pub(crate) fn database_schema<'a>(
     schemas: impl Iterator<Item = &'a str>,
-    columns: impl Iterator<Item = &'a Option<String>>,
+    columns: impl Iterator<Item = &'a XmlSchemaType>,
     database: &str,
     namespace: &str,
     binary_hex: bool,
 ) -> String {
     let mut output = start_schema(namespace);
-    let mut definitions = BTreeSet::new();
-    for pg_type in columns {
-        add_column_type(&mut output, &mut definitions, pg_type, database, binary_hex);
-    }
+    add_column_types(&mut output, columns, database, binary_hex, drop);
     let qualified_database = qualified_component(database);
     append_container(
         &mut output,
@@ -165,19 +274,36 @@ fn start_schema(namespace: &str) -> String {
     output
 }
 
-fn add_column_type(
+fn add_column_types<'a>(
     output: &mut String,
-    definitions: &mut BTreeSet<String>,
-    pg_type: &Option<String>,
+    columns: impl Iterator<Item = &'a XmlSchemaType>,
     database: &str,
     binary_hex: bool,
-) -> String {
-    let (name, definition) =
-        type_definition(pg_type.as_deref().unwrap_or("text"), database, binary_hex);
-    if definitions.insert(name.clone()) {
-        output.push_str(&definition);
+    mut record_column: impl FnMut(String),
+) {
+    let mut definitions = BTreeSet::new();
+    let mut domain_bases = Vec::new();
+    for pg_type in columns {
+        let (name, definition) = pg_type.definition(database, binary_hex);
+        if definitions.insert(name.clone()) {
+            output.push_str(&definition);
+            if let XmlSchemaType::Authored {
+                restriction: Some((base, _)),
+                ..
+            } = pg_type
+            {
+                domain_bases.push(base);
+            }
+        }
+        record_column(name);
     }
-    name
+    // PostgreSQL writes domain base types after the directly used column types.
+    for base in domain_bases {
+        let (name, definition) = base.definition(database, binary_hex);
+        if definitions.insert(name) {
+            output.push_str(&definition);
+        }
+    }
 }
 
 fn qualified_component(name: &str) -> String {
@@ -304,8 +430,8 @@ fn catalog_type_name(pg_type: &str, database: &str) -> String {
     let array_prefix = if pg_type == element_type { "" } else { "_" };
     format!(
         "UDT.{}.{}.{}",
-        xml_name(database, true),
-        xml_name(schema, true),
-        xml_name(&format!("{array_prefix}{name}"), true)
+        qualified_component(database),
+        qualified_component(schema),
+        qualified_component(&format!("{array_prefix}{name}"))
     )
 }

@@ -235,7 +235,7 @@ fn pg_argument_score(
     )
 }
 
-fn builtin_accepts_typed_arguments(name: &str, actual: &[Option<i32>]) -> bool {
+pub(crate) fn builtin_accepts_typed_arguments(name: &str, actual: &[Option<i32>]) -> bool {
     use crate::builtin_signatures::PG_CATALOG_FUNCTION_SIGNATURES as SIGNATURES;
     let start = SIGNATURES.partition_point(|(candidate, _)| *candidate < name);
     SIGNATURES[start..]

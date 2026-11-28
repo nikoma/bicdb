@@ -1862,7 +1862,7 @@ impl<'db> SqlEngine<'db> {
                     .map(|alias| alias.columns.as_slice())
                     .unwrap_or(&[]);
                 let (typed_columns, schema) = self.relation_table_columns(&table, alias_columns)?;
-                let columns = if let Some(schema) = schema {
+                let columns = if let Some(RelationRowSchema::Table(schema)) = schema {
                     // This schema has already passed exact-row admission.
                     // Derive its stored OID directly: building the global OID
                     // directory would observe unrelated schema rows on a cold
@@ -2895,7 +2895,7 @@ impl<'db> SqlEngine<'db> {
                     .map(|alias| alias.columns.as_slice())
                     .unwrap_or(&[]);
                 let (columns, schema) = self.relation_table_columns(&table, alias_cols)?;
-                let row_type = schema.map(|schema| table_row_sql_name(&schema, false));
+                let row_type = schema.map(|schema| table_row_sql_name(schema.schema(), false));
                 // Multiple executor binding qualifiers name the same source
                 // fields. They are not extra SQL-visible output columns.
                 env.push(RelationColumns {
@@ -2983,12 +2983,12 @@ impl<'db> SqlEngine<'db> {
     /// uses. `None` for virtual/catalog tables, sequences and schemaless
     /// collections — those fall back to the value-independent default.
     ///
-    /// Base tables include their schema for row-type and origin metadata.
+    /// Named tables and views include their schema for row-type metadata.
     pub(crate) fn relation_table_columns(
         &self,
         table: &str,
         alias_cols: &[TableAliasColumnDef],
-    ) -> Option<(Vec<(String, Option<String>)>, Option<Arc<TableSchema>>)> {
+    ) -> Option<(Vec<(String, Option<String>)>, Option<RelationRowSchema>)> {
         if let Some(cte) = self.cte(table) {
             let columns = cte
                 .columns
@@ -3005,7 +3005,11 @@ impl<'db> SqlEngine<'db> {
                 .filter(|column| !column.hidden)
                 .map(|column| (column.name.clone(), Some(column.pg_type.clone())))
                 .collect();
-            return Some((rename_relation_columns(columns, alias_cols)?, None));
+            let schema = catalog_view_schema(self.db_ref(), view).ok()?;
+            return Some((
+                rename_relation_columns(columns, alias_cols)?,
+                Some(RelationRowSchema::View(Arc::new(schema))),
+            ));
         }
         if is_virtual_table(table) {
             let columns = virtual_table_column_types(table)?;
@@ -3027,7 +3031,10 @@ impl<'db> SqlEngine<'db> {
             .filter(|column| !column.hidden)
             .map(|column| (column.name.clone(), Some(column.pg_type.clone())))
             .collect();
-        Some((rename_relation_columns(columns, alias_cols)?, Some(schema)))
+        Some((
+            rename_relation_columns(columns, alias_cols)?,
+            Some(RelationRowSchema::Table(schema)),
+        ))
     }
 
     /// Infer the logical PostgreSQL type of a projected expression against a

@@ -3110,6 +3110,13 @@ pub(crate) fn eval_binary_expr_value_typed(
     let left_type = &types.left;
     let right_type = &types.right;
     let pg_type = &types.result;
+    if *op == BinaryOperator::StringConcat {
+        if let Some(error) =
+            crate::pg_operators::numeric_concat_error(left_type.as_deref(), right_type.as_deref())
+        {
+            return Err(error);
+        }
+    }
     let left = enforce_integer_value_type(left, left_type.as_deref())?;
     let right = enforce_integer_value_type(right, right_type.as_deref())?;
     if *op == BinaryOperator::PGExp

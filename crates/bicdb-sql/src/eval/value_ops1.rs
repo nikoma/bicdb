@@ -2329,7 +2329,7 @@ pub(crate) fn eval_catalog_function_value(name: &str, args: &[SqlValue]) -> Opti
             Some(SqlValue::String(unix_now_timestamp_string()))
         }
         "set_config" | "pg_catalog.set_config" if args.len() == 3 => args.get(1).cloned(),
-        "concat" | "pg_catalog.concat" => Some(SqlValue::String(
+        "concat" | "pg_catalog.concat" if oracle::simple_case::enabled() => Some(SqlValue::String(
             args.iter()
                 .filter(|value| !matches!(value, SqlValue::Null))
                 .map(SqlValue::to_cell)
@@ -3900,6 +3900,30 @@ fn scalar_argument_type(arg_types: Option<&[Option<String>]>, index: usize) -> O
     arg_types?.get(index)?.as_deref()
 }
 
+fn concat_arguments<'a>(
+    args: &'a [SqlValue],
+    arg_types: Option<&'a [Option<String>]>,
+) -> impl Iterator<Item = String> + 'a {
+    let oracle_mode = oracle::simple_case::enabled();
+    args.iter()
+        .enumerate()
+        .filter(|(_, value)| !matches!(value, SqlValue::Null))
+        .map(move |(index, value)| {
+            if oracle_mode {
+                return value.to_cell();
+            }
+            if let SqlValue::Bool(value) = value {
+                return if *value { "t" } else { "f" }.to_owned();
+            }
+            let text = value.to_cell();
+            scalar_argument_type(arg_types, index)
+                .filter(|kind| matches!(*kind, "date" | "timestamp" | "timestamptz"))
+                .and_then(pg_type_oid_by_name)
+                .and_then(|oid| render_statement_temporal_output(oid, &text))
+                .unwrap_or(text)
+        })
+}
+
 fn eval_substring_call(
     args: &[SqlValue],
     arg_types: Option<&[Option<String>]>,
@@ -3931,6 +3955,31 @@ pub(crate) fn eval_compatibility_function_value(
     args: &[SqlValue],
     arg_types: Option<&[Option<String>]>,
 ) -> Result<Option<SqlValue>> {
+    // These functions use the output type of each argument and skip NULLs.
+    // The strict bit and bytea dispatchers below must not handle their calls.
+    match name {
+        "concat" | "pg_catalog.concat" => {
+            return Ok(Some(SqlValue::String(
+                concat_arguments(args, arg_types).collect(),
+            )));
+        }
+        "concat_ws" | "pg_catalog.concat_ws" => {
+            let Some(separator) = args.first() else {
+                return Err(SqlError::InvalidSql(
+                    "concat_ws expects a separator argument".to_string(),
+                ));
+            };
+            if matches!(separator, SqlValue::Null) {
+                return Ok(Some(SqlValue::Null));
+            }
+            return Ok(Some(SqlValue::String(
+                concat_arguments(&args[1..], arg_types.and_then(|types| types.get(1..)))
+                    .collect::<Vec<_>>()
+                    .join(&separator.to_cell()),
+            )));
+        }
+        _ => {}
+    }
     if arg_types.is_some_and(|arg_types| geometric_function_pg_type(name, arg_types).is_some()) {
         return Ok(None);
     }
@@ -3970,6 +4019,18 @@ pub(crate) fn eval_compatibility_function_value(
         flatten_array_json(array, &mut flattened);
         let mut expanded = args[1..args.len() - 1].to_vec();
         expanded.extend(flattened.into_iter().map(json_to_sql_value));
+        if matches!(
+            target.as_str(),
+            "concat" | "pg_catalog.concat" | "concat_ws" | "pg_catalog.concat_ws"
+        ) {
+            let element_type = scalar_argument_type(arg_types, args.len() - 1)
+                .and_then(|pg_type| pg_type.strip_suffix("[]"));
+            let mut expanded_types = (1..args.len() - 1)
+                .map(|index| scalar_argument_type(arg_types, index).map(str::to_owned))
+                .collect::<Vec<_>>();
+            expanded_types.resize_with(expanded.len(), || element_type.map(str::to_owned));
+            return eval_compatibility_function_value(&target, &expanded, Some(&expanded_types));
+        }
         return eval_compatibility_function_value(&target, &expanded, None);
     }
     if let Some(value) = crate::pg_hash::eval_scalar_hash(name, args, arg_types)? {
@@ -4304,30 +4365,6 @@ pub(crate) fn eval_compatibility_function_value(
                 },
             ))
         }
-        "concat" | "pg_catalog.concat" => Ok(Some(SqlValue::String(
-            args.iter()
-                .filter(|value| !matches!(value, SqlValue::Null))
-                .map(SqlValue::to_cell)
-                .collect::<String>(),
-        ))),
-        "concat_ws" | "pg_catalog.concat_ws" => {
-            let Some(separator) = args.first() else {
-                return Err(SqlError::InvalidSql(
-                    "concat_ws expects a separator argument".to_string(),
-                ));
-            };
-            if matches!(separator, SqlValue::Null) {
-                return Ok(Some(SqlValue::Null));
-            }
-            Ok(Some(SqlValue::String(
-                args[1..]
-                    .iter()
-                    .filter(|value| !matches!(value, SqlValue::Null))
-                    .map(SqlValue::to_cell)
-                    .collect::<Vec<_>>()
-                    .join(&separator.to_cell()),
-            )))
-        }
         "chr" | "pg_catalog.chr" => {
             require_arg_count("chr", args, 1)?;
             if matches!(args[0], SqlValue::Null) {
@@ -4374,6 +4411,31 @@ pub(crate) fn eval_compatibility_function_value(
                 }
                 _ => Ok(Some(eval_to_char(args)?)),
             }
+        }
+        "length" | "pg_catalog.length" if !oracle::simple_case::enabled() => {
+            require_arg_count("length", args, 1)?;
+            let pg_type = scalar_argument_type(arg_types, 0).unwrap_or("unknown");
+            if pg_type != "unknown"
+                && pg_type_oid_by_name(pg_type).is_some_and(|oid| {
+                    !crate::routine_overloads::builtin_accepts_typed_arguments(
+                        "length",
+                        &[Some(oid)],
+                    )
+                })
+            {
+                return Err(SqlError::coded(
+                    "42883",
+                    format!("function {name}({}) does not exist", common_type_display(pg_type)),
+                    None,
+                    Some("No function matches the given name and argument types. You might need to add explicit type casts.".into()),
+                ));
+            }
+            if let ("bpchar", SqlValue::String(value)) = (pg_type, &args[0]) {
+                return Ok(Some(SqlValue::Int(
+                    value.trim_end_matches(' ').chars().count() as i64,
+                )));
+            }
+            Ok(Some(text_length_value(&args[0], false)))
         }
         "char_length"
         | "pg_catalog.char_length"

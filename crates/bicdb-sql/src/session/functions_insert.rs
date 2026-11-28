@@ -1226,20 +1226,15 @@ impl<'db> SqlSession<'db> {
             }
             self.records_from_insert_default_values(&table, schema.as_deref())?
         } else {
+            let source = insert.source.as_ref().expect("checked source above");
             if columns.is_empty() {
                 let Some(schema) = schema.as_deref() else {
                     return Err(SqlError::Unsupported(
                         "INSERT without a column list requires a table schema".to_string(),
                     ));
                 };
-                columns = schema
-                    .columns
-                    .iter()
-                    .filter(|column| !column.hidden && column.generated_expr.is_none())
-                    .map(|column| column.name.clone())
-                    .collect();
+                columns = implicit_insert_columns(self.db_ref(), schema, source)?;
             }
-            let source = insert.source.as_ref().expect("checked source above");
             // PostgreSQL: without a column list the values fill the leading
             // columns and the rest take their defaults; a list must match.
             if let Some(width) = self.insert_source_width(source, &ctes)? {
@@ -1266,6 +1261,7 @@ impl<'db> SqlSession<'db> {
                 }
                 validate_integer_text_literals(schema, &columns, source)?;
                 validate_generated_always_insert(
+                    self.db_ref(),
                     schema,
                     &columns,
                     source,
@@ -4568,6 +4564,28 @@ fn insert_upsert_whole_row(row: &mut SqlRow, alias: &str, schema: &TableSchema) 
             fields,
         }),
     );
+}
+
+/// PostgreSQL VALUES targets follow visible column order, including each
+/// generated slot that may be filled by DEFAULT. Preserve the target order
+/// used by other source forms and by the Oracle profile.
+pub(super) fn implicit_insert_columns(
+    db: &BicDb,
+    schema: &TableSchema,
+    source: &Query,
+) -> Result<Vec<String>> {
+    let include_generated = matches!(source.body.as_ref(), SetExpr::Values(_))
+        && schema
+            .columns
+            .iter()
+            .any(|column| column.generated_expr.is_some())
+        && !oracle::is_oracle_database(db)?;
+    Ok(schema
+        .columns
+        .iter()
+        .filter(|column| !column.hidden && (include_generated || column.generated_expr.is_none()))
+        .map(|column| column.name.clone())
+        .collect())
 }
 
 fn insert_width_error(message: &str) -> SqlError {

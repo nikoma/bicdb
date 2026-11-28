@@ -113,3 +113,55 @@ fn cold_describe_obeys_catalog_reservation() {
 fn warm_describe_obeys_catalog_reservation() {
     metadata_reservation(Reader::Describe, true);
 }
+
+#[test]
+fn cached_view_row_type_obeys_its_catalog_reservation() {
+    for mode in [StorageMode::EmbeddedMemory, StorageMode::ServerPaged] {
+        let root = tempfile::tempdir().unwrap();
+        let mut db =
+            BicDb::open_with_config(root.path(), DbConfig::default().with_storage_mode(mode))
+                .unwrap();
+        let (view_oid, table_oid) = {
+            let mut sql = SqlSession::new(&mut db);
+            sql.execute(
+                "CREATE TABLE source_table(id int); \
+                 CREATE VIEW source_view AS SELECT id FROM source_table;",
+            )
+            .unwrap();
+            let oid = |sql: &mut SqlSession<'_>, name| {
+                let rows = sql
+                    .execute(&format!(
+                        "SELECT reltype FROM pg_class WHERE relname = '{name}'"
+                    ))
+                    .unwrap()
+                    .rows;
+                let [SqlValue::Int(oid)] = rows[0].as_slice() else {
+                    panic!("expected relation type OID: {rows:?}");
+                };
+                i32::try_from(*oid).unwrap()
+            };
+            (oid(&mut sql, "source_view"), oid(&mut sql, "source_table"))
+        };
+        let definition = bicdb_sql::pg_table_row_type_definition(&db, view_oid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(definition.0, "source_view");
+        assert_eq!(definition.1, vec![("id".into(), "int4".into())]);
+
+        let owner = db.begin_transaction().unwrap();
+        let token = owner
+            .reserve_catalog_collections(&["__bicdb_pg_views".into()])
+            .unwrap();
+        let error = bicdb_sql::pg_table_row_type_definition(&db, view_oid).unwrap_err();
+        assert_eq!(error.sqlstate(), "40001");
+        assert!(bicdb_sql::pg_table_row_type_definition(&db, table_oid)
+            .unwrap()
+            .is_some());
+        owner.release_catalog_scope(&token).unwrap();
+        owner.rollback().unwrap();
+        assert_eq!(
+            bicdb_sql::pg_table_row_type_definition(&db, view_oid).unwrap(),
+            Some(definition)
+        );
+    }
+}

@@ -3849,6 +3849,7 @@ pub(crate) fn is_virtual_table(table: &str) -> bool {
             | "information_schema.table_constraints"
             | "information_schema.key_column_usage"
             | "information_schema.constraint_column_usage"
+            | "information_schema.column_column_usage"
             | "information_schema.check_constraints"
             | "information_schema.sequences"
             | "information_schema.schemata"
@@ -4065,6 +4066,7 @@ pub(crate) fn virtual_rows(db: &BicDb, table: &str) -> Result<Vec<BTreeMap<Strin
         "information_schema.routines" => information_schema_routines(db),
         "information_schema.parameters" => information_schema_parameters(db),
         "information_schema.table_constraints" => information_schema_table_constraints(db),
+        "information_schema.column_column_usage" => information_schema_column_column_usage(db),
         "information_schema.key_column_usage" => information_schema_key_column_usage(db),
         "information_schema.constraint_column_usage" => {
             information_schema_constraint_column_usage(db)
@@ -5498,6 +5500,13 @@ pub(crate) fn virtual_table_column_types(table: &str) -> Option<Vec<(String, Opt
             ("column_name", "name"),
             ("ordinal_position", "int4"),
             ("position_in_unique_constraint", "int4"),
+        ],
+        "information_schema.column_column_usage" => &[
+            ("table_catalog", "name"),
+            ("table_schema", "name"),
+            ("table_name", "name"),
+            ("column_name", "name"),
+            ("dependent_column", "name"),
         ],
         "information_schema.constraint_column_usage" => &[
             ("table_catalog", "name"),
@@ -8146,6 +8155,51 @@ pub(crate) fn information_schema_key_column_usage(
                     column,
                     idx as i64 + 1,
                 ));
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn information_schema_column_column_usage(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    let mut rows = Vec::new();
+    for schema in list_schemas(db)? {
+        let table = [
+            schema.schema_name.clone(),
+            catalog_display_name(&schema.name),
+        ];
+        for dependent in schema.columns.iter().filter(|column| !column.hidden) {
+            let Some(expression) = &dependent.generated_expr else {
+                continue;
+            };
+            let Ok(expr) = parse_check_expression(expression) else {
+                continue;
+            };
+            if crate::planner::expr_contains_subquery(&expr) {
+                continue;
+            }
+            let mut referenced = BTreeSet::new();
+            let _ = sqlparser::ast::visit_expressions(&expr, |expr| {
+                if let Some((name, _)) = generation_column_reference(&table, expr) {
+                    if name != dependent.name
+                        && (name == "tableoid"
+                            || schema.column(&name).is_some_and(|column| {
+                                !column.hidden && column.generated_expr.is_none()
+                            }))
+                    {
+                        referenced.insert(name);
+                    }
+                }
+                ControlFlow::<()>::Continue(())
+            });
+            for name in referenced {
+                rows.push(virtual_row([
+                    ("table_catalog", crate::search_path::current_catalog_value()),
+                    ("table_schema", SqlValue::String(table[0].clone())),
+                    ("table_name", SqlValue::String(table[1].clone())),
+                    ("column_name", SqlValue::String(name)),
+                    ("dependent_column", SqlValue::String(dependent.name.clone())),
+                ]));
             }
         }
     }

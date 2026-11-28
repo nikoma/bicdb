@@ -40,6 +40,19 @@ pub(crate) use row_locks::is_read_committed_lock_refresh;
 mod scan_fts;
 mod xml_mapping;
 
+pub(crate) enum RelationRowSchema {
+    Table(Arc<TableSchema>),
+    View(Arc<TableSchema>),
+}
+
+impl RelationRowSchema {
+    fn schema(&self) -> &TableSchema {
+        match self {
+            Self::Table(schema) | Self::View(schema) => schema,
+        }
+    }
+}
+
 /// Rows resolved per batch by the streaming scan path.
 ///
 /// Bounds peak memory to one batch of decoded records. Large enough that the

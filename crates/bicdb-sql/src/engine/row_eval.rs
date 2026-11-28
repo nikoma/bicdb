@@ -1481,7 +1481,7 @@ impl<'db> SqlEngine<'db> {
                 {
                     return Ok(value);
                 }
-                let source = crate::slot_types::current_table(&ident.value);
+                let source = crate::slot_types::current_row_schema(&ident.value);
                 if source.is_none() {
                     if let Some(value) = context
                         .row_lookup
@@ -3394,7 +3394,7 @@ impl<'db> SqlEngine<'db> {
                 {
                     return Ok(value);
                 }
-                let source = crate::slot_types::current_table(&ident.value);
+                let source = crate::slot_types::current_row_schema(&ident.value);
                 if source.is_none() {
                     if let Some(value) = scalar_sql_row_value_for_relation_alias(row, &ident.value)
                     {

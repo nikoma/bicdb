@@ -21,7 +21,10 @@ use std::sync::Arc;
 #[derive(Clone)]
 enum RelationTypes {
     Schema(Arc<TableSchema>),
-    Columns(Rc<[RelationColumn]>),
+    Columns {
+        columns: Rc<[RelationColumn]>,
+        row_schema: Option<Arc<TableSchema>>,
+    },
 }
 
 #[derive(Clone)]
@@ -50,7 +53,7 @@ impl RelationTypes {
                 .or_else(|| {
                     crate::postgres_system_column_pg_type(column).map(|kind| Some(kind.to_string()))
                 }),
-            Self::Columns(columns) => {
+            Self::Columns { columns, .. } => {
                 columns
                     .iter()
                     .find(|entry| entry.name == column)
@@ -120,6 +123,25 @@ pub(crate) fn register_columns_with_collations(
     types: &[Option<String>],
     collations: &[Option<String>],
 ) {
+    register_projected_columns(qualifier, columns, types, collations, None);
+}
+
+pub(crate) fn register_view(
+    qualifier: &str,
+    columns: &[String],
+    cte: &CteResult,
+    row_schema: Arc<TableSchema>,
+) {
+    register_projected_columns(qualifier, columns, &cte.column_types, &[], Some(row_schema));
+}
+
+fn register_projected_columns(
+    qualifier: &str,
+    columns: &[String],
+    types: &[Option<String>],
+    collations: &[Option<String>],
+    row_schema: Option<Arc<TableSchema>>,
+) {
     let columns = columns
         .iter()
         .enumerate()
@@ -129,7 +151,13 @@ pub(crate) fn register_columns_with_collations(
             collation: collations.get(index).cloned().flatten(),
         })
         .collect::<Rc<[_]>>();
-    register(qualifier, RelationTypes::Columns(columns));
+    register(
+        qualifier,
+        RelationTypes::Columns {
+            columns,
+            row_schema,
+        },
+    );
 }
 
 pub(crate) fn register_cte(qualifier: &str, columns: &[String], cte: &CteResult) {
@@ -154,15 +182,24 @@ pub(crate) fn current_schema_qualifier_matches(parts: &[String]) -> Option<bool>
             if !alias.eq_ignore_ascii_case(qualifier) {
                 continue;
             }
-            let same = matches!(types, RelationTypes::Schema(schema) if schema.name == relation);
+            let same = match types {
+                RelationTypes::Schema(schema)
+                | RelationTypes::Columns {
+                    row_schema: Some(schema),
+                    ..
+                } => schema.name == relation,
+                RelationTypes::Columns {
+                    row_schema: None, ..
+                } => false,
+            };
             matches = Some(matches.unwrap_or(true) && same);
         }
         matches
     })
 }
 
-/// The exact table bound to a whole-row reference in this query.
-pub(crate) fn current_table(qualifier: &str) -> Option<Arc<TableSchema>> {
+/// The exact named relation bound to a whole-row reference in this query.
+pub(crate) fn current_row_schema(qualifier: &str) -> Option<Arc<TableSchema>> {
     FRAMES.with(|frames| {
         let frames = frames.borrow();
         let mut sources = frames
@@ -170,8 +207,15 @@ pub(crate) fn current_table(qualifier: &str) -> Option<Arc<TableSchema>> {
             .relations
             .iter()
             .filter(|(name, _)| name.eq_ignore_ascii_case(qualifier));
-        let (_, RelationTypes::Schema(schema)) = sources.next()? else {
-            return None;
+        let schema = match &sources.next()?.1 {
+            RelationTypes::Schema(schema)
+            | RelationTypes::Columns {
+                row_schema: Some(schema),
+                ..
+            } => schema,
+            RelationTypes::Columns {
+                row_schema: None, ..
+            } => return None,
         };
         sources.next().is_none().then(|| Arc::clone(schema))
     })
@@ -234,7 +278,7 @@ pub(crate) fn lookup_key_collation(key: &str) -> Option<Option<String>> {
             &key[index + 1..],
             |types, column| match types {
                 RelationTypes::Schema(schema) => schema.column(column)?.collation.clone(),
-                RelationTypes::Columns(columns) => columns
+                RelationTypes::Columns { columns, .. } => columns
                     .iter()
                     .find(|entry| entry.name == column)?
                     .collation

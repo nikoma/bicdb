@@ -763,7 +763,7 @@ impl<'db> SqlEngine<'db> {
         let qualifier = &alias.name.value;
         let (old_names, types): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
         let new_names = table_alias_columns(table, qualifier, &alias.columns, &old_names)?;
-        let collations = if let Some(schema) = schema {
+        let collations = if let Some(RelationRowSchema::Table(schema)) = schema {
             old_names
                 .iter()
                 .map(|name| schema.column(name)?.collation.clone())
@@ -1095,7 +1095,8 @@ impl<'db> SqlEngine<'db> {
                     .unwrap_or(&[]),
                 &cte.columns,
             )?;
-            crate::slot_types::register_cte(&alias_name, &columns, &cte);
+            let row_schema = Arc::new(catalog_view_schema(self.db_ref(), view)?);
+            crate::slot_types::register_view(&alias_name, &columns, &cte, row_schema);
             let rows = cte
                 .rows
                 .iter()

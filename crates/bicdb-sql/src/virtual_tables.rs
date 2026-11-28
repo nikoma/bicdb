@@ -1317,6 +1317,13 @@ pub(crate) fn eval_virtual_value(
             if let Some(value) = eval_fts_function_value(&name, &args, Some(&arg_types))? {
                 return Ok(value);
             }
+            if matches!(name.as_str(), "concat" | "pg_catalog.concat") {
+                if let Some(value) =
+                    eval_compatibility_function_value(&name, &args, Some(&arg_types))?
+                {
+                    return Ok(value);
+                }
+            }
             eval_catalog_function_value(&name, &args).ok_or_else(|| {
                 SqlError::Unsupported(format!(
                     "function {} is not supported on virtual catalog rows",

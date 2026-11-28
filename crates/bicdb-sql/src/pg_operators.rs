@@ -986,6 +986,26 @@ fn operand_display(operand: &OperandType) -> &str {
     operand.as_deref().map(display_type).unwrap_or("unknown")
 }
 
+pub(crate) fn numeric_concat_error(left: Option<&str>, right: Option<&str>) -> Option<SqlError> {
+    let (left, right) = (left?, right?);
+    // Text concatenation is the only built-in candidate for two numeric types.
+    let numeric = |pg_type: &str| pg_type_spec(pg_type).is_some_and(|spec| spec.category == 'N');
+    if oracle::simple_case::enabled()
+        || !numeric(left)
+        || !numeric(right)
+        || pg_cast_allows(left, "text", PgCastContext::Implicit)
+        || pg_cast_allows(right, "text", PgCastContext::Implicit)
+    {
+        return None;
+    }
+    Some(SqlError::coded(
+        "42883",
+        format!("operator does not exist: {} || {}", display_type(left), display_type(right)),
+        None,
+        Some("No operator matches the given name and argument types. You might need to add explicit type casts.".into()),
+    ))
+}
+
 /// Statement binder state: the operator catalog, the search path, and the
 /// FROM scopes enclosing the expression being visited.
 struct Binder<'s, 'db> {
@@ -1114,6 +1134,17 @@ impl Binder<'_, '_> {
     }
 
     fn bind_expr(&mut self, expr: &mut Expr) -> Result<()> {
+        if self.operators.is_empty()
+            && !matches!(
+                expr,
+                Expr::BinaryOp {
+                    op: BinaryOperator::StringConcat,
+                    ..
+                }
+            )
+        {
+            return Ok(());
+        }
         match expr {
             Expr::BinaryOp { left, op, right } => {
                 let Some((schema, name)) = binary_operator_name(op) else {
@@ -1126,16 +1157,16 @@ impl Binder<'_, '_> {
                     }
                     return Ok(());
                 }
-                if schema.is_none() && !self.has_user_candidates(None, &name, false) {
+                let check_concat =
+                    *op == BinaryOperator::StringConcat && !oracle::simple_case::enabled();
+                let has_candidates =
+                    schema.is_some() || self.has_user_candidates(None, &name, false);
+                if !has_candidates && !check_concat {
                     return Ok(());
                 }
-                let candidates = operator_candidates(
-                    self.operators,
-                    &self.path,
-                    schema.as_deref(),
-                    &name,
-                    false,
-                );
+                let candidates = || {
+                    operator_candidates(self.operators, &self.path, schema.as_deref(), &name, false)
+                };
                 let (Ok(left_type), Ok(right_type)) =
                     (self.operand_type(left), self.operand_type(right))
                 else {
@@ -1145,7 +1176,7 @@ impl Binder<'_, '_> {
                         if let [Candidate {
                             user: Some(operator),
                             ..
-                        }] = candidates.as_slice()
+                        }] = candidates().as_slice()
                         {
                             if !operator.is_shell() {
                                 let operator = (*operator).clone();
@@ -1156,6 +1187,17 @@ impl Binder<'_, '_> {
                     }
                     return Ok(());
                 };
+                let concat_error = || {
+                    if check_concat {
+                        numeric_concat_error(left_type.as_deref(), right_type.as_deref())
+                    } else {
+                        None
+                    }
+                };
+                if !has_candidates {
+                    return concat_error().map_or(Ok(()), Err);
+                }
+                let candidates = candidates();
                 let describe = || {
                     format!(
                         "{} {} {}",
@@ -1197,7 +1239,12 @@ impl Binder<'_, '_> {
                             None,
                         ));
                     }
-                    Resolution::NotFound | Resolution::Ambiguous { user: false } => {}
+                    Resolution::NotFound => {
+                        if let Some(error) = concat_error() {
+                            return Err(error);
+                        }
+                    }
+                    Resolution::Ambiguous { user: false } => {}
                 }
             }
             Expr::Function(function)
@@ -1339,7 +1386,11 @@ impl sqlparser::ast::VisitorMut for Binder<'_, '_> {
 
 /// Whether any expression of `statement` names an operator `binds` would
 /// consider, so statements without one are never cloned.
-fn mentions_bindable_operator(statement: &Statement, operators: &[OperatorSchema]) -> bool {
+fn mentions_bindable_operator(
+    statement: &Statement,
+    operators: &[OperatorSchema],
+    check_concat: bool,
+) -> bool {
     let binary = operators
         .iter()
         .filter(|operator| operator.id.left.is_some())
@@ -1355,17 +1406,23 @@ fn mentions_bindable_operator(statement: &Statement, operators: &[OperatorSchema
             Expr::BinaryOp {
                 op: BinaryOperator::PGCustomBinaryOperator(_),
                 ..
-            } => true,
+            } => !operators.is_empty(),
             Expr::BinaryOp { op, .. } => {
-                binary_operator_name(op).is_some_and(|(_, name)| binary.contains(name.as_str()))
+                (check_concat && *op == BinaryOperator::StringConcat)
+                    || (!binary.is_empty()
+                        && binary_operator_name(op)
+                            .is_some_and(|(_, name)| binary.contains(name.as_str())))
             }
             Expr::UnaryOp { op, .. } => {
                 unary_operator_name(op).is_some_and(|name| prefix.contains(name))
             }
-            Expr::Function(function) => function
-                .name
-                .to_string()
-                .eq_ignore_ascii_case(crate::parse_compat_postfix::PREFIX_OPERATOR_FUNCTION),
+            Expr::Function(function) => {
+                !operators.is_empty()
+                    && function
+                        .name
+                        .to_string()
+                        .eq_ignore_ascii_case(crate::parse_compat_postfix::PREFIX_OPERATOR_FUNCTION)
+            }
             _ => false,
         };
         if found {
@@ -1377,14 +1434,15 @@ fn mentions_bindable_operator(statement: &Statement, operators: &[OperatorSchema
     .is_break()
 }
 
-/// The user-defined operators `statement` may bind, or `None` when it names
-/// none of them (statements are then executed exactly as written).
+/// The user-defined operators `statement` may bind. PostgreSQL also checks
+/// numeric concatenation against declared types before a query can read rows.
 pub(crate) fn operators_to_bind(
     db: &BicDb,
     statement: &Statement,
 ) -> Result<Option<Arc<Vec<OperatorSchema>>>> {
     let operators = user_operators(db)?;
-    if operators.is_empty()
+    let check_concat = !oracle::simple_case::enabled();
+    if (operators.is_empty() && !check_concat)
         || matches!(
             statement,
             Statement::CreateFunction(_)
@@ -1393,7 +1451,7 @@ pub(crate) fn operators_to_bind(
                 | Statement::AlterOperator(_)
                 | Statement::DropOperator(_)
         )
-        || !mentions_bindable_operator(statement, &operators)
+        || !mentions_bindable_operator(statement, &operators, check_concat)
     {
         return Ok(None);
     }

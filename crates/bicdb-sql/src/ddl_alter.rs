@@ -2055,7 +2055,7 @@ pub(crate) fn user_type_column_from_data_type(
         }
         return Ok(Some(user_type.column_type(array)));
     }
-    if let Some(schema) = table_row_schema_by_type_name(db, &schema_name, &name)? {
+    if let Some(schema) = relation_row_schema_by_type_name(db, &schema_name, &name)? {
         return Ok(Some(table_row_type_column(&schema, array)));
     }
     Err(SqlError::undefined_type(if schema_name == "public" {
@@ -2636,7 +2636,147 @@ pub(crate) fn identity_options(column: &ColumnDef) -> Result<Option<(String, &[S
     Ok(None)
 }
 
+pub(crate) fn validate_create_generation_options(table: &str, column: &ColumnDef) -> Result<()> {
+    let expressions = column
+        .options
+        .iter()
+        .filter(|option| {
+            matches!(
+                option.option,
+                ColumnOption::Generated {
+                    generation_expr: Some(_),
+                    ..
+                }
+            )
+        })
+        .count();
+    if expressions == 0 {
+        return Ok(());
+    }
+    let problem = if expressions > 1 {
+        "multiple generation clauses specified"
+    } else if serial_type(&column.data_type).is_some()
+        || column
+            .options
+            .iter()
+            .any(|option| matches!(option.option, ColumnOption::Default(_)))
+    {
+        "both default and generation expression specified"
+    } else if identity_options(column)?.is_some() {
+        "both identity and generation expression specified"
+    } else {
+        return Ok(());
+    };
+    let name = ident_value(&column.name);
+    Err(SqlError::data_exception(
+        "42601",
+        format!("{problem} for column \"{name}\" of table \"{table}\""),
+        None,
+    ))
+}
+
+fn generation_relation_matches(table: &[String], qualifier: &[String]) -> bool {
+    qualifier == table || matches!(qualifier, [name] if Some(name) == table.last())
+}
+
+pub(crate) fn generation_column_reference(table: &[String], expr: &Expr) -> Option<(String, bool)> {
+    match expr {
+        Expr::Identifier(ident) => Some((ident_value(ident), true)),
+        Expr::CompoundIdentifier(parts) => {
+            let (column, qualifier) = parts.split_last()?;
+            let qualifier = qualifier.iter().map(ident_value).collect::<Vec<_>>();
+            generation_relation_matches(table, &qualifier).then(|| (ident_value(column), false))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn validate_create_generated_references(
+    table: &[String],
+    columns: &[ColumnSchema],
+) -> Result<()> {
+    let Some(table_name) = table.last() else {
+        return Ok(());
+    };
+    let whole_row = || {
+        SqlError::with_detail(
+            SqlError::data_exception(
+                "42P17",
+                "cannot use whole-row variable in column generation expression",
+                None,
+            ),
+            "This would cause the generated column to depend on its own value.",
+        )
+    };
+    for sql in columns
+        .iter()
+        .filter_map(|column| column.generated_expr.as_deref())
+    {
+        let expr = parse_check_expression(sql)?;
+        let failure = sqlparser::ast::visit_expressions(&expr, |expr| {
+            match expr {
+                Expr::QualifiedWildcard(name, _)
+                    if generation_relation_matches(table, &object_name_parts(name)) =>
+                {
+                    return ControlFlow::Break(whole_row());
+                }
+                Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+                    return ControlFlow::Break(SqlError::data_exception(
+                        "0A000",
+                        "cannot use subquery in column generation expression",
+                        None,
+                    ));
+                }
+                _ => {}
+            }
+            let Some((name, bare)) = generation_column_reference(table, expr) else {
+                return ControlFlow::Continue(());
+            };
+            if let Some(column) = columns
+                .iter()
+                .find(|column| !column.hidden && column.name == name)
+            {
+                return if column.generated_expr.is_some() {
+                    ControlFlow::Break(SqlError::with_detail(
+                        SqlError::data_exception(
+                            "42P17",
+                            format!("cannot use generated column \"{name}\" in column generation expression"),
+                            None,
+                        ),
+                        "A generated column cannot reference another generated column.",
+                    ))
+                } else {
+                    ControlFlow::Continue(())
+                };
+            }
+            if name == "tableoid" {
+                return ControlFlow::Continue(());
+            }
+            if crate::engine::postgres_system_column_pg_type(&name).is_some() {
+                return ControlFlow::Break(SqlError::data_exception(
+                    "42P10",
+                    format!("cannot use system column \"{name}\" in column generation expression"),
+                    None,
+                ));
+            }
+            if bare && &name == table_name {
+                return ControlFlow::Break(whole_row());
+            }
+            ControlFlow::Break(SqlError::data_exception(
+                "42703",
+                format!("column \"{name}\" does not exist"),
+                None,
+            ))
+        });
+        if let ControlFlow::Break(error) = failure {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_generated_always_insert(
+    db: &BicDb,
     schema: &TableSchema,
     columns: &[String],
     source: &Query,
@@ -2650,10 +2790,7 @@ pub(crate) fn validate_generated_always_insert(
         if overriding_system_value && column.generated_expr.is_none() {
             continue;
         }
-        let Some(position) = columns
-            .iter()
-            .position(|name| name.eq_ignore_ascii_case(&column.name))
-        else {
+        let Some(position) = columns.iter().position(|name| name == &column.name) else {
             continue;
         };
         let only_defaults = match source.body.as_ref() {
@@ -2664,10 +2801,20 @@ pub(crate) fn validate_generated_always_insert(
             _ => false,
         };
         if !only_defaults {
-            return Err(SqlError::generated_always_violation(format!(
+            let error = SqlError::generated_always_violation(format!(
                 "cannot insert a non-DEFAULT value into column \"{}\"",
                 column.name
-            )));
+            ));
+            return Err(
+                if column.generated_expr.is_some() && !oracle::is_oracle_database(db)? {
+                    SqlError::with_detail(
+                        error,
+                        format!("Column \"{}\" is a generated column.", column.name),
+                    )
+                } else {
+                    error
+                },
+            );
         }
     }
     Ok(())

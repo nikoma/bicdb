@@ -4367,6 +4367,11 @@ impl<'db> SqlSession<'db> {
         let effects = crate::statement_context::StatementScope::enter();
         let result = self.with_implicit_guc_statement(|session| {
             let _xml_settings = crate::xml::XmlSettingsScope::enter(&session.session_gucs);
+            crate::search_path::require_relation_namespace_usage(
+                session.db_ref(),
+                &session.session_gucs,
+                statement,
+            )?;
             let mut result = session.execute_statement(statement)?;
             session.apply_bytea_output(&mut result);
             Ok(result)
@@ -5226,6 +5231,11 @@ impl<'db> SqlSession<'db> {
             postgres_execution_requires_snapshot(&statement.to_string())
         })?;
         self.refresh_client_statement_snapshot()?;
+        crate::search_path::require_relation_namespace_usage(
+            self.db_ref(),
+            &self.session_gucs,
+            statement,
+        )?;
         if let Some(result) = self.apply_instead_rule(statement)? {
             return Ok(result);
         }

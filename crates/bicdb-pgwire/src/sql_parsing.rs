@@ -3189,6 +3189,43 @@ pub(crate) fn connection_catalog_read_access(
     Ok(db.enter_catalog_read_access(state.tx.as_ref())?)
 }
 
+pub(crate) fn prepared_catalog_result_oids(
+    db: &BicDb,
+    sql: &str,
+    parameter_oids: &[i32],
+) -> Option<Vec<i32>> {
+    let null_params = parameter_oids
+        .iter()
+        .map(|oid| {
+            bicdb_sql::pg_type_name_by_oid(*oid)
+                .map_or_else(|| "NULL".to_string(), |name| format!("NULL::{name}"))
+        })
+        .collect::<Vec<_>>();
+    let sql = substitute_parameters(sql, &null_params).ok()?;
+    let projection = mutating_with_describe_sql(&sql).or_else(|| {
+        find_top_level_keyword(&sql, "returning")?;
+        let statements = Parser::parse_sql(&PostgreSqlDialect {}, &sql).ok()?;
+        let [statement] = statements.as_slice() else {
+            return None;
+        };
+        describe_dml_as_select(statement)
+    });
+    let columns =
+        infer_query_result_columns_for_describe(db, projection.as_deref().unwrap_or(&sql))
+            .ok()??;
+    Some(
+        columns
+            .iter()
+            .map(|(_, pg_type)| {
+                pg_type
+                    .as_deref()
+                    .and_then(|pg_type| oid_for_type_name_with_db(db, pg_type).ok().flatten())
+                    .unwrap_or(25)
+            })
+            .collect(),
+    )
+}
+
 pub(crate) fn parse_message(
     payload: &[u8],
     server: &Arc<PgWireServer>,
@@ -3306,8 +3343,19 @@ fn parse_message_inner(
         infer_parameter_types(db, typed_sql)?
     };
     param_type_oids = resolve_parameter_type_oids(db, param_type_oids, inferred)?;
+    let catalog_entry = (!name.is_empty()
+        && !bicdb_sql::oracle::is_oracle_profile(&server.config.sql_profile))
+    .then(|| {
+        PreparedStatementCatalogEntry::new(
+            source_sql,
+            param_type_oids.clone(),
+            prepared_catalog_result_oids(db, &sql, &param_type_oids),
+            false,
+        )
+    });
     Ok(ParsedStatementMessage {
         name,
+        catalog_entry,
         statement: PreparedStatement {
             sql,
             param_type_oids,
@@ -3419,14 +3467,18 @@ pub(crate) fn bind_message_for_connection(
     payload: &[u8],
     server: &Arc<PgWireServer>,
     state: &ConnectionState,
-) -> Result<(String, Portal, bool)> {
+) -> Result<(String, Portal, bool, String)> {
     let _catalog_owner = connection_catalog_read_access(server, state)?;
     let xml_document = state
         .session_state
         .session_gucs()
         .get("xmloption")
         .is_some_and(|mode| mode == "document");
-    bind_message(payload, &state.prepared, server, xml_document)
+    let (portal_name, portal, has_parameters) =
+        bind_message(payload, &state.prepared, server, xml_document)?;
+    let mut offset = portal_name.len() + 1;
+    let statement_name = read_cstr(payload, &mut offset)?;
+    Ok((portal_name, portal, has_parameters, statement_name))
 }
 
 pub(crate) fn describe_message(
@@ -3435,6 +3487,7 @@ pub(crate) fn describe_message(
     server: &Arc<PgWireServer>,
     state: &mut ConnectionState,
 ) -> Result<()> {
+    let _prepared_catalog = PreparedStatementCatalogScope::enter(&state.prepared_catalog);
     let mut catalog_owner = connection_catalog_read_access(server, state)?;
     let mut idx = 0;
     let target = *payload
@@ -3704,6 +3757,7 @@ pub(crate) fn execute_message(
     server: &Arc<PgWireServer>,
     state: &mut ConnectionState,
 ) -> Result<PortalExecuteResult> {
+    let _prepared_catalog = PreparedStatementCatalogScope::enter(&state.prepared_catalog);
     let source = portal_source_sql_from_execute_payload(payload, state).unwrap_or_default();
     let normalized = normalize_executable_sql(&source);
     let ending = delegation::transaction_end(&source, &normalized)?;
@@ -3905,6 +3959,7 @@ pub(crate) fn close_message_with_server(
     match target {
         b'S' => {
             state.prepared.remove(&name);
+            state.prepared_catalog.remove(&name);
         }
         b'P' => {
             if let Some(portal) = state.portals.remove(&name) {

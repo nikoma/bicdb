@@ -159,3 +159,112 @@ fn regclass_exact_lookup_keeps_unrelated_reservations_available_and_affected_rea
         );
     }
 }
+
+#[test]
+fn unauthorized_schemas_are_skipped_during_search_path_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let mut sql = SqlSession::new(&mut db);
+    sql.execute(
+        "CREATE ROLE path_reader;
+         CREATE SCHEMA hidden_path;
+         CREATE SCHEMA visible_path;
+         CREATE TABLE hidden_path.path_shared(v int);
+         CREATE TABLE visible_path.path_shared(v int);
+         INSERT INTO hidden_path.path_shared VALUES (17);
+         INSERT INTO visible_path.path_shared VALUES (23);
+         CREATE VIEW public.path_shared_view WITH (security_invoker) AS
+             SELECT v FROM hidden_path.path_shared;
+         GRANT SELECT ON hidden_path.path_shared, visible_path.path_shared,
+             public.path_shared_view TO path_reader;
+         GRANT INSERT ON hidden_path.path_shared TO path_reader;
+         GRANT USAGE, CREATE ON SCHEMA visible_path TO path_reader;
+         SET ROLE path_reader;
+         SET search_path = hidden_path, visible_path",
+    )
+    .unwrap();
+    assert_eq!(
+        sql.execute("SELECT current_schema(), v FROM path_shared")
+            .unwrap()
+            .rows,
+        [[SqlValue::String("visible_path".into()), SqlValue::Int(23)]]
+    );
+    for statement in [
+        "SELECT v FROM hidden_path.path_shared",
+        "SELECT 1 WHERE false AND EXISTS (SELECT 1 FROM hidden_path.path_shared)",
+        "INSERT INTO hidden_path.path_shared VALUES (31)",
+    ] {
+        let error = sql.execute(statement).unwrap_err();
+        assert_eq!(error.sqlstate(), "42501", "{statement}");
+        assert!(
+            error
+                .to_string()
+                .contains("permission denied for schema hidden_path"),
+            "{statement}: {error}"
+        );
+    }
+    assert_eq!(
+        sql.execute("SELECT v FROM public.path_shared_view")
+            .unwrap()
+            .rows,
+        [[SqlValue::Int(17)]]
+    );
+    sql.execute("CREATE TABLE path_created(v int)").unwrap();
+    assert_eq!(
+        sql.execute("SELECT to_regclass('visible_path.path_created') IS NOT NULL")
+            .unwrap()
+            .rows,
+        [[SqlValue::Bool(true)]]
+    );
+
+    sql.execute(
+        "RESET ROLE; GRANT USAGE ON SCHEMA hidden_path TO path_reader; SET ROLE path_reader",
+    )
+    .unwrap();
+    assert_eq!(
+        sql.execute("SELECT current_schema(), v FROM path_shared")
+            .unwrap()
+            .rows,
+        [[SqlValue::String("hidden_path".into()), SqlValue::Int(17)]]
+    );
+    assert_eq!(
+        sql.execute("CREATE TABLE path_not_created(v int)")
+            .unwrap_err()
+            .sqlstate(),
+        "42501"
+    );
+}
+
+#[test]
+fn drop_owned_keeps_the_namespace_and_quoted_relation_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let mut sql = SqlSession::new(&mut db);
+    sql.execute(
+        "CREATE ROLE drop_owned_scope;
+         CREATE SCHEMA \"Owned.Scope\";
+         GRANT USAGE, CREATE ON SCHEMA \"Owned.Scope\" TO drop_owned_scope;
+         CREATE TABLE public.\"Relation.Name\"(id int);
+         SET ROLE drop_owned_scope;
+         CREATE TABLE \"Owned.Scope\".\"Relation.Name\"(id int);
+         CREATE VIEW \"Owned.Scope\".\"View.Name\" AS SELECT id FROM \"Owned.Scope\".\"Relation.Name\";
+         RESET ROLE",
+    )
+    .unwrap();
+
+    sql.execute("DROP OWNED BY drop_owned_scope").unwrap();
+    let result = sql
+        .execute(
+            "SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+             WHERE c.relname IN ('Relation.Name','View.Name') ORDER BY n.nspname,c.relname",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [[
+            SqlValue::String("public".into()),
+            SqlValue::String("Relation.Name".into())
+        ]]
+    );
+    sql.execute("DROP ROLE drop_owned_scope").unwrap();
+}

@@ -95,13 +95,18 @@ fn parse(sql: &str) -> Option<(Vec<RoleSpec>, Option<RoleSpec>, bool, bool)> {
 }
 
 /// `"schema"."name"` for a relation's storage name.
-fn relation_sql(storage: &str) -> String {
+fn relation_sql(namespace: &str, storage: &str) -> String {
     let quote = super::not_null_constraints::quote;
-    catalog_display_name(storage)
-        .split('.')
-        .map(quote)
-        .collect::<Vec<_>>()
-        .join(".")
+    let namespace = if namespace.is_empty() {
+        "public"
+    } else {
+        namespace
+    };
+    format!(
+        "{}.{}",
+        quote(namespace),
+        quote(&catalog_display_name(storage))
+    )
 }
 
 impl<'a> SqlSession<'a> {
@@ -192,8 +197,11 @@ impl<'a> SqlSession<'a> {
             let names = views
                 .iter()
                 .filter(|view| view.materialized == materialized)
-                .map(|view| relation_sql(&view.name))
-                .collect::<Vec<_>>();
+                .map(|view| {
+                    let namespace = relation_catalog_namespace(self.db_ref(), &view.name)?;
+                    Ok(relation_sql(&namespace, &view.name))
+                })
+                .collect::<Result<Vec<_>>>()?;
             if !names.is_empty() {
                 let kind = if materialized {
                     "MATERIALIZED VIEW"
@@ -216,7 +224,7 @@ impl<'a> SqlSession<'a> {
                 "DROP TABLE {}{suffix}",
                 tables
                     .iter()
-                    .map(|schema| relation_sql(&schema.name))
+                    .map(|schema| relation_sql(&schema.schema_name, &schema.name))
                     .collect::<Vec<_>>()
                     .join(", ")
             ));

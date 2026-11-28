@@ -2545,6 +2545,69 @@ pub(crate) fn pg_array_type_element(array_type: &str) -> Option<&'static str> {
     pg_type_spec(element).map(|spec| spec.name)
 }
 
+// These extensions have native implementations in the PostgreSQL frontend.
+const AVAILABLE_POSTGRES_EXTENSIONS: &[(&str, &str, &str)] = &[
+    (
+        "hstore",
+        "1.8",
+        "data type for storing sets of (key, value) pairs",
+    ),
+    (
+        "pg_trgm",
+        "1.6",
+        "text similarity measurement and index searching based on trigrams",
+    ),
+    ("pgcrypto", "1.4", "cryptographic functions"),
+    ("plpgsql", "1.0", "PL/pgSQL procedural language"),
+    (
+        "uuid-ossp",
+        "1.1",
+        "generate universally unique identifiers (UUIDs)",
+    ),
+];
+
+pub(crate) const PG_AVAILABLE_EXTENSION_COLUMNS: [(&str, &str); 4] = [
+    ("name", "name"),
+    ("default_version", "text"),
+    ("installed_version", "text"),
+    ("comment", "text"),
+];
+
+fn default_postgres_extension_version(name: &str) -> Option<&'static str> {
+    AVAILABLE_POSTGRES_EXTENSIONS
+        .iter()
+        .find_map(|(extension, version, _)| {
+            extension.eq_ignore_ascii_case(name).then_some(*version)
+        })
+}
+
+pub(crate) fn pg_available_extension_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    let installed = list_extensions(db)?;
+    Ok(AVAILABLE_POSTGRES_EXTENSIONS
+        .iter()
+        .map(|&(name, version, comment)| {
+            let installed_version = if name == "plpgsql" {
+                Some(version)
+            } else {
+                installed
+                    .iter()
+                    .find(|entry| entry.name == name)
+                    .map(|entry| entry.version.as_deref().unwrap_or(version))
+            };
+            virtual_row([
+                ("name", SqlValue::String(name.into())),
+                ("default_version", SqlValue::String(version.into())),
+                (
+                    "installed_version",
+                    installed_version
+                        .map_or(SqlValue::Null, |value| SqlValue::String(value.into())),
+                ),
+                ("comment", SqlValue::String(comment.into())),
+            ])
+        })
+        .collect())
+}
+
 pub(crate) fn pg_extension_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
     let mut rows = vec![virtual_row([
         ("oid", SqlValue::Int(PLPGSQL_EXTENSION_OID)),
@@ -2575,10 +2638,13 @@ pub(crate) fn pg_extension_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlVa
                     ("extrelocatable", SqlValue::Bool(false)),
                     (
                         "extversion",
-                        extension
-                            .version
-                            .map(SqlValue::String)
-                            .unwrap_or_else(|| SqlValue::String("1.0".to_string())),
+                        extension.version.map(SqlValue::String).unwrap_or_else(|| {
+                            SqlValue::String(
+                                default_postgres_extension_version(&extension.name)
+                                    .unwrap_or("1.0")
+                                    .to_string(),
+                            )
+                        }),
                     ),
                     ("extconfig", SqlValue::Null),
                     ("extcondition", SqlValue::Null),

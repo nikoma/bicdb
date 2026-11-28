@@ -87,7 +87,10 @@ fn column_ident(expr: &Expr) -> Option<&Ident> {
     }
 }
 
-fn coalesce_ref(schema: &TableSchema, expression: &Expr) -> Option<ColumnRef> {
+pub(crate) fn column_coalesce_index_field<'a>(
+    schema: &'a TableSchema,
+    expression: &Expr,
+) -> Option<(&'a ColumnSchema, IndexField)> {
     let Expr::Function(function) = strip(expression) else {
         return None;
     };
@@ -109,6 +112,11 @@ fn coalesce_ref(schema: &TableSchema, expression: &Expr) -> Option<ColumnRef> {
     if !matches!(field, IndexField::Coalesce { .. }) {
         return None;
     }
+    Some((column, field))
+}
+
+fn coalesce_ref(schema: &TableSchema, expression: &Expr) -> Option<ColumnRef> {
+    let (column, field) = column_coalesce_index_field(schema, expression)?;
     Some(ColumnRef {
         field: IndexPredicate::Field { field },
         value_type: comparable_type(column),

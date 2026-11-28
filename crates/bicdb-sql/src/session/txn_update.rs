@@ -1777,6 +1777,7 @@ impl<'db> SqlSession<'db> {
                 | IndexField::OracleLowerV1(inner)
                 | IndexField::OracleLowerNationalV1(inner)
                 | IndexField::Trim(inner)
+                | IndexField::TrimTrailingSpaces(inner)
                 | IndexField::TimestampDay(inner)
                 | IndexField::Coalesce { field: inner, .. } => {
                     index_field_touches(inner, touches, primary_key_columns)

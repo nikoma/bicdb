@@ -85,3 +85,68 @@ fn virtual_generated_columns_compute_and_report_v() {
         vec![vec![SqlValue::Int(50)]]
     );
 }
+
+#[test]
+fn raw_inherit_resolves_each_relation_on_the_session_search_path() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut sql = SqlSession::new(&mut db);
+    for statement in [
+        r#"CREATE SCHEMA "ddl.bind""#,
+        "CREATE TABLE public.path_parent(id int, value int)",
+        "CREATE TABLE public.path_child(id int, value int)",
+        "INSERT INTO public.path_child VALUES (90, 9)",
+        r#"SET search_path = "ddl.bind", public"#,
+        "CREATE TABLE path_parent(id int, value int GENERATED ALWAYS AS (id * 2) VIRTUAL)",
+        r#"CREATE TABLE "Other.Parent"(id int, value int GENERATED ALWAYS AS (id * 3) VIRTUAL)"#,
+        r#"CREATE TABLE "Path.Child"(id int, value int GENERATED ALWAYS AS (id * 4) VIRTUAL)"#,
+        r#"INSERT INTO "Path.Child"(id) VALUES (7)"#,
+        "CREATE TABLE plain_child(id int, value int)",
+    ] {
+        sql.execute(statement).unwrap();
+    }
+
+    for statement in [
+        "ALTER TABLE plain_child INHERIT path_parent",
+        r#"ALTER TABLE "Path.Child" INHERIT public.path_parent"#,
+    ] {
+        assert_eq!(sql.execute(statement).unwrap_err().sqlstate(), "42804");
+    }
+
+    sql.execute(r#"ALTER TABLE "Path.Child" INHERIT path_parent, INHERIT "Other.Parent""#)
+        .unwrap();
+    sql.execute("ALTER TABLE public.path_child INHERIT public.path_parent")
+        .unwrap();
+    for (query, id) in [
+        ("SELECT id FROM path_parent", 7),
+        (r#"SELECT id FROM "Other.Parent""#, 7),
+        ("SELECT id FROM public.path_parent", 90),
+    ] {
+        assert_eq!(
+            sql.execute(query).unwrap().rows,
+            vec![vec![SqlValue::Int(id)]]
+        );
+    }
+
+    sql.execute("BEGIN").unwrap();
+    sql.execute(r#"ALTER TABLE "Path.Child" NO INHERIT "Other.Parent", NO INHERIT path_parent"#)
+        .unwrap();
+    assert!(sql
+        .execute("SELECT id FROM path_parent")
+        .unwrap()
+        .rows
+        .is_empty());
+    sql.execute("ROLLBACK").unwrap();
+    assert_eq!(
+        sql.execute("SELECT id FROM path_parent").unwrap().rows,
+        vec![vec![SqlValue::Int(7)]]
+    );
+
+    sql.execute("ALTER TABLE public.path_child NO INHERIT public.path_parent")
+        .unwrap();
+    assert!(sql
+        .execute("SELECT id FROM public.path_parent")
+        .unwrap()
+        .rows
+        .is_empty());
+}

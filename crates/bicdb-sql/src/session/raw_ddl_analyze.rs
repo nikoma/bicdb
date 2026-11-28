@@ -847,12 +847,16 @@ impl<'db> SqlSession<'db> {
         use crate::persistence_ddl::PersistenceDdl;
         match ddl {
             PersistenceDdl::Inherit {
-                table,
+                mut table,
                 if_exists,
                 parents,
             } => {
+                crate::search_path::bind_raw_relation(self.db_ref(), &mut table);
+                let table = relation_name(&table)?;
                 let mut result = SqlResult::command("ALTER TABLE");
-                for (parent, inherit) in parents {
+                for (mut parent, inherit) in parents {
+                    crate::search_path::bind_raw_relation(self.db_ref(), &mut parent);
+                    let parent = relation_name(&parent)?;
                     result = self.alter_table_inheritance(&table, if_exists, &parent, inherit)?;
                 }
                 Ok(result)

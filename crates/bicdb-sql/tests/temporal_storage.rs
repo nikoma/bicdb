@@ -1308,3 +1308,147 @@ fn interval_justify_checks_carries_and_aligns_signs() {
         );
     }
 }
+
+#[test]
+fn interval_postgres_verbose_uses_first_nonzero_sign_and_wide_components() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute("SET IntervalStyle = postgres_verbose")
+        .unwrap();
+    for (input, expected) in [
+        ("1 second", "@ 1 sec"),
+        ("-1 second", "@ 1 sec ago"),
+        ("-2 days 1 second", "@ 2 days -1 sec ago"),
+        ("2 days -1 second", "@ 2 days -1 sec"),
+        ("-1 year 2 days 1.5 secs", "@ 1 year -2 days -1.5 secs ago"),
+        ("-2147483648 months", "@ 178956970 years 8 mons ago"),
+        ("-2147483648 days", "@ 2147483648 days ago"),
+        (
+            "-9223372036854775808 us",
+            "@ 2562047788 hours 54.775808 secs ago",
+        ),
+        (
+            "100000000y 10mon -1000000000d -100000h -10min -10.000001s ago",
+            "@ 100000000 years 10 mons -1000000000 days -100000 hours -10 mins -10.000001 secs ago",
+        ),
+    ] {
+        assert_eq!(
+            session
+                .execute(&format!("SELECT interval '{input}'"))
+                .unwrap()
+                .rows,
+            vec![vec![SqlValue::String(expected.to_string())]],
+            "{input}",
+        );
+    }
+    for input in [
+        "-2 days 1 second",
+        "3 months -2 days -1 second",
+        "-1 second",
+        "-2147483648 months",
+    ] {
+        assert_eq!(
+            session
+                .execute(&format!(
+                    "SELECT (interval '{input}'::text)::interval = interval '{input}'"
+                ))
+                .unwrap()
+                .rows,
+            vec![vec![SqlValue::Bool(true)]],
+            "{input}",
+        );
+    }
+    let error = session
+        .execute("SELECT interval '@ 2147483648 months ago'")
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "22015");
+}
+
+#[test]
+fn typed_interval_operations_read_verbose_minima_without_loosening_sql_input() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute("SET IntervalStyle = postgres_verbose")
+        .unwrap();
+    for (expression, expected) in [
+        (
+            "justify_interval(interval '-2147483648 days -24 hrs')",
+            "@ 5965232 years 4 mons 9 days ago",
+        ),
+        (
+            "justify_hours(interval '-9223372036854775808 us')",
+            "@ 106751991 days 4 hours 54.775808 secs ago",
+        ),
+        (
+            "interval '-2147483648 days' - interval '-2147483648 days'",
+            "@ 0",
+        ),
+        (
+            "interval '-9223372036854775808 us' + interval '1 us'",
+            "@ 2562047788 hours 54.775807 secs ago",
+        ),
+    ] {
+        assert_eq!(
+            session
+                .execute(&format!("SELECT {expression}"))
+                .unwrap()
+                .rows,
+            vec![vec![SqlValue::String(expected.to_string())]],
+            "{expression}",
+        );
+    }
+    for (expression, expected) in [
+        ("-interval '-2147483648 days'", "22008"),
+        ("-interval '-9223372036854775808 us'", "22008"),
+        ("interval '@ 2147483648 days ago'", "22015"),
+        ("'@ 2562047788 hours 54.775808 secs ago'::interval", "22015"),
+        ("justify_interval('@ 2147483648 days ago')", "22015"),
+    ] {
+        assert_eq!(
+            session
+                .execute(&format!("SELECT {expression}"))
+                .unwrap_err()
+                .sqlstate(),
+            expected,
+            "{expression}",
+        );
+    }
+}
+
+#[test]
+fn interval_aggregates_keep_component_sums_and_result_types() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    let result = session
+        .execute(
+            "SELECT sum(span), avg(span) FROM (VALUES
+         (interval '1 mon -2 days'), (interval '-4 mons 6 days 1.5 sec'),
+         (interval '25 hours')) AS spans(span)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.column_types,
+        vec![Some("interval".into()), Some("interval".into())]
+    );
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            SqlValue::String("-3 mons +4 days 25:00:01.5".into()),
+            SqlValue::String("-1 mons +1 day 16:20:00.5".into()),
+        ]]
+    );
+    for sql in [
+        "SELECT avg(span) FROM (VALUES (interval '2147483647 days'),(interval '2147483647 days')) spans(span)",
+        "SELECT sum(span) FROM (VALUES (interval 'infinity'),(interval '-infinity')) spans(span)",
+        "SELECT sum(span) FROM (VALUES (interval 'infinity'),(interval '2147483647 days'),(interval '1 day')) spans(span)",
+    ] {
+        let error = session.execute(sql).unwrap_err();
+        assert_eq!(error.sqlstate(), "22008", "{sql}");
+        assert_eq!(error.postgres_message(), "interval out of range", "{sql}");
+    }
+}

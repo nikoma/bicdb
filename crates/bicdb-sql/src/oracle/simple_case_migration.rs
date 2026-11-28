@@ -31,6 +31,7 @@ pub(super) fn national_field(schema: Option<&TableSchema>, field: &IndexField) -
         IndexField::Lower(inner)
         | IndexField::Upper(inner)
         | IndexField::Trim(inner)
+        | IndexField::TrimTrailingSpaces(inner)
         | IndexField::Coalesce { field: inner, .. } => national_field(schema, inner),
         IndexField::FirstNonNull(fields) => {
             fields.iter().any(|field| national_field(schema, field))
@@ -58,6 +59,7 @@ fn convert_field(schema: Option<&TableSchema>, field: &mut IndexField) {
             };
         }
         IndexField::Trim(inner)
+        | IndexField::TrimTrailingSpaces(inner)
         | IndexField::TimestampDay(inner)
         | IndexField::Coalesce { field: inner, .. } => convert_field(schema, inner),
         IndexField::FirstNonNull(fields) => fields

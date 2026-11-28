@@ -4460,25 +4460,24 @@ pub(crate) fn eval_compatibility_function_value(
                 },
             )))
         }
-        "lower" | "pg_catalog.lower" => {
-            require_arg_count("lower", args, 1)?;
+        "lower" | "pg_catalog.lower" | "upper" | "pg_catalog.upper" => {
+            require_arg_count(name.rsplit('.').next().unwrap_or(name), args, 1)?;
             if matches!(args[0], SqlValue::Null) {
                 return Ok(Some(SqlValue::Null));
             }
-            // One function with the `lower(col)` index key: see
-            // `bicdb_core::index_key_upper`.
-            Ok(Some(SqlValue::String(oracle::simple_case::lower(
-                &args[0].to_cell(),
-            ))))
-        }
-        "upper" | "pg_catalog.upper" => {
-            require_arg_count("upper", args, 1)?;
-            if matches!(args[0], SqlValue::Null) {
-                return Ok(Some(SqlValue::Null));
-            }
-            Ok(Some(SqlValue::String(oracle::simple_case::upper(
-                &args[0].to_cell(),
-            ))))
+            let text = args[0].to_cell();
+            let text = if !oracle::simple_case::enabled()
+                && scalar_argument_type(arg_types, 0) == Some("bpchar")
+            {
+                text.trim_end_matches(' ')
+            } else {
+                &text
+            };
+            let mapped = match name {
+                "lower" | "pg_catalog.lower" => oracle::simple_case::lower(text),
+                _ => oracle::simple_case::upper(text),
+            };
+            Ok(Some(SqlValue::String(mapped)))
         }
         "initcap" | "pg_catalog.initcap" => {
             require_arg_count("initcap", args, 1)?;
@@ -4522,8 +4521,14 @@ pub(crate) fn eval_compatibility_function_value(
                 return Ok(Some(SqlValue::Null));
             }
             let text = args[0].to_cell();
-            let interval = PgInterval::from_postgres_text(&text)
-                .map_err(|error| postgres_interval_input_error(&text, error))?;
+            let source_type = arg_types
+                .and_then(|types| types.first())
+                .and_then(Option::as_deref);
+            let interval = match source_type {
+                Some("interval") => PgInterval::from_rendered_postgres_text(&text),
+                _ => PgInterval::from_postgres_text(&text),
+            }
+            .map_err(|error| postgres_interval_input_error(&text, error))?;
             let interval = match name.strip_prefix("pg_catalog.").unwrap_or(name) {
                 "justify_hours" => interval.justify_hours(),
                 "justify_days" => interval.justify_days(),

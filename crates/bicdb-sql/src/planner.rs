@@ -4531,6 +4531,7 @@ pub(crate) fn collect_index_column_heads(fields: &[IndexField], out: &mut BTreeS
             | IndexField::OracleLowerV1(inner)
             | IndexField::OracleLowerNationalV1(inner)
             | IndexField::Trim(inner)
+            | IndexField::TrimTrailingSpaces(inner)
             | IndexField::TimestampDay(inner)
             | IndexField::Coalesce { field: inner, .. } => {
                 collect_index_column_heads(std::slice::from_ref(inner), out);

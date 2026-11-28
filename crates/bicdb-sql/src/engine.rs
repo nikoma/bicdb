@@ -2787,13 +2787,16 @@ fn composite_sql_row_value_for_relation_alias(row: &SqlRow, alias: &str) -> Opti
     })
 }
 
-fn hydrate_relation_composite(db: &BicDb, value: SqlValue) -> SqlValue {
+fn hydrate_relation_composite(
+    db: &BicDb,
+    source: Option<Arc<TableSchema>>,
+    value: SqlValue,
+) -> SqlValue {
     let SqlValue::Composite(mut composite) = value else {
         return value;
     };
-    let schema = load_schema(db, &composite.type_name)
-        .ok()
-        .flatten()
+    let schema = source
+        .or_else(|| load_schema_shared(db, &composite.type_name).ok().flatten())
         .or_else(|| {
             let field_names = composite
                 .fields
@@ -2809,7 +2812,7 @@ fn hydrate_relation_composite(db: &BicDb, value: SqlValue) -> SqlValue {
                     .eq(field_names.iter().cloned())
             });
             let found = matches.next()?;
-            matches.next().is_none().then_some(found)
+            matches.next().is_none().then(|| Arc::new(found))
         });
     let Some(schema) = schema else {
         return SqlValue::Composite(composite);
@@ -4115,6 +4118,14 @@ pub(crate) fn row_columns_expr_pg_type<'a>(
     if let Expr::Function(function) = expr {
         let name = object_name(&function.name).ok()?.to_ascii_lowercase();
         let bare_name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+        if matches!(bare_name, "sum" | "avg") {
+            if let [arg] = function_args(function).as_slice() {
+                let input_type = row_columns_expr_pg_type(db, arg, columns.iter().copied());
+                if input_type.as_deref() == Some("interval") {
+                    return input_type;
+                }
+            }
+        }
         if matches!(
             bare_name,
             "coalesce" | "nullif" | "greatest" | "least" | "ifnull"

@@ -2195,7 +2195,12 @@ pub(crate) fn pg_type_rows_for_db(db: &BicDb) -> Result<Vec<BTreeMap<String, Sql
         let relation_oid = table_oids(db).get(&schema.name).copied().unwrap_or(0);
         let type_oid = schema.row_type_oid();
         let array_oid = schema.row_array_type_oid();
+        let display_name = catalog_display_name(&schema.name);
         let mut type_row = pg_type_row(&schema.name, type_oid, 0, array_oid, false);
+        type_row.insert(
+            "typname".to_string(),
+            SqlValue::String(display_name.clone()),
+        );
         type_row.insert("typnamespace".to_string(), SqlValue::Int(namespace));
         type_row.insert("typtype".to_string(), SqlValue::String("c".to_string()));
         type_row.insert("typcategory".to_string(), SqlValue::String("C".to_string()));
@@ -2223,6 +2228,10 @@ pub(crate) fn pg_type_rows_for_db(db: &BicDb) -> Result<Vec<BTreeMap<String, Sql
         rows.push(type_row);
 
         let mut array_row = pg_type_row(&format!("_{}", schema.name), array_oid, type_oid, 0, true);
+        array_row.insert(
+            "typname".to_string(),
+            SqlValue::String(format!("_{display_name}")),
+        );
         array_row.insert("typnamespace".to_string(), SqlValue::Int(namespace));
         array_row.insert("typalign".to_string(), SqlValue::String("d".to_string()));
         rows.push(array_row);
@@ -9267,6 +9276,7 @@ pub(crate) fn index_field_attnum(
         | IndexField::OracleLowerV1(_)
         | IndexField::OracleLowerNationalV1(_)
         | IndexField::Trim(_)
+        | IndexField::TrimTrailingSpaces(_)
         | IndexField::TimestampDay(_)
         | IndexField::Coalesce { .. }
         | IndexField::FirstNonNull(_) => None,

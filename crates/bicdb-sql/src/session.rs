@@ -8029,18 +8029,17 @@ pub(crate) fn index_expr_collation_oid(columns: &[ColumnSchema], expr: &Expr) ->
             let [argument] = arguments.as_slice() else {
                 return Ok(0);
             };
-            let ident = match unwrap_nested_expr(argument) {
-                Expr::Identifier(ident) => Some(ident),
-                Expr::CompoundIdentifier(parts) => parts.last(),
-                _ => None,
-            };
+            let ident = case_function_argument_column(argument).map(|(ident, _)| ident);
             Ok(ident
                 .and_then(|ident| {
                     columns
                         .iter()
                         .find(|column| column.name == ident_value(ident))
                 })
-                .filter(|column| column.pg_type == "text" && column.user_type.is_none())
+                .filter(|column| {
+                    matches!(column.pg_type.as_str(), "text" | "bpchar")
+                        && column.user_type.is_none()
+                })
                 .map(ColumnSchema::collation_oid)
                 .unwrap_or(0))
         }

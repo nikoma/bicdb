@@ -4603,6 +4603,7 @@ impl<'db> SqlSession<'db> {
                 | IndexField::OracleLowerV1(inner)
                 | IndexField::OracleLowerNationalV1(inner)
                 | IndexField::Trim(inner)
+                | IndexField::TrimTrailingSpaces(inner)
                 | IndexField::Coalesce { field: inner, .. } => has_timestamp_day(inner),
                 IndexField::FirstNonNull(fields) => fields.iter().any(has_timestamp_day),
                 _ => false,

@@ -9,6 +9,7 @@ use num_bigint::{BigInt, BigUint};
 use num_traits::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::net::Ipv6Addr;
 use thiserror::Error;
@@ -1796,6 +1797,23 @@ impl PgInterval {
         Self::from_postgres_text_with_field_range(value, None)
     }
 
+    pub(crate) fn from_rendered_postgres_text(value: &str) -> Result<Self, PgCanonicalValueError> {
+        let parsed = Self::from_postgres_text(value);
+        if matches!(
+            &parsed,
+            Err(PgCanonicalValueError::TemporalOverflow("interval")
+                | PgCanonicalValueError::TemporalFieldOverflow("interval"))
+        ) && value.starts_with("@ ")
+            && value.ends_with(" ago")
+        {
+            // Verbose output can print the magnitude of a negative minimum,
+            // which its strictly bounded input grammar cannot read back.
+            // For an already typed value apply AGO before decoding its fields.
+            return parse_postgres_interval(value, None, true).or(parsed);
+        }
+        parsed
+    }
+
     pub(crate) fn from_postgres_text_with_field_range(
         value: &str,
         fields: Option<&str>,
@@ -1807,7 +1825,7 @@ impl PgInterval {
         if value.starts_with('P') {
             return parse_iso_interval(value);
         }
-        parse_postgres_interval(original, fields)
+        parse_postgres_interval(original, fields, false)
     }
 
     pub fn to_postgres_text(self) -> String {
@@ -1859,40 +1877,46 @@ impl PgInterval {
     }
 
     pub fn to_postgres_verbose_text(self) -> String {
-        if self.months <= 0 && self.days <= 0 && self.micros <= 0 {
-            let positive = self.checked_neg_components().unwrap_or(self);
-            if positive == Self::ZERO {
-                return "@ 0".to_string();
-            }
-            return format!("{} ago", positive.to_verbose_components());
+        if !self.is_finite() {
+            return self.to_postgres_text();
         }
-        self.to_verbose_components()
-    }
-
-    fn to_verbose_components(self) -> String {
+        if self == Self::ZERO {
+            return "@ 0".to_string();
+        }
+        // The first nonzero field determines whether to display the interval
+        // with "ago". Widen before applying that sign to stored minima.
+        let ago = [i64::from(self.months), i64::from(self.days), self.micros]
+            .into_iter()
+            .find(|field| *field != 0)
+            .is_some_and(|field| field < 0);
+        let sign = if ago { -1_i64 } else { 1_i64 };
+        let months = i64::from(self.months) * sign;
+        let days = i64::from(self.days) * sign;
+        let micros = i128::from(self.micros) * i128::from(sign);
         let mut parts = vec!["@".to_string()];
-        let years = self.months / 12;
-        let months = self.months % 12;
-        push_verbose_interval_part(&mut parts, i64::from(years), "year", "years");
-        push_verbose_interval_part(&mut parts, i64::from(months), "mon", "mons");
-        push_verbose_interval_part(&mut parts, i64::from(self.days), "day", "days");
-        let sign = if self.micros < 0 { -1 } else { 1 };
-        let magnitude = i128::from(self.micros).abs();
-        let hours = i64::try_from(magnitude / 3_600_000_000).unwrap_or(i64::MAX) * sign;
-        let minutes =
-            i64::try_from(magnitude % 3_600_000_000 / 60_000_000).unwrap_or(i64::MAX) * sign;
-        let seconds = magnitude % 60_000_000;
-        push_verbose_interval_part(&mut parts, hours, "hour", "hours");
-        push_verbose_interval_part(&mut parts, minutes, "min", "mins");
+        push_verbose_interval_part(&mut parts, months / 12, "year", "years");
+        push_verbose_interval_part(&mut parts, months % 12, "mon", "mons");
+        push_verbose_interval_part(&mut parts, days, "day", "days");
+        push_verbose_interval_part(&mut parts, (micros / 3_600_000_000) as i64, "hour", "hours");
+        push_verbose_interval_part(
+            &mut parts,
+            (micros % 3_600_000_000 / 60_000_000) as i64,
+            "min",
+            "mins",
+        );
+        let seconds = micros % 60_000_000;
         if seconds != 0 {
-            let mut value = format_interval_decimal_micros(seconds);
-            if sign < 0 {
-                value.insert(0, '-');
-            }
-            parts.push(format!("{value} secs"));
+            let value = format_interval_decimal_micros(seconds.abs());
+            let sign = if seconds < 0 { "-" } else { "" };
+            let unit = if seconds.abs() == 1_000_000 {
+                "sec"
+            } else {
+                "secs"
+            };
+            parts.push(format!("{sign}{value} {unit}"));
         }
-        if parts.len() == 1 {
-            parts.push("0".to_string());
+        if ago {
+            parts.push("ago".to_string());
         }
         parts.join(" ")
     }
@@ -2052,26 +2076,13 @@ impl PgInterval {
         if self.is_negative_infinity() {
             return Ok(Self::POSITIVE_INFINITY);
         }
-        self.checked_neg_components()
-            .map_err(|_| PgCanonicalValueError::IntervalOutOfRange)?
-            .finite_arithmetic_result()
-    }
-
-    fn checked_neg_components(self) -> Result<Self, PgCanonicalValueError> {
-        Ok(Self {
-            months: self
-                .months
-                .checked_neg()
-                .ok_or(PgCanonicalValueError::TemporalOverflow("interval"))?,
-            days: self
-                .days
-                .checked_neg()
-                .ok_or(PgCanonicalValueError::TemporalOverflow("interval"))?,
-            micros: self
-                .micros
-                .checked_neg()
-                .ok_or(PgCanonicalValueError::TemporalOverflow("interval"))?,
-        })
+        let overflow = || PgCanonicalValueError::IntervalOutOfRange;
+        Self {
+            months: self.months.checked_neg().ok_or_else(overflow)?,
+            days: self.days.checked_neg().ok_or_else(overflow)?,
+            micros: self.micros.checked_neg().ok_or_else(overflow)?,
+        }
+        .finite_arithmetic_result()
     }
 
     pub fn checked_add(self, other: Self) -> Result<Self, PgCanonicalValueError> {
@@ -2453,10 +2464,10 @@ fn add_interval_unit(
         IntervalInputUnit::Month => {
             let (numerator, denominator) = interval_decimal_ratio(amount)?;
             let whole = (&numerator / &denominator)
-                .to_i64()
+                .to_i32()
                 .ok_or(PgCanonicalValueError::TemporalOverflow("interval"))?;
             *months = months
-                .checked_add(whole)
+                .checked_add(i64::from(whole))
                 .ok_or(PgCanonicalValueError::TemporalOverflow("interval"))?;
             let remainder_days = (numerator % &denominator) * BigInt::from(30_i8);
             let whole_days = (&remainder_days / &denominator)
@@ -2644,6 +2655,7 @@ fn tokenize_postgres_interval(value: &str) -> Result<Vec<&str>, PgCanonicalValue
 fn parse_postgres_interval(
     value: &str,
     fields: Option<&str>,
+    signed_rendered_fields: bool,
 ) -> Result<PgInterval, PgCanonicalValueError> {
     let invalid = || invalid_temporal("interval", value);
     let tokens = tokenize_postgres_interval(value)?;
@@ -2651,6 +2663,7 @@ fn parse_postgres_interval(
     let ago = tokens
         .next_if(|token| token.eq_ignore_ascii_case("ago"))
         .is_some();
+    let apply_ago_to_fields = ago && signed_rendered_fields;
     if !ago && tokens.len() == 1 {
         match tokens.peek().unwrap().to_ascii_lowercase().as_str() {
             "infinity" | "+infinity" => return Ok(PgInterval::POSITIVE_INFINITY),
@@ -2679,6 +2692,15 @@ fn parse_postgres_interval(
             continue;
         }
 
+        let signed = if apply_ago_to_fields {
+            match token.strip_prefix('-') {
+                Some(magnitude) => Cow::Borrowed(magnitude),
+                None => Cow::Owned(format!("-{}", token.strip_prefix('+').unwrap_or(token))),
+            }
+        } else {
+            Cow::Borrowed(token)
+        };
+        let token = signed.as_ref();
         let mask = if token.contains(':') {
             micros = parse_interval_clock_micros(token, fields)?;
             unit = Some(IntervalInputUnit::Day);
@@ -2726,18 +2748,24 @@ fn parse_postgres_interval(
     if awaiting_amount || seen == 0 {
         return Err(invalid());
     }
-    let mut interval = PgInterval {
-        months: i32::try_from(months)
-            .map_err(|_| PgCanonicalValueError::TemporalOverflow("interval"))?,
-        days: i32::try_from(days)
-            .map_err(|_| PgCanonicalValueError::TemporalOverflow("interval"))?,
-        micros,
+    let overflow = || PgCanonicalValueError::TemporalOverflow("interval");
+    let days = i32::try_from(days).map_err(|_| overflow())?;
+    let (months, days, micros) = if ago && !apply_ago_to_fields {
+        // Years and months can sum to one past i32::MAX before AGO negates
+        // them. A single day or clock field still has its own input bound.
+        (
+            months.checked_neg().ok_or_else(overflow)?,
+            days.checked_neg().ok_or_else(overflow)?,
+            micros.checked_neg().ok_or_else(overflow)?,
+        )
+    } else {
+        (months, days, micros)
     };
-    if ago {
-        // AGO negates raw fields before interpreting an infinity sentinel.
-        interval = interval.checked_neg_components()?;
-    }
-    Ok(interval)
+    Ok(PgInterval {
+        months: i32::try_from(months).map_err(|_| overflow())?,
+        days,
+        micros,
+    })
 }
 
 fn parse_sql_year_month(value: &str) -> Result<Option<i32>, PgCanonicalValueError> {

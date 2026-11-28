@@ -7252,6 +7252,110 @@ fn extended_query_table_rows_use_composite_oid_and_binary_codec() {
 }
 
 #[test]
+fn qualified_table_row_types_keep_catalog_oid_in_text_and_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let path = dir.path().to_path_buf();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        bicdb_pgwire::handle_client(stream, path).unwrap();
+    });
+
+    let mut client = TcpStream::connect(address).unwrap();
+    startup(&mut client);
+    read_until_ready(&mut client);
+    send_query(
+        &mut client,
+        r#"CREATE SCHEMA "row.schema";
+           CREATE TABLE "row.schema"."Named Row" (id int, name text);
+           CREATE TABLE "row.schema"."named row" (id int, name text);
+           CREATE TABLE "row.schema"."Single Field" (id int);
+           INSERT INTO "row.schema"."Named Row" VALUES (1, 'Ada');
+           INSERT INTO "row.schema"."Single Field" VALUES (3);"#,
+    );
+    assert!(read_query_rows(&mut client).is_empty());
+    send_query(
+        &mut client,
+        "SELECT t.oid, a.typname FROM pg_type t JOIN pg_type a ON a.oid = t.typarray          WHERE t.typname = 'Named Row' AND t.typtype = 'c';",
+    );
+    let rows = read_query_rows(&mut client);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0][1], "_Named Row");
+    let oid = rows[0][0].parse::<i32>().unwrap();
+
+    for (sql, expected) in [
+        (r#"SELECT p FROM "row.schema"."Named Row" p"#, "(1,Ada)"),
+        (
+            r#"SELECT ROW(2,'Bob')::"row.schema"."Named Row""#,
+            "(2,Bob)",
+        ),
+    ] {
+        send_query(&mut client, sql);
+        let (rows, oids) = read_query_rows_and_oids(&mut client);
+        assert_eq!(rows, vec![vec![expected]], "{sql}");
+        assert_eq!(oids, vec![oid], "{sql}");
+    }
+
+    send_query(
+        &mut client,
+        r#"SELECT pg_typeof(p)::text FROM "row.schema"."Named Row" p"#,
+    );
+    assert_eq!(
+        read_query_rows(&mut client),
+        vec![vec![r#""row.schema"."Named Row""#]]
+    );
+
+    send_query(
+        &mut client,
+        r#"SELECT p FROM "row.schema"."Single Field" p"#,
+    );
+    assert_eq!(read_query_rows(&mut client), vec![vec!["(3)"]]);
+
+    send_query(
+        &mut client,
+        r#"SELECT p FROM "row.schema"."Named Row" p WHERE FALSE"#,
+    );
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert!(rows.is_empty());
+    assert_eq!(oids, vec![oid]);
+
+    let mut value = Vec::new();
+    value.extend_from_slice(&2_i32.to_be_bytes());
+    value.extend_from_slice(&23_i32.to_be_bytes());
+    value.extend_from_slice(&4_i32.to_be_bytes());
+    value.extend_from_slice(&1_i32.to_be_bytes());
+    value.extend_from_slice(&25_i32.to_be_bytes());
+    value.extend_from_slice(&3_i32.to_be_bytes());
+    value.extend_from_slice(b"Ada");
+
+    send_parse(
+        &mut client,
+        "qualified_parameter",
+        r#"SELECT $1::"row.schema"."Named Row""#,
+        &[oid],
+    );
+    send_bind_binary(
+        &mut client,
+        "",
+        "qualified_parameter",
+        &[(1, value.clone())],
+        &[1],
+    );
+    send_describe_portal(&mut client, "");
+    send_execute(&mut client, "");
+    send_sync(&mut client);
+    let (oids, formats, rows, status) = read_binary_query_result_with_oids(&mut client);
+    assert_eq!(status, b'I');
+    assert_eq!(oids, vec![oid]);
+    assert_eq!(formats, vec![1]);
+    assert_eq!(rows, vec![vec![value]]);
+
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn table_row_type_oids_and_codecs_survive_rename_and_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_path_buf();

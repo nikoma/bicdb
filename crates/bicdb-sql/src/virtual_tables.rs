@@ -19,6 +19,7 @@ pub(crate) fn index_field_is_expression(field: &IndexField) -> bool {
             | IndexField::OracleLowerV1(_)
             | IndexField::OracleLowerNationalV1(_)
             | IndexField::Trim(_)
+            | IndexField::TrimTrailingSpaces(_)
             | IndexField::TimestampDay(_)
             | IndexField::Coalesce { .. }
             | IndexField::FirstNonNull(_)
@@ -3071,6 +3072,7 @@ fn coalesce_index_field(
                 | IndexField::OracleLowerV1(_)
                 | IndexField::OracleLowerNationalV1(_)
                 | IndexField::Trim(_)
+                | IndexField::TrimTrailingSpaces(_)
                 | IndexField::TimestampDay(_)
         ) =>
         {
@@ -3175,6 +3177,41 @@ pub(crate) fn index_field_from_expr(expr: &Expr) -> Result<IndexField> {
     index_field_from_field_ref(&field)
 }
 
+pub(crate) fn case_function_argument_column(expr: &Expr) -> Option<(&Ident, bool)> {
+    let (source, cast_to_text) = match unwrap_nested_expr(expr) {
+        Expr::Cast {
+            expr, data_type, ..
+        } if pg_type_from_data_type(data_type)
+            .is_ok_and(|(pg_type, modifier)| pg_type == "text" && modifier.is_none()) =>
+        {
+            (unwrap_nested_expr(expr), true)
+        }
+        expr => (expr, false),
+    };
+    let column = match source {
+        Expr::Identifier(column) => column,
+        Expr::CompoundIdentifier(parts) => parts.last()?,
+        _ => return None,
+    };
+    Some((column, cast_to_text))
+}
+
+fn case_index_input_for_schema(schema: &TableSchema, expr: &Expr) -> Result<IndexField> {
+    if !oracle::simple_case::enabled() {
+        if let Some((ident, _)) = case_function_argument_column(expr) {
+            if let Some(column) = schema.column(&ident_value(ident)) {
+                if column.pg_type == "bpchar" && column.user_type.is_none() {
+                    let column = Expr::Identifier(Ident::with_quote('"', column.name.clone()));
+                    return Ok(IndexField::TrimTrailingSpaces(Box::new(
+                        index_field_from_expr_for_schema(schema, &column)?,
+                    )));
+                }
+            }
+        }
+    }
+    index_field_from_expr_for_schema(schema, expr)
+}
+
 pub(crate) fn index_field_from_expr_for_schema(
     schema: &TableSchema,
     expr: &Expr,
@@ -3253,7 +3290,7 @@ pub(crate) fn index_field_from_expr_for_schema(
             }
             return Ok(oracle::simple_case::upper_field_for_schema(
                 schema,
-                index_field_from_expr_for_schema(schema, args[0])?,
+                case_index_input_for_schema(schema, args[0])?,
             ));
         }
         Expr::Function(function)
@@ -3273,7 +3310,7 @@ pub(crate) fn index_field_from_expr_for_schema(
             }
             return Ok(oracle::simple_case::lower_field_for_schema(
                 schema,
-                index_field_from_expr_for_schema(schema, args[0])?,
+                case_index_input_for_schema(schema, args[0])?,
             ));
         }
         Expr::Trim {
@@ -4326,6 +4363,9 @@ pub(crate) fn canonical_index_field_for_schema(
         IndexField::Trim(inner) => {
             IndexField::Trim(Box::new(canonical_index_field_for_schema(schema, *inner)))
         }
+        IndexField::TrimTrailingSpaces(inner) => IndexField::TrimTrailingSpaces(Box::new(
+            canonical_index_field_for_schema(schema, *inner),
+        )),
         IndexField::FirstNonNull(fields) => IndexField::FirstNonNull(
             fields
                 .into_iter()
@@ -5826,7 +5866,10 @@ pub(crate) fn index_field_matches(left: &IndexField, right: &IndexField) -> bool
         | (IndexField::OracleLowerNationalV1(left), IndexField::OracleLowerNationalV1(right))
         | (IndexField::Lower(left), IndexField::Lower(right))
         | (IndexField::TimestampDay(left), IndexField::TimestampDay(right))
-        | (IndexField::Trim(left), IndexField::Trim(right)) => index_field_matches(left, right),
+        | (IndexField::Trim(left), IndexField::Trim(right))
+        | (IndexField::TrimTrailingSpaces(left), IndexField::TrimTrailingSpaces(right)) => {
+            index_field_matches(left, right)
+        }
         (IndexField::FirstNonNull(left), IndexField::FirstNonNull(right)) => {
             left.len() == right.len()
                 && left

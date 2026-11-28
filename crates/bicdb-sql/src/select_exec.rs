@@ -2342,9 +2342,17 @@ impl RowAggregate {
             Self::CountExpr(expr, distinct) => {
                 row_aggregate_count(engine, rows, columns, expr, *distinct).map(SqlValue::Int)
             }
-            Self::Sum(expr, distinct) => {
-                reject_oid_numeric_aggregate(engine, expr, columns, "sum")?;
-                row_sum_value(engine, rows, columns, expr, *distinct)
+            Self::Sum(expr, distinct) | Self::Avg(expr, distinct) => {
+                let (_, context) = engine.bound_row_context(columns);
+                row_sum_or_average(
+                    engine,
+                    rows,
+                    expr,
+                    None,
+                    &context,
+                    *distinct,
+                    matches!(self, Self::Avg(..)),
+                )
             }
             Self::ExactSumUnits(aggregate) => {
                 engine.require_exact_decimal_units()?;
@@ -2360,12 +2368,6 @@ impl RowAggregate {
                     engine.check_cancellation()?;
                     engine.eval_slot_row_value(row, &context, expr)
                 })
-            }
-            Self::Avg(expr, distinct) => {
-                reject_oid_numeric_aggregate(engine, expr, columns, "avg")?;
-                average_aggregate_values(row_aggregate_values(
-                    engine, rows, columns, expr, *distinct, false,
-                )?)
             }
             Self::Min(expr) => row_extreme_value(engine, rows, columns, expr, false),
             Self::Max(expr) => row_extreme_value(engine, rows, columns, expr, true),
@@ -2512,10 +2514,17 @@ impl RowAggregate {
                 row_bound_aggregate_count(engine, rows, expr, bound.as_ref(), context, *distinct)
                     .map(SqlValue::Int)
             }
-            Self::Sum(expr, distinct) => {
-                reject_oid_numeric_aggregate(engine, expr, context.column_keys(), "sum")?;
+            Self::Sum(expr, distinct) | Self::Avg(expr, distinct) => {
                 let bound = scope.bind(expr);
-                row_sum_bound_value(engine, rows, expr, bound.as_ref(), context, *distinct)
+                row_sum_or_average(
+                    engine,
+                    rows,
+                    expr,
+                    bound.as_ref(),
+                    context,
+                    *distinct,
+                    matches!(self, Self::Avg(..)),
+                )
             }
             Self::ExactSumUnits(aggregate) => {
                 engine.require_exact_decimal_units()?;
@@ -2530,19 +2539,6 @@ impl RowAggregate {
                     engine.check_cancellation()?;
                     engine.eval_slot_row_value(row, context, expr)
                 })
-            }
-            Self::Avg(expr, distinct) => {
-                reject_oid_numeric_aggregate(engine, expr, context.column_keys(), "avg")?;
-                let bound = scope.bind(expr);
-                average_aggregate_values(row_bound_aggregate_values(
-                    engine,
-                    rows,
-                    expr,
-                    bound.as_ref(),
-                    context,
-                    *distinct,
-                    false,
-                )?)
             }
             Self::Min(expr) => {
                 let bound = scope.bind(expr);
@@ -2738,23 +2734,6 @@ impl RowAggregate {
     }
 }
 
-fn reject_oid_numeric_aggregate(
-    engine: &SqlEngine<'_>,
-    expr: &Expr,
-    columns: &[String],
-    name: &str,
-) -> Result<()> {
-    if row_columns_expr_pg_type(engine.db_ref(), expr, columns.iter().map(String::as_str))
-        .as_deref()
-        == Some("oid")
-    {
-        return Err(SqlError::undefined_function(format!(
-            "function {name}(oid) does not exist"
-        )));
-    }
-    Ok(())
-}
-
 pub(crate) fn eval_row_or_bound_value(
     engine: &SqlEngine<'_>,
     row: &SlotRow,
@@ -2939,17 +2918,44 @@ pub(crate) fn row_bound_xml_agg_value(
     finish_xml_agg(entries, order_by)
 }
 
-pub(crate) fn row_sum_bound_value(
+fn row_sum_or_average(
     engine: &SqlEngine<'_>,
     rows: &[SlotRow],
     expr: &Expr,
     bound: Option<&BoundExpr>,
     context: &BoundRowContext,
     distinct: bool,
+    average: bool,
 ) -> Result<SqlValue> {
-    sum_aggregate_values(row_bound_aggregate_values(
-        engine, rows, expr, bound, context, distinct, false,
-    )?)
+    let arg_type = row_columns_expr_pg_type(
+        engine.db_ref(),
+        expr,
+        context.column_keys().iter().map(String::as_str),
+    );
+    match arg_type.as_deref() {
+        Some("oid") => {
+            let name = if average { "avg" } else { "sum" };
+            return Err(SqlError::undefined_function(format!(
+                "function {name}(oid) does not exist"
+            )));
+        }
+        Some("interval") => {
+            let values = rows.iter().enumerate().map(|(idx, row)| {
+                if idx % 1024 == 0 {
+                    engine.check_cancellation()?;
+                }
+                eval_row_or_bound_value(engine, row, expr, bound, context)
+            });
+            return interval_aggregate_values(values, distinct, average);
+        }
+        _ => {}
+    }
+    let values = row_bound_aggregate_values(engine, rows, expr, bound, context, distinct, false)?;
+    if average {
+        average_aggregate_values(values)
+    } else {
+        sum_aggregate_values(values)
+    }
 }
 
 pub(crate) fn row_bound_aggregate_values(
@@ -3591,18 +3597,6 @@ fn aggregate_key_ordering(
         }
     }
     Ordering::Equal
-}
-
-pub(crate) fn row_sum_value(
-    engine: &SqlEngine<'_>,
-    rows: &[SlotRow],
-    columns: &[String],
-    expr: &Expr,
-    distinct: bool,
-) -> Result<SqlValue> {
-    sum_aggregate_values(row_aggregate_values(
-        engine, rows, columns, expr, distinct, false,
-    )?)
 }
 
 pub(crate) fn row_aggregate_column_name(expr: &Expr) -> String {

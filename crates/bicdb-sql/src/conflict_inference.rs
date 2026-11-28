@@ -584,7 +584,7 @@ fn index_key_identity(schema: &TableSchema, expr: &Expr) -> Option<records::Conf
         [namespace, name] if namespace == "pg_catalog" => name,
         _ => return None,
     };
-    if !matches!(name.as_str(), "lower" | "upper") {
+    if !matches!(name.as_str(), "lower" | "upper" | "coalesce") {
         return None;
     }
     let FunctionArguments::List(list) = &function.args else {
@@ -601,12 +601,25 @@ fn index_key_identity(schema: &TableSchema, expr: &Expr) -> Option<records::Conf
     {
         return None;
     }
+    if name == "coalesce" {
+        let (column, field) = crate::partial_index::column_coalesce_index_field(schema, expr)?;
+        // The executable key admits integer-family promotions, but SQL
+        // arbiter identity also depends on the resolved result type.
+        return (column.user_type.is_none()
+            && projected_expr_pg_type(expr, Some(schema)).as_deref()
+                == Some(column.pg_type.as_str()))
+        .then_some(records::ConflictKeyIdentity::Expression(field));
+    }
     let arguments = positional_function_args(&function.args)?;
     let [argument] = arguments.as_slice() else {
         return None;
     };
-    let column = schema.column(&identity_column(argument)?)?;
-    if column.pg_type != "text" || column.user_type.is_some() {
+    let (ident, cast_to_text) = case_function_argument_column(argument)?;
+    let column = schema.column(&ident_value(ident))?;
+    if column.user_type.is_some()
+        || !matches!(column.pg_type.as_str(), "text" | "bpchar")
+        || cast_to_text && column.pg_type != "bpchar"
+    {
         return None;
     }
     // Resolve qualified and unqualified arguments to the same catalog column.

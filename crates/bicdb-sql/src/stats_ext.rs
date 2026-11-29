@@ -8,6 +8,9 @@
 //! stays empty), which PostgreSQL also shows before ANALYZE.
 
 use crate::*;
+use sqlparser::ast::{Visit, Visitor};
+use sqlparser::tokenizer::Token;
+use std::ops::ControlFlow;
 
 pub(crate) const STATS_COLLECTION: &str = "__bicdb_pg_statistic_ext";
 
@@ -77,6 +80,137 @@ fn syntax(message: impl Into<String>) -> SqlError {
     SqlError::data_exception_public("42601", message.into(), None)
 }
 
+fn unsupported(message: impl Into<String>) -> SqlError {
+    SqlError::data_exception_public("0A000", message.into(), None)
+}
+
+fn statistics_relation(text: &str) -> Result<ObjectName> {
+    let mut parser = sqlparser::parser::Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(text)
+        .map_err(|error| syntax(error.to_string()))?;
+    let name = parser.parse_object_name(false).ok();
+    match name {
+        Some(name) if parser.peek_token().token == Token::EOF => Ok(name),
+        _ => Err(unsupported(
+            "CREATE STATISTICS only supports relation names in the FROM clause",
+        )),
+    }
+}
+
+fn statistics_target(item: &str) -> Result<Expr> {
+    let mut parser = sqlparser::parser::Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(item)
+        .map_err(|error| syntax(error.to_string()))?;
+    let expr = parser
+        .parse_expr()
+        .map_err(|error| syntax(error.to_string()))?;
+    if parser.peek_token().token != Token::EOF {
+        return Err(syntax("unexpected token in statistics target"));
+    }
+    let parenthesized = matches!(expr, Expr::Nested(_));
+    let expr = unwrap_nested_expr(&expr);
+    if matches!(expr, Expr::Tuple(_))
+        || (!parenthesized
+            && !matches!(
+                expr,
+                Expr::Identifier(_)
+                    | Expr::Function(_)
+                    | Expr::Extract { .. }
+                    | Expr::Substring { .. }
+                    | Expr::Trim { .. }
+                    | Expr::Position { .. }
+                    | Expr::Overlay { .. }
+                    | Expr::Ceil { .. }
+                    | Expr::Floor { .. }
+                    | Expr::Cast {
+                        kind: sqlparser::ast::CastKind::Cast,
+                        ..
+                    }
+            ))
+    {
+        return Err(syntax(
+            "statistics targets must be column names, function calls, or parenthesized expressions",
+        ));
+    }
+    Ok(expr.clone())
+}
+
+fn statistics_column_name(expr: &Expr, schema: &TableSchema) -> Option<String> {
+    match unwrap_nested_expr(expr) {
+        Expr::Identifier(ident) => Some(ident_value(ident)),
+        Expr::CompoundIdentifier(parts) => {
+            let (last, qualifier) = parts.split_last()?;
+            let table = catalog_display_name(&schema.name);
+            match qualifier {
+                [name] if ident_value(name) == table => Some(ident_value(last)),
+                [namespace, name]
+                    if ident_value(namespace) == schema.schema_name
+                        && ident_value(name) == table =>
+                {
+                    Some(ident_value(last))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn check_statistics_column(schema: &TableSchema, column: &str) -> Result<()> {
+    if schema
+        .virtual_generated_columns
+        .iter()
+        .any(|name| name == column)
+    {
+        return Err(unsupported(
+            "statistics creation on virtual generated columns is not supported",
+        ));
+    }
+    if schema.column(column).is_none_or(|column| column.hidden)
+        && matches!(
+            column,
+            "tableoid" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax"
+        )
+    {
+        return Err(unsupported(
+            "statistics creation on system columns is not supported",
+        ));
+    }
+    Ok(())
+}
+
+struct StatisticsExpressionColumns<'a> {
+    schema: &'a TableSchema,
+    field_names: BTreeSet<*const Expr>,
+}
+
+impl Visitor for StatisticsExpressionColumns<'_> {
+    type Break = SqlError;
+
+    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+        ControlFlow::Break(unsupported("cannot use subquery in statistics expression"))
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if let Expr::CompoundFieldAccess { access_chain, .. } = expr {
+            // A field name in `(composite).field` is not a table column.
+            self.field_names
+                .extend(access_chain.iter().filter_map(|access| match access {
+                    sqlparser::ast::AccessExpr::Dot(field) => Some(std::ptr::from_ref(field)),
+                    _ => None,
+                }));
+        }
+        if !self.field_names.contains(&std::ptr::from_ref(expr)) {
+            if let Some(column) = statistics_column_name(expr, self.schema) {
+                if let Err(error) = check_statistics_column(self.schema, &column) {
+                    return ControlFlow::Break(error);
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 fn split_name(name: &str) -> (String, String) {
     let parts = crate::sql_identifier_parts(name).unwrap_or_else(|_| vec![name.to_string()]);
     match parts.as_slice() {
@@ -141,32 +275,47 @@ impl SqlSession<'_> {
             .expect("keyword")
             + 10..]
             .trim();
-        let on_at = find_top_level_keyword(rest, "ON")
-            .ok_or_else(|| syntax("CREATE STATISTICS requires ON"))?;
+        let end_error = || {
+            if sql.trim_end().ends_with(';') {
+                syntax("syntax error at or near \";\"")
+            } else {
+                syntax("syntax error at end of input")
+            }
+        };
+        let on_at = find_top_level_keyword(rest, "ON").ok_or_else(|| {
+            if find_top_level_keyword(rest, "FROM").is_some() {
+                syntax("syntax error at or near \"FROM\"")
+            } else {
+                end_error()
+            }
+        })?;
         let from_at = find_top_level_keyword(&rest[on_at..], "FROM")
             .map(|at| at + on_at)
-            .ok_or_else(|| syntax("CREATE STATISTICS requires FROM"))?;
+            .ok_or_else(end_error)?;
         let mut head = rest[..on_at].trim();
         let mut if_not_exists = false;
-        if head.len() >= 13 && head[..13].eq_ignore_ascii_case("if not exists") {
+        if head
+            .get(..13)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("if not exists"))
+        {
             if_not_exists = true;
             head = head[13..].trim();
         }
         let (name_text, kinds_text) = match head.find('(') {
             Some(open) => (
                 head[..open].trim(),
-                Some(head[open + 1..head.rfind(')').unwrap_or(head.len())].trim()),
+                Some(
+                    head[open + 1..]
+                        .strip_suffix(')')
+                        .ok_or_else(|| syntax("invalid statistics kind list"))?
+                        .trim(),
+                ),
             ),
             None => (head, None),
         };
         let items = split_top_level_commas_nested(rest[on_at + 2..from_at].trim());
         let table_text = rest[from_at + 4..].trim();
-        let table_name = crate::pg_operators::parse_sql_data_type(table_text)
-            .ok()
-            .map(|_| table_text.to_string())
-            .unwrap_or_else(|| table_text.to_string());
-        let parts = sql_identifier_parts(&table_name)?;
-        let relation = relation_name_from_parts(&parts)?;
+        let relation = relation_name(&statistics_relation(table_text)?)?;
         let table = resolve_session_relation_name_if_exists(self.db_ref(), &relation);
         let Some(schema) = load_schema(self.db_ref(), &table)? else {
             return Err(SqlError::data_exception_public(
@@ -175,32 +324,55 @@ impl SqlSession<'_> {
                 None,
             ));
         };
+        self.require_table_ownership(&table, "create statistics on it")?;
+        if items.len() > 8 {
+            return Err(SqlError::data_exception_public(
+                "54011",
+                "cannot have more than 8 columns in statistics",
+                None,
+            ));
+        }
+        if items.is_empty() {
+            return Err(syntax("CREATE STATISTICS requires targets"));
+        }
         let mut columns = Vec::new();
         let mut expressions = Vec::new();
+        let mut expression_keys = BTreeSet::new();
         for item in &items {
-            let item = item.trim();
-            if item.starts_with('(') {
-                expressions.push(item[1..item.len() - 1].trim().to_string());
+            let expr = statistics_target(item.trim())?;
+            let Some(column) = statistics_column_name(&expr, &schema) else {
+                if let ControlFlow::Break(error) = expr.visit(&mut StatisticsExpressionColumns {
+                    schema: &schema,
+                    field_names: BTreeSet::new(),
+                }) {
+                    return Err(error);
+                }
+                let text = crate::sql_text::sql_text(&expr);
+                if !expression_keys.insert(text.clone()) {
+                    return Err(SqlError::data_exception_public(
+                        "42701",
+                        "duplicate expression in statistics definition",
+                        None,
+                    ));
+                }
+                expressions.push(text);
                 continue;
-            }
-            let parts = sql_identifier_parts(item)?;
-            let column = parts.last().cloned().unwrap_or_default();
-            // `lower(b)` without parentheses is a syntax error in PostgreSQL
-            // unless it is a function call, which is an expression.
-            if item.contains('(') {
-                expressions.push(item.to_string());
-                continue;
-            }
-            if schema
-                .column(&column)
-                .filter(|column| !column.hidden)
-                .is_none()
-            {
+            };
+            check_statistics_column(&schema, &column)?;
+            let Some(definition) = schema.column(&column).filter(|column| !column.hidden) else {
                 return Err(SqlError::data_exception_public(
                     "42703",
                     format!("column \"{column}\" does not exist"),
                     None,
                 ));
+            };
+            if let Some(pg_type) = crate::pg_types::pg_type_spec(&definition.pg_type) {
+                if crate::pg_opclasses::pg_default_opclass("btree", pg_type.name).is_none() {
+                    return Err(unsupported(format!(
+                        "column \"{column}\" cannot be used in statistics because its type {} has no default btree operator class",
+                        pg_type.display_name
+                    )));
+                }
             }
             if columns.contains(&column) {
                 return Err(SqlError::data_exception_public(
@@ -213,10 +385,22 @@ impl SqlSession<'_> {
         }
         if columns.len() + expressions.len() < 2 && expressions.is_empty() {
             return Err(SqlError::data_exception_public(
-                "42P16",
+                "42P17",
                 "extended statistics require at least 2 columns",
                 None,
             ));
+        }
+        if items.len() == 1 && !expressions.is_empty() && kinds_text.is_some() {
+            return Err(unsupported("when building statistics on a single expression, statistics kinds may not be specified"));
+        }
+        if !expressions.is_empty() {
+            let projection = format!("SELECT {} FROM {table_text}", expressions.join(", "));
+            let statements = parse_statements(&projection)?;
+            let [statement @ Statement::Query(_)] = statements.as_slice() else {
+                return Err(syntax("invalid statistics expression"));
+            };
+            self.sql_engine()
+                .check_statement_column_references(statement)?;
         }
         let mut kinds = Vec::new();
         if let Some(kinds_text) = kinds_text {
@@ -226,11 +410,7 @@ impl SqlSession<'_> {
                     "dependencies" => 'f',
                     "mcv" => 'm',
                     other => {
-                        return Err(SqlError::data_exception_public(
-                            "22023",
-                            format!("unrecognized statistics kind \"{other}\""),
-                            None,
-                        ));
+                        return Err(syntax(format!("unrecognized statistics kind \"{other}\"")));
                     }
                 });
             }
@@ -240,7 +420,6 @@ impl SqlSession<'_> {
         if !expressions.is_empty() {
             kinds.push('e');
         }
-        self.require_table_ownership(&table, "create statistics on it")?;
         let existing = list_stats(self.db_ref())?;
         let (stats_schema, name) = if name_text.is_empty() {
             // PostgreSQL's chosen name: table_col1_col2_stat[N].
@@ -429,7 +608,7 @@ pub(crate) fn pg_statistic_ext_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, S
     let mut rows = Vec::new();
     for object in list_stats(db)? {
         let schema = load_schema(db, &object.table)?;
-        let keys = object
+        let mut keys = object
             .columns
             .iter()
             .filter_map(|column| {
@@ -438,8 +617,13 @@ pub(crate) fn pg_statistic_ext_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, S
                     .columns
                     .iter()
                     .position(|candidate| &candidate.name == column)
-                    .map(|index| (index + 1).to_string())
+                    .map(|index| index + 1)
             })
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        let keys = keys
+            .into_iter()
+            .map(|key| key.to_string())
             .collect::<Vec<_>>()
             .join(" ");
         rows.push(virtual_row([

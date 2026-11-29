@@ -4076,6 +4076,8 @@ pub(crate) const PG_BUILTIN_PROC_ROWS: &[(i64, &str, i64, i64)] = &[
     (1005, "has_table_privilege", 16, 0),
     (1006, "pg_get_constraintdef", 25, 0),
     (1007, "pg_get_indexdef", 25, 0),
+    (3415, "pg_get_statisticsobjdef", 25, 1),
+    (6174, "pg_get_statisticsobjdef_columns", 25, 1),
     (1008, "obj_description", 25, 0),
     (1009, "col_description", 25, 0),
     (1010, "nextval", 20, 0),

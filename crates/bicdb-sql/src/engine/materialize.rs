@@ -3953,6 +3953,9 @@ impl<'db> SqlEngine<'db> {
             };
         }
         match bare_name {
+            "pg_get_statisticsobjdef" | "pg_get_statisticsobjdef_columns" if args.len() == 1 => {
+                return Some("text".to_string());
+            }
             "pg_current_snapshot" => return Some("pg_snapshot".to_string()),
             "txid_current_snapshot" => return Some("txid_snapshot".to_string()),
             "txid_current" => return Some("int8".to_string()),

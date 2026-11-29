@@ -1399,6 +1399,26 @@ pub(crate) fn eval_db_catalog_function_value_with_engine(
             .unwrap_or(SqlValue::Null);
             Ok(Some(formatted))
         }
+        "pg_get_statisticsobjdef"
+        | "pg_catalog.pg_get_statisticsobjdef"
+        | "pg_get_statisticsobjdef_columns"
+        | "pg_catalog.pg_get_statisticsobjdef_columns" => {
+            require_arg_count(bare_name, args, 1)?;
+            if matches!(args[0], SqlValue::Null) {
+                return Ok(Some(SqlValue::Null));
+            }
+            let value = cast_value_to_pg_type(args[0].clone(), "oid")?;
+            let oid = sql_value_i64(&value)
+                .ok_or_else(|| SqlError::cannot_coerce("statistics definition requires an oid"))?;
+            let definition = crate::stats_ext::statistics_definition_for_oid(
+                db,
+                oid,
+                bare_name == "pg_get_statisticsobjdef_columns",
+            )?;
+            Ok(Some(
+                definition.map(SqlValue::String).unwrap_or(SqlValue::Null),
+            ))
+        }
         "pg_get_constraintdef" | "pg_catalog.pg_get_constraintdef" => {
             if !(1..=2).contains(&args.len()) {
                 return Err(SqlError::InvalidSql(format!(

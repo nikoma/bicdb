@@ -602,6 +602,79 @@ impl SqlSession<'_> {
     }
 }
 
+fn statistics_object_oid(object: &StatsObject) -> i64 {
+    stable_name_hash_wide(
+        1_900_000_000,
+        &format!("pg_statistic_ext:{}", key(&object.schema, &object.name)),
+        100_000_000,
+    )
+}
+
+pub(crate) fn statistics_definition_for_oid(
+    db: &BicDb,
+    oid: i64,
+    columns_only: bool,
+) -> Result<Option<String>> {
+    let mut matches = list_stats(db)?
+        .into_iter()
+        .filter(|object| statistics_object_oid(object) == oid);
+    let Some(object) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(unsupported("statistics definition oid is ambiguous"));
+    }
+    let Some(schema) = load_schema(db, &object.table)? else {
+        return Ok(None);
+    };
+    // PostgreSQL prints simple keys in attribute-number order.
+    let columns = schema
+        .columns
+        .iter()
+        .filter(|column| !column.hidden && object.columns.contains(&column.name))
+        .map(|column| pg_quote_ident(&column.name))
+        .collect::<Vec<_>>();
+    if columns.len() != object.columns.len() {
+        return Ok(None);
+    }
+    if !object.expressions.is_empty() {
+        return Err(unsupported(
+            "deparsing statistics expressions requires their resolved definition",
+        ));
+    }
+    let columns = columns.join(", ");
+    if columns_only {
+        return Ok(Some(columns));
+    }
+    let kinds = [('d', "ndistinct"), ('f', "dependencies"), ('m', "mcv")]
+        .into_iter()
+        .filter_map(|(kind, name)| object.kinds.contains(&kind).then_some(name))
+        .collect::<Vec<_>>();
+    let kinds = if kinds.len() == 3 {
+        String::new()
+    } else {
+        format!(" ({})", kinds.join(", "))
+    };
+    let table = catalog_display_name(&schema.name);
+    let unqualified = relation_name_from_parts(std::slice::from_ref(&table))?;
+    let table_sql = if resolve_relation_name_memoized(db, &unqualified).as_deref()
+        == Some(object.table.as_str())
+    {
+        pg_quote_ident(&table)
+    } else {
+        format!(
+            "{}.{}",
+            pg_quote_ident(&schema.schema_name),
+            pg_quote_ident(&table)
+        )
+    };
+    Ok(Some(format!(
+        "CREATE STATISTICS {}.{}{kinds} ON {columns} FROM {table_sql}",
+        pg_quote_ident(&object.schema),
+        pg_quote_ident(&object.name),
+    )))
+}
+
 /// `pg_statistic_ext` rows.
 pub(crate) fn pg_statistic_ext_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
     let table_oids = table_oids(db);
@@ -627,14 +700,7 @@ pub(crate) fn pg_statistic_ext_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, S
             .collect::<Vec<_>>()
             .join(" ");
         rows.push(virtual_row([
-            (
-                "oid",
-                SqlValue::Int(stable_name_hash_wide(
-                    1_900_000_000,
-                    &format!("pg_statistic_ext:{}", key(&object.schema, &object.name)),
-                    100_000_000,
-                )),
-            ),
+            ("oid", SqlValue::Int(statistics_object_oid(&object))),
             (
                 "stxrelid",
                 SqlValue::Int(*table_oids.get(&object.table).unwrap_or(&0)),

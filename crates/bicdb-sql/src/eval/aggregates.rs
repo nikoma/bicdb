@@ -2161,6 +2161,13 @@ fn projected_expr_pg_type_uncached(expr: &Expr, schema: Option<&TableSchema>) ->
         if unqualified_name == "regexp_replace" {
             return Some("text".to_string());
         }
+        if matches!(
+            unqualified_name,
+            "pg_get_statisticsobjdef" | "pg_get_statisticsobjdef_columns"
+        ) && argument_nodes.len() == 1
+        {
+            return Some("text".to_string());
+        }
         if unqualified_name == "pg_terminate_backend" && matches!(argument_nodes.len(), 1 | 2) {
             return Some("bool".to_string());
         }

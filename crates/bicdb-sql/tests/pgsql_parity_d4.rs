@@ -38,6 +38,62 @@ fn with_session(test: impl FnOnce(&mut SqlSession<'_>)) {
 }
 
 #[test]
+fn extended_statistics_deparse_the_exact_catalog_oid() {
+    with_session(|session| {
+        session
+            .execute("CREATE TABLE ab1 (a integer, b integer)")
+            .unwrap();
+        session.execute("CREATE SCHEMA regress_schema_2").unwrap();
+        session
+            .execute("CREATE STATISTICS regress_schema_2.ab1_a_b_stats ON a, b FROM ab1")
+            .unwrap();
+
+        // PostgreSQL 18.4 stats_ext regression witness.
+        let result = session
+            .execute("SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext WHERE stxname = 'ab1_a_b_stats'")
+            .unwrap();
+        assert_eq!(result.column_types, vec![Some("text".into())]);
+        assert_eq!(
+            result.rows,
+            vec![vec![SqlValue::String(
+                "CREATE STATISTICS regress_schema_2.ab1_a_b_stats ON a, b FROM ab1".into()
+            )]]
+        );
+        assert_eq!(
+            rows(session, "SELECT pg_catalog.pg_get_statisticsobjdef_columns(oid) FROM pg_statistic_ext WHERE stxname = 'ab1_a_b_stats'"),
+            strings(&[&["a, b"]])
+        );
+        assert_eq!(
+            session
+                .execute("SELECT pg_get_statisticsobjdef(0::oid), pg_catalog.pg_get_statisticsobjdef_columns(NULL::oid)")
+                .unwrap().rows,
+            vec![vec![SqlValue::Null, SqlValue::Null]]
+        );
+
+        session
+            .execute(r#"CREATE TABLE regress_schema_2.ab1 ("First" integer, second integer)"#)
+            .unwrap();
+        session
+            .execute(r#"CREATE STATISTICS regress_schema_2."Quoted.Name" (mcv, ndistinct) ON second, "First" FROM regress_schema_2.ab1"#)
+            .unwrap();
+        assert_eq!(
+            rows(session, "SELECT pg_get_statisticsobjdef(oid), pg_get_statisticsobjdef_columns(oid) FROM pg_statistic_ext WHERE stxname = 'Quoted.Name'"),
+            strings(&[&[
+                r#"CREATE STATISTICS regress_schema_2."Quoted.Name" (ndistinct, mcv) ON "First", second FROM regress_schema_2.ab1"#,
+                r#""First", second"#,
+            ]])
+        );
+        session
+            .execute("SET search_path TO regress_schema_2, public")
+            .unwrap();
+        assert_eq!(
+            rows(session, "SELECT pg_get_statisticsobjdef(oid) FROM pg_catalog.pg_statistic_ext WHERE stxname = 'ab1_a_b_stats'"),
+            strings(&[&["CREATE STATISTICS regress_schema_2.ab1_a_b_stats ON a, b FROM public.ab1"]])
+        );
+    });
+}
+
+#[test]
 fn extended_statistics_validate_targets_before_catalog_publication() {
     with_session(|session| {
         session

@@ -400,3 +400,52 @@ fn a_reopened_index_serves_read_through_with_no_resident_bytes() {
     );
     assert!(db.verify_index("articles_year").unwrap().valid);
 }
+
+#[test]
+fn detached_unique_cursor_retains_generation_across_drop_recreate_and_vacuum() {
+    use bicdb_core::IndexValue;
+
+    let dir = TempDir::new().unwrap();
+    let mut db = BicDb::open_with_config(dir.path(), paged_config()).unwrap();
+    db.create_collection("articles").unwrap();
+    let definition = IndexDefinition {
+        name: "unique_year".to_string(),
+        fields: vec![
+            IndexField::MetadataPath(vec!["category".to_string()]),
+            IndexField::MetadataPath(vec!["year".to_string()]),
+        ],
+        unique: true,
+        ..year_index()
+    };
+    let record =
+        |id, year| Record::new(id).with_metadata(json!({"category": "main", "year": year}));
+    db.insert("articles", record("first", 2001)).unwrap();
+    db.insert("articles", record("old_second", 2002)).unwrap();
+    db.create_index(definition.clone()).unwrap();
+
+    let prefix = [IndexValue::String("main".into())];
+    let lower = (IndexValue::from(2001), true);
+    let mut old = db
+        .unique_index_range_cursor("unique_year", &prefix, lower.clone(), None)
+        .unwrap();
+    assert_eq!(old.next_batch(1).unwrap(), vec!["first"]);
+
+    // Reusing the logical index name publishes a different physical generation.
+    db.drop_index("unique_year").unwrap();
+    db.delete("articles", "old_second").unwrap();
+    db.insert("articles", record("new_second", 2003)).unwrap();
+    db.create_index(definition).unwrap();
+    let paged = db.paged_records_handle().unwrap();
+    paged.store().vacuum(10_000).unwrap();
+
+    let mut fresh = db
+        .unique_index_range_cursor("unique_year", &prefix, lower, None)
+        .unwrap();
+    assert_eq!(fresh.next_batch(10).unwrap(), vec!["first", "new_second"]);
+    assert_eq!(old.next_batch(10).unwrap(), vec!["old_second"]);
+    assert!(old.next_batch(10).unwrap().is_empty());
+
+    // Exhausted cursors release their pins even if the handles are retained.
+    let report = paged.store().vacuum(10_000).unwrap();
+    assert!(report.versions_reclaimed > 0);
+}

@@ -16,7 +16,7 @@ struct RecordReadSnapshotState {
     collection: String,
     id_prefix: String,
     snapshot_tx: TransactionId,
-    paged_snapshot: Option<bicdb_page::Snapshot>,
+    paged_snapshot: Option<Arc<bicdb_page::PinnedSnapshot>>,
     active_snapshots: Arc<ActiveSnapshots>,
     overlay: FxHashMap<String, Option<Arc<Record>>>,
     retained_bytes: usize,
@@ -80,13 +80,153 @@ impl RecordReadSnapshot {
             &self.0.collection,
             id,
             self.0.snapshot_tx,
-            &self.0.paged_snapshot,
+            self.0
+                .paged_snapshot
+                .as_deref()
+                .map(bicdb_page::PinnedSnapshot::snapshot),
         )
         .map(|(record, _, _)| record)
     }
 }
 
+/// A transferable fixed view of a pending transaction. Keeping the token
+/// does not keep the exporter, its page pin, or its database alive.
+#[derive(Clone, Debug)]
+pub struct TransactionSnapshotExport {
+    instance_id: u64,
+    exporter: TransactionId,
+    watermark: u64,
+    lifetime: std::sync::Weak<()>,
+    page: Option<std::sync::Weak<bicdb_page::PinnedSnapshot>>,
+}
+
+impl TransactionSnapshotExport {
+    pub fn exporter(&self) -> TransactionId {
+        self.exporter
+    }
+
+    pub fn watermark(&self) -> u64 {
+        self.watermark
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.lifetime.strong_count() != 0
+    }
+}
+
 impl Transaction {
+    pub(super) fn paged_read_snapshot(&self) -> Option<&bicdb_page::Snapshot> {
+        self.paged_snapshot
+            .as_deref()
+            .map(bicdb_page::PinnedSnapshot::snapshot)
+    }
+
+    /// Capture a fixed view for export without extending the exporting
+    /// transaction's lifetime. Import takes its own pin if the exporter is
+    /// still pending.
+    pub fn export_read_snapshot(&self) -> Result<TransactionSnapshotExport> {
+        if self.state != TxState::Pending {
+            return Err(BicDbError::TransactionNotPending);
+        }
+        if self.isolation != TransactionIsolation::RepeatableRead {
+            return Err(BicDbError::TransactionConflict(
+                "only a repeatable-read transaction can export a snapshot".into(),
+            ));
+        }
+        let db = self.db_ref();
+        db.check_recovery_state()?;
+        Ok(TransactionSnapshotExport {
+            instance_id: db.instance_id(),
+            exporter: self.id,
+            watermark: self.snapshot_tx.0,
+            lifetime: Arc::downgrade(self.snapshot_export_lifetime.get_or_init(|| Arc::new(()))),
+            page: self.paged_snapshot.as_ref().map(Arc::downgrade),
+        })
+    }
+
+    /// Adopt both the logical watermark and the exact physical read view
+    /// exported by a still-pending transaction in this database open.
+    pub fn adopt_read_snapshot(&mut self, exported: &TransactionSnapshotExport) -> Result<()> {
+        if self.state != TxState::Pending {
+            return Err(BicDbError::TransactionNotPending);
+        }
+        if exported.instance_id != self.db_ref().instance_id() {
+            return Err(BicDbError::TransactionConflict(
+                "the exported snapshot belongs to a different database instance".into(),
+            ));
+        }
+        self.adopt_snapshot_from(exported.watermark, exported.exporter, Some(exported))
+    }
+
+    /// Adopt the logical watermark exported by a still-pending transaction.
+    /// Use [`Self::adopt_read_snapshot`] to transfer its physical page view as
+    /// well as the logical watermark. Both methods require a repeatable-read
+    /// transaction that has yet to read, lock or write records.
+    pub fn adopt_exported_snapshot(
+        &mut self,
+        snapshot: u64,
+        exporter: TransactionId,
+    ) -> Result<()> {
+        self.adopt_snapshot_from(snapshot, exporter, None)
+    }
+
+    fn adopt_snapshot_from(
+        &mut self,
+        snapshot: u64,
+        exporter: TransactionId,
+        exported: Option<&TransactionSnapshotExport>,
+    ) -> Result<()> {
+        if self.state != TxState::Pending {
+            return Err(BicDbError::TransactionNotPending);
+        }
+        if self.isolation != TransactionIsolation::RepeatableRead
+            || self.postgres_serializable.is_some()
+        {
+            return Err(BicDbError::TransactionConflict(
+                "only a repeatable-read transaction can adopt an exported snapshot".into(),
+            ));
+        }
+        if self.write_len() != 0
+            || self.lock_len() != 0
+            || !self.observed_record_versions.lock().is_empty()
+            || self
+                .collection_incarnations
+                .lock()
+                .values()
+                .any(|binding| binding.snapshot_observed)
+        {
+            return Err(BicDbError::TransactionConflict(
+                "a snapshot can only be adopted before transaction access".into(),
+            ));
+        }
+        let exporter_inactive = || {
+            BicDbError::TransactionConflict("the exporting transaction is no longer active".into())
+        };
+        let page = match exported {
+            Some(exported) => exported
+                .page
+                .as_ref()
+                .map(|page| page.upgrade().ok_or_else(exporter_inactive))
+                .transpose()?,
+            None => self.paged_snapshot.clone(),
+        };
+        self.active_snapshots.incr(snapshot);
+        if self.tx_states.get_copied(&exporter.0) != Some(TxState::Pending)
+            || exported.is_some_and(|exported| !exported.is_live())
+        {
+            self.active_snapshots.decr_remove(snapshot);
+            return Err(exporter_inactive());
+        }
+        self.active_snapshots.decr_remove(self.snapshot_tx.0);
+        self.snapshot_tx = TransactionId(snapshot);
+        self.snapshot_export_lifetime.take();
+        self.paged_snapshot = page;
+        self.applied_snapshot = self.applied_snapshot.min(snapshot);
+        self.statement_snapshot_deferred = false;
+        self.statement_snapshot_acquired = true;
+        Ok(())
+    }
+
     /// Capture a fixed read view for host descriptors. Its prefix scope bounds
     /// the pending-row overlay independently of unrelated writes. Subsequent
     /// writes, savepoint rollback, refresh, commit, and drop of this transaction
@@ -113,7 +253,12 @@ impl Transaction {
             .saturating_add(self.paged_snapshot.as_ref().map_or(0, |snapshot| {
                 // A cloned page snapshot shares its in-flight set but keeps
                 // that allocation alive independently of the transaction.
-                snapshot.in_flight.len().saturating_mul(64)
+                snapshot
+                    .snapshot()
+                    .in_flight
+                    .len()
+                    .saturating_mul(64)
+                    .saturating_add(std::mem::size_of::<bicdb_page::PinnedSnapshot>())
             }));
         let check = |bytes: usize| -> Result<()> {
             crate::query_budget::observe(bytes);
@@ -173,7 +318,7 @@ pub(super) fn read_record_at_snapshot_unchecked(
     collection: &str,
     id: &str,
     snapshot_tx: TransactionId,
-    paged_snapshot: &Option<bicdb_page::Snapshot>,
+    paged_snapshot: Option<&bicdb_page::Snapshot>,
 ) -> Result<(Option<Arc<Record>>, u64, Option<Arc<StoredRecord>>)> {
     db.ensure_collection(collection)?;
     let result = {
@@ -376,6 +521,69 @@ mod tests {
             drop(clone);
             assert_eq!(db.active_snapshots.len(), 0);
         }
+    }
+
+    #[test]
+    fn paged_read_snapshot_retains_deleted_rows_through_export_and_detach() {
+        let root = tempfile::tempdir().unwrap();
+        let mut db = open(root.path(), StorageMode::ServerPaged);
+        db.create_collection("pages").unwrap();
+        db.insert("pages", Record::new("obj/0").with_timestamp(1))
+            .unwrap();
+        db.checkpoint_for_resume().unwrap();
+        drop(db);
+        let mut db = open(root.path(), StorageMode::ServerPaged);
+        let paged = db.paged_records.as_ref().unwrap().clone();
+
+        let mut read_committed = db.begin_transaction().unwrap();
+        let mut exporter = db.begin_transaction().unwrap();
+        exporter.set_snapshot_isolation(true, 0).unwrap();
+        let exported = exporter.export_read_snapshot().unwrap();
+        // An unowned copy is only for checking that vacuum can reclaim the
+        // retained physical tuple after the actual owners are gone.
+        let previous_cut = exporter.paged_read_snapshot().unwrap().clone();
+        assert!(db.delete("pages", "obj/0").unwrap());
+        read_committed.refresh_read_committed_snapshot().unwrap();
+        assert!(read_committed.get("pages", "obj/0").unwrap().is_none());
+        paged.store().vacuum(10_000).unwrap();
+        assert!(paged
+            .get(&previous_cut, "pages", "obj/0")
+            .unwrap()
+            .is_some());
+
+        let mut importer = db.begin_transaction().unwrap();
+        importer.set_snapshot_isolation(true, 0).unwrap();
+        importer.adopt_read_snapshot(&exported).unwrap();
+        assert_eq!(importer.visibility_watermark(), exported.watermark());
+        assert!(paged
+            .get(importer.paged_read_snapshot().unwrap(), "pages", "obj/0")
+            .unwrap()
+            .is_some());
+        let detached = importer
+            .capture_record_prefix_snapshot_unchecked("pages", "obj/", 4096)
+            .unwrap();
+        exporter.abort_in_place().unwrap();
+        assert!(!exported.is_live());
+        importer.abort_in_place().unwrap();
+        paged.store().vacuum(10_000).unwrap();
+        assert_eq!(
+            detached.get(&db, "obj/0").unwrap().unwrap().timestamp,
+            Some(1)
+        );
+        assert!(paged
+            .get(&previous_cut, "pages", "obj/0")
+            .unwrap()
+            .is_some());
+
+        drop(detached);
+        assert!(paged.store().vacuum(10_000).unwrap().versions_reclaimed > 0);
+        assert!(paged
+            .get(&previous_cut, "pages", "obj/0")
+            .unwrap()
+            .is_none());
+        // A stale export token and the refreshed RC owner still exist.
+        assert!(!exported.is_live());
+        assert!(read_committed.get("pages", "obj/0").unwrap().is_none());
     }
 
     #[test]

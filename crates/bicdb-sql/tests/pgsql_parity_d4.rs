@@ -3,7 +3,7 @@
 //! JSON_TABLE clauses) and date/time input and templates. Expected values
 //! are the ones PostgreSQL 18 returns; `fixtures/postgres-compat/
 //! pgsql-parity/d4.cases` diffs the same statements against a live server.
-use bicdb_core::{BicDb, DbConfig};
+use bicdb_core::{BicDb, DbConfig, StorageMode};
 use bicdb_sql::{SqlSession, SqlValue};
 
 fn rows(session: &mut SqlSession<'_>, sql: &str) -> Vec<Vec<String>> {
@@ -35,6 +35,265 @@ fn with_session(test: impl FnOnce(&mut SqlSession<'_>)) {
         BicDb::open_with_config(dir.path(), DbConfig::default().with_fsync(false)).unwrap();
     let mut session = SqlSession::new(&mut db);
     test(&mut session);
+}
+
+#[test]
+fn reindex_rebuilds_the_qualified_embedded_btree_and_checks_maintain() {
+    check_qualified_reindex_and_maintain(StorageMode::EmbeddedMemory);
+}
+
+#[test]
+fn reindex_rebuilds_the_qualified_paged_btree_and_checks_maintain() {
+    check_qualified_reindex_and_maintain(StorageMode::ServerPaged);
+}
+
+#[test]
+fn reindex_table_rebuilds_the_search_path_table_and_refuses_mixed_index_kinds() {
+    for mode in [StorageMode::EmbeddedMemory, StorageMode::ServerPaged] {
+        let directory = tempfile::tempdir().unwrap();
+        let config = DbConfig::default()
+            .with_storage_mode(mode)
+            .with_fsync(false);
+        let mut db = BicDb::open_with_config(directory.path(), config).unwrap();
+        {
+            let mut session = SqlSession::new(&mut db);
+            session
+                .execute(
+                    r#"CREATE SCHEMA "Reindex Scope";
+                   CREATE TABLE public.rx_target(id int, label text);
+                   CREATE INDEX rx_public_idx ON public.rx_target(label);
+                   CREATE TABLE "Reindex Scope".rx_target(id int PRIMARY KEY, label text, n int);
+                   INSERT INTO "Reindex Scope".rx_target VALUES (1, 'present', 2);
+                   CREATE UNIQUE INDEX "rx unique label" ON "Reindex Scope".rx_target(label);
+                   CREATE INDEX rx_scoped_n ON "Reindex Scope".rx_target(n);
+                   CREATE ROLE table_reindex_operator;
+                   GRANT USAGE ON SCHEMA "Reindex Scope" TO table_reindex_operator;
+                   GRANT MAINTAIN ON "Reindex Scope".rx_target TO table_reindex_operator;
+                   CREATE TABLE public.rx_mixed(a int, doc jsonb);
+                   CREATE INDEX rx_mixed_btree ON public.rx_mixed(a);
+                   CREATE INDEX rx_mixed_gin ON public.rx_mixed USING gin(doc);"#,
+                )
+                .unwrap();
+        }
+        let before = db.index_generation();
+        let definitions = db.index_definitions();
+        {
+            let mut session = SqlSession::new(&mut db);
+            session
+                .execute(
+                    r#"SET ROLE table_reindex_operator;
+                   SET search_path TO "Reindex Scope", public;
+                   REINDEX TABLE rx_target;
+                   RESET ROLE;"#,
+                )
+                .unwrap();
+            assert_eq!(
+                rows(
+                    &mut session,
+                    "SELECT id FROM rx_target WHERE label = 'present'"
+                ),
+                strings(&[&["1"]]),
+            );
+        }
+        assert_eq!(db.index_generation(), before + 1);
+        assert_eq!(db.index_definitions(), definitions);
+
+        {
+            let mut session = SqlSession::new(&mut db);
+            assert_eq!(
+                error(&mut session, "REINDEX TABLE public.rx_mixed").0,
+                "0A000"
+            );
+        }
+        assert_eq!(db.index_generation(), before + 1);
+        assert_eq!(db.index_definitions(), definitions);
+    }
+}
+
+#[test]
+fn reindex_schema_rebuilds_owned_namespace_tables_regardless_of_table_owner() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut db =
+        BicDb::open_with_config(directory.path(), DbConfig::default().with_fsync(false)).unwrap();
+    {
+        let mut session = SqlSession::new(&mut db);
+        session
+            .execute(
+                r#"CREATE ROLE reindex_schema_owner;
+                   CREATE ROLE reindex_schema_outsider;
+                   CREATE SCHEMA "Schema Reindex" AUTHORIZATION reindex_schema_owner;
+                   CREATE TABLE "Schema Reindex".first(a int PRIMARY KEY, b text);
+                   CREATE TABLE "Schema Reindex".second(a int PRIMARY KEY, b text);
+                   CREATE INDEX first_b ON "Schema Reindex".first(b);
+                   CREATE INDEX second_b ON "Schema Reindex".second(b);
+                   GRANT USAGE ON SCHEMA "Schema Reindex" TO reindex_schema_outsider;
+                   GRANT MAINTAIN ON "Schema Reindex".first TO reindex_schema_outsider"#,
+            )
+            .unwrap();
+    }
+    let before = db.index_generation();
+    let definitions = db.index_definitions();
+    {
+        let mut session = SqlSession::new(&mut db);
+        session.execute("SET ROLE reindex_schema_outsider").unwrap();
+        assert_eq!(
+            error(&mut session, r#"REINDEX SCHEMA "Schema Reindex""#).0,
+            "42501"
+        );
+    }
+    assert_eq!(db.index_generation(), before);
+    {
+        let mut session = SqlSession::new(&mut db);
+        session.execute("SET ROLE reindex_schema_owner").unwrap();
+        session
+            .execute(r#"REINDEX SCHEMA "Schema Reindex""#)
+            .unwrap();
+    }
+    assert_eq!(db.index_generation(), before + 2);
+    assert_eq!(db.index_definitions(), definitions);
+}
+
+#[test]
+fn reindex_database_rebuilds_across_schemas_and_requires_database_authority() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut db =
+        BicDb::open_with_config(directory.path(), DbConfig::default().with_fsync(false)).unwrap();
+    {
+        let mut session = SqlSession::new(&mut db);
+        session
+            .execute(
+                "CREATE ROLE reindex_database_operator;
+                 CREATE SCHEMA reindex_database_extra;
+                 CREATE TABLE public.first_table(id int PRIMARY KEY, value text);
+                 CREATE TABLE reindex_database_extra.second_table(id int PRIMARY KEY, value text);
+                 CREATE INDEX first_value ON public.first_table(value);
+                 CREATE INDEX second_value ON reindex_database_extra.second_table(value);
+                 GRANT MAINTAIN ON public.first_table TO reindex_database_operator",
+            )
+            .unwrap();
+    }
+    let before = db.index_generation();
+    let definitions = db.index_definitions();
+    {
+        let mut session = SqlSession::new(&mut db);
+        session
+            .execute("SET ROLE reindex_database_operator")
+            .unwrap();
+        assert_eq!(error(&mut session, "REINDEX DATABASE").0, "42501");
+    }
+    assert_eq!(db.index_generation(), before);
+    {
+        let mut session = SqlSession::new(&mut db);
+        session
+            .execute(
+                "GRANT pg_maintain TO reindex_database_operator;
+                 SET ROLE reindex_database_operator",
+            )
+            .unwrap();
+        assert_eq!(
+            error(&mut session, "REINDEX DATABASE other_database").0,
+            "0A000"
+        );
+        session.execute("REINDEX DATABASE bicdb").unwrap();
+    }
+    assert_eq!(db.index_generation(), before + 2);
+    assert_eq!(db.index_definitions(), definitions);
+}
+
+fn check_qualified_reindex_and_maintain(mode: StorageMode) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = DbConfig::default().with_storage_mode(mode);
+    let mut db = BicDb::open_with_config(directory.path(), config.clone()).unwrap();
+    {
+        let mut session = SqlSession::new(&mut db);
+        session
+            .execute(
+                r#"CREATE SCHEMA "Index Scope";
+                   CREATE TABLE "Index Scope".records(id int, label text);
+                   INSERT INTO "Index Scope".records VALUES (1, 'present');
+                   CREATE UNIQUE INDEX "literal concurrently name" ON "Index Scope".records(label);
+                   CREATE ROLE reindex_operator;
+                   GRANT USAGE ON SCHEMA "Index Scope" TO reindex_operator"#,
+            )
+            .unwrap();
+    }
+    let before = db.index_generation();
+    let definitions = db.index_definitions();
+    {
+        let mut session = SqlSession::new(&mut db);
+        assert_eq!(
+            error(
+                &mut session,
+                r#"REINDEX INDEX public."literal concurrently name""#
+            )
+            .0,
+            "42P01"
+        );
+        assert_eq!(
+            error(&mut session, r#"REINDEX INDEX "Index Scope".records"#).0,
+            "42809"
+        );
+        session.execute("SET ROLE reindex_operator").unwrap();
+        assert_eq!(
+            error(
+                &mut session,
+                r#"REINDEX INDEX "Index Scope"."literal concurrently name""#
+            )
+            .0,
+            "42501"
+        );
+        session
+            .execute(
+                r#"RESET ROLE;
+                   GRANT MAINTAIN ON "Index Scope".records TO reindex_operator;
+                   SET ROLE reindex_operator"#,
+            )
+            .unwrap();
+        session
+            .execute(
+                r#"REINDEX (CONCURRENTLY off) INDEX "Index Scope"."literal concurrently name""#,
+            )
+            .unwrap();
+        session.execute("BEGIN").unwrap();
+        assert_eq!(
+            error(
+                &mut session,
+                r#"REINDEX (CONCURRENTLY true) INDEX "Index Scope"."literal concurrently name""#,
+            )
+            .0,
+            "25001"
+        );
+        session.execute("ROLLBACK; RESET ROLE").unwrap();
+        assert_eq!(
+            rows(
+                &mut session,
+                r#"SELECT label FROM "Index Scope".records WHERE label = 'present'"#,
+            ),
+            strings(&[&["present"]])
+        );
+    }
+    assert_eq!(db.index_generation(), before + 1);
+    assert_eq!(db.index_definitions(), definitions);
+    drop(db);
+
+    let mut db = BicDb::open_with_config(directory.path(), config).unwrap();
+    assert_eq!(db.index_definitions(), definitions);
+    let mut session = SqlSession::new(&mut db);
+    let (state, _) = error(
+        &mut session,
+        r#"INSERT INTO "Index Scope".records VALUES (2, 'present')"#,
+    );
+    assert_eq!(state, "23505");
+    session
+        .execute(r#"UPDATE "Index Scope".records SET label = 'updated' WHERE label = 'present'"#)
+        .unwrap();
+    assert_eq!(
+        rows(
+            &mut session,
+            r#"SELECT id FROM "Index Scope".records WHERE label = 'updated'"#,
+        ),
+        strings(&[&["1"]])
+    );
 }
 
 #[test]

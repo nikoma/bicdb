@@ -148,7 +148,7 @@ impl SqlSession<'_> {
             let source = catalog
                 .resolve(&source)?
                 .ok_or_else(|| unknown_config(&source))?;
-            (source.source_oid(), source.mappings())
+            (source.source_oid(), source.copy_mappings())
         } else if keyword(option, "parser") {
             let parts = authored::qualified_name(&source).expect("parsed parser name");
             let name = parts.join(".");
@@ -207,6 +207,44 @@ impl SqlSession<'_> {
         ))
     }
 
+    pub(super) fn text_search_new_owner(
+        &self,
+        target: Tokens<'_>,
+        schema: &str,
+        object: &str,
+    ) -> Result<String> {
+        let (name, rest) = ident(target)?;
+        if !rest.is_empty() {
+            return Err(syntax_error(rest.first()));
+        }
+        let role = match target.first() {
+            Some(token) if keyword(token, "current_user") || keyword(token, "current_role") => {
+                current_user_from_gucs(&self.session_gucs)
+            }
+            Some(token) if keyword(token, "session_user") => {
+                session_user_from_gucs(&self.session_gucs)
+            }
+            _ => normalize_role_name(&name),
+        };
+        ensure_known_role(&list_roles(self.db_ref())?, &role)?;
+        self.require_settable_new_owner(&role, object)?;
+        if !self.current_user_is_superuser()?
+            && role_can_create_in_schema(
+                self.db_ref(),
+                &role,
+                schema,
+                Some(&current_database_from_gucs(&self.session_gucs)),
+            )? != Some(true)
+        {
+            return Err(SqlError::data_exception_public(
+                "42501",
+                format!("permission denied for schema {schema}"),
+                None,
+            ));
+        }
+        Ok(role)
+    }
+
     fn changeable_text_search_configuration(
         &self,
         config: Configuration<'_>,
@@ -258,40 +296,11 @@ impl SqlSession<'_> {
                 }
             }
             [owner, to, target @ ..] if keyword(owner, "owner") && keyword(to, "to") => {
-                let (name, rest) = ident(target)?;
-                if !rest.is_empty() {
-                    return Err(syntax_error(rest.first()));
-                }
-                let current = current_user_from_gucs(&self.session_gucs);
-                let role = match target.first() {
-                    Some(token)
-                        if keyword(token, "current_user") || keyword(token, "current_role") =>
-                    {
-                        current.clone()
-                    }
-                    Some(token) if keyword(token, "session_user") => {
-                        session_user_from_gucs(&self.session_gucs)
-                    }
-                    _ => normalize_role_name(&name),
-                };
-                ensure_known_role(&list_roles(self.db_ref())?, &role)?;
-                self.require_settable_new_owner(&role, &format!("{OBJECT} {written}"))?;
-                let database = current_database_from_gucs(&self.session_gucs);
-                if !self.current_user_is_superuser()?
-                    && role_can_create_in_schema(
-                        self.db_ref(),
-                        &role,
-                        &config.schema,
-                        Some(&database),
-                    )? != Some(true)
-                {
-                    return Err(SqlError::data_exception_public(
-                        "42501",
-                        format!("permission denied for schema {}", config.schema),
-                        None,
-                    ));
-                }
-                config.owner = role;
+                config.owner = self.text_search_new_owner(
+                    target,
+                    &config.schema,
+                    &format!("{OBJECT} {written}"),
+                )?;
             }
             [action, mapping, tail @ ..] if keyword(mapping, "mapping") => {
                 config.mappings =

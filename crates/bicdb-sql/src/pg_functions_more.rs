@@ -38,9 +38,9 @@ pub(crate) fn pg_function_more_result_type(
                     Some(other) => other.to_string(),
                 });
             }
-            "num_nulls" | "num_nonnulls" => "int4",
+            "num_nulls" | "num_nonnulls" | "pg_char_to_encoding" => "int4",
             "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" => "float8",
-            "getdatabaseencoding" => "name",
+            "getdatabaseencoding" | "pg_encoding_to_char" => "name",
             "isfinite" | "booleq" | "boolne" | "boollt" | "boolle" | "boolgt" | "boolge" => "bool",
             "btboolcmp" => "int4",
             "scale" | "min_scale" => "int4",

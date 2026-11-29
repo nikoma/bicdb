@@ -432,12 +432,180 @@ pub(crate) struct AdvisoryLockSnapshot {
 pub(crate) struct PgWireSqlRuntime {
     pub(crate) connection_id: u64,
     pub(crate) in_transaction: bool,
+    pub(crate) caller_delegated: bool,
+    pub(crate) caller_delegation_protected: bool,
+    pub(crate) authenticated_role: String,
+    pub(crate) authenticated_transport: bool,
+    pub(crate) auth_path: PathBuf,
     pub(crate) advisory_locks: Arc<AdvisoryLockManager>,
+    pub(crate) connections: ConnectionRegistry,
+    pub(crate) cluster: Option<Weak<PgWireCluster>>,
+}
+
+fn read_backend_activity(registry: &ConnectionRegistry, rows: &mut Vec<SqlBackendActivity>) {
+    let connections = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    rows.extend(connections.values().filter_map(|entry| {
+        let snapshot = &entry.operational;
+        let active_query = snapshot
+            .active_query
+            .as_deref()
+            .zip(snapshot.last_query_at)
+            .map(|(query, started)| {
+                (
+                    truncate_activity_text(query, 1023).to_owned(),
+                    format_unix_utc(started),
+                )
+            });
+        let state = if active_query.is_some() {
+            "active"
+        } else if snapshot.in_transaction {
+            if entry.failed_transaction {
+                "idle in transaction (aborted)"
+            } else {
+                "idle in transaction"
+            }
+        } else {
+            "idle"
+        };
+        Some(SqlBackendActivity {
+            pid: i32::try_from(snapshot.connection_id).ok()?,
+            database: entry.database.clone()?,
+            authenticated_role: snapshot.user.clone(),
+            application_name: entry.application_name.clone(),
+            delegation_protected: entry.delegation_protected,
+            peer: snapshot
+                .peer_addr
+                .as_deref()
+                .and_then(|address| address.parse().ok()),
+            backend_start: format_unix_utc(snapshot.connected_at),
+            state,
+            active_query,
+        })
+    }));
 }
 
 impl SqlSessionRuntime for PgWireSqlRuntime {
     fn backend_pid(&self) -> i32 {
         i32::try_from(self.connection_id).unwrap_or(i32::MAX)
+    }
+
+    fn activity_caller_is_delegated(&self) -> bool {
+        self.caller_delegated
+    }
+
+    fn backend_activity(&self) -> Vec<SqlBackendActivity> {
+        let mut rows = Vec::new();
+        if let Some(cluster) = self.cluster.as_ref().and_then(Weak::upgrade) {
+            // The SQL engine already holds the current database guard.
+            // Clone only open servers and never enter the manifest or a
+            // database from the activity snapshot.
+            let servers: Vec<_> = cluster.servers.lock().unwrap().values().cloned().collect();
+            for server in servers {
+                read_backend_activity(&server.connections, &mut rows);
+            }
+        } else {
+            read_backend_activity(&self.connections, &mut rows);
+        }
+        rows.sort_unstable_by_key(|backend| backend.pid);
+        rows
+    }
+
+    fn terminate_backend(
+        &self,
+        pid: i32,
+        authorize: &mut dyn FnMut(&str, bool) -> bicdb_sql::Result<()>,
+    ) -> bicdb_sql::Result<bool> {
+        let denied = || SqlError::RaisedException {
+            sqlstate: "42501".into(),
+            message: "permission denied to terminate process".into(),
+            detail: Some(
+                "Backend termination is restricted across delegated gateway sessions.".into(),
+            ),
+        };
+        if !self.authenticated_transport {
+            return Ok(false);
+        }
+        if self.caller_delegated
+            || self.caller_delegation_protected
+            || delegation::is_delegation_login(&self.auth_path, &self.authenticated_role)
+                .map_err(|_| denied())?
+        {
+            return Err(denied());
+        }
+        let Ok(connection_id) = u64::try_from(pid) else {
+            return Ok(false);
+        };
+        if connection_id == 0 {
+            return Ok(false);
+        }
+        let mut registries = vec![Arc::clone(&self.connections)];
+        if let Some(cluster) = self.cluster.as_ref().and_then(Weak::upgrade) {
+            let servers = cluster
+                .servers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registries.extend(servers.values().filter_map(|server| {
+                (!Arc::ptr_eq(&self.connections, &server.connections))
+                    .then(|| Arc::clone(&server.connections))
+            }));
+        }
+
+        let mut target = None;
+        for registry in &registries {
+            let connections = registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = connections
+                .get(&connection_id)
+                .filter(|entry| entry.database.is_some())
+            else {
+                continue;
+            };
+            let Some(transport) = &entry.termination else {
+                continue;
+            };
+            if target.is_some() {
+                // A PID without an unambiguous transport is not signalable.
+                return Ok(false);
+            }
+            target = Some((
+                registry,
+                Arc::clone(transport),
+                entry.operational.user.clone(),
+                entry.delegation_protected,
+            ));
+        }
+        let Some((registry, transport, role, protected)) = target else {
+            return Ok(false);
+        };
+        if protected
+            || delegation::is_delegation_login(&self.auth_path, &role).map_err(|_| denied())?
+        {
+            return Err(denied());
+        }
+        // Authorization uses the caller's already-open database. Never hold
+        // a registry lock while authorizing, and never enter a target database.
+        // Child role catalogs are mirrored after the initiating commit.
+        // Cross-database calls cannot rely on a target role read here.
+        authorize(&role, !Arc::ptr_eq(&self.connections, registry))?;
+        let connections = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = connections.get(&connection_id).filter(|entry| {
+            entry.operational.user == role
+                && entry
+                    .termination
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &transport))
+        }) else {
+            return Ok(false);
+        };
+        if entry.delegation_protected {
+            return Err(denied());
+        }
+        Ok(transport.request())
     }
 
     fn execute_advisory_lock(
@@ -995,7 +1163,7 @@ impl PgWireServer {
             cursor_memory_bytes: AtomicUsize::new(0),
             spilled_to_disk_bytes: AtomicU64::new(0),
             last_checkpoint: Mutex::new(None),
-            connections: Mutex::new(HashMap::new()),
+            connections: Arc::new(Mutex::new(HashMap::new())),
             cancel_tokens: Mutex::new(HashMap::new()),
             last_cancel: Mutex::new(None),
             shutdown: AtomicBool::new(false),
@@ -1322,7 +1490,7 @@ impl PgWireServer {
             .lock()
             .unwrap()
             .values()
-            .cloned()
+            .map(|connection| connection.operational.clone())
             .collect::<Vec<_>>();
         connections.sort_by_key(|connection| connection.connection_id);
         connections
@@ -2879,7 +3047,7 @@ impl ConnectionRegistration {
         connection_id: u64,
         process_id: i32,
         secret_key: i32,
-        terminator: Option<TcpStream>,
+        terminator: Option<Arc<TcpStream>>,
     ) -> Self {
         server.database_sessions.fetch_add(1, Ordering::SeqCst);
         if let Some(socket) = terminator {
@@ -3290,4 +3458,66 @@ fn terminate_database_sessions(server: &Arc<PgWireServer>, name: &str) -> Result
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod backend_termination_tests {
+    use super::*;
+
+    #[test]
+    fn delegated_backend_is_never_admitted_to_termination() {
+        let auth = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let transport = Arc::new(BackendTermination {
+            requested: AtomicBool::new(false),
+            cancel: Arc::new(AtomicBool::new(false)),
+            socket: Arc::new(socket),
+        });
+        let mut target = ConnectionState::new(2, "application".into(), None);
+        target.database = Some("bicdb".into());
+        target.backend_termination = Some(Arc::clone(&transport));
+        target.activity_delegation_protected = true;
+        let connections = Arc::new(Mutex::new(HashMap::from([(2, target.snapshot())])));
+        let mut runtime = PgWireSqlRuntime {
+            connection_id: 1,
+            in_transaction: false,
+            caller_delegated: false,
+            caller_delegation_protected: false,
+            authenticated_role: "bicdb".into(),
+            authenticated_transport: true,
+            auth_path: auth.path().into(),
+            advisory_locks: Arc::new(AdvisoryLockManager::default()),
+            connections,
+            cluster: None,
+        };
+        let mut authorize = |_: &str, _: bool| -> bicdb_sql::Result<()> {
+            panic!("delegation boundaries must be checked before SQL authorization");
+        };
+        assert_eq!(
+            runtime
+                .terminate_backend(2, &mut authorize)
+                .unwrap_err()
+                .sqlstate(),
+            "42501"
+        );
+        runtime
+            .connections
+            .lock()
+            .unwrap()
+            .get_mut(&2)
+            .unwrap()
+            .delegation_protected = false;
+        runtime.caller_delegation_protected = true;
+        assert_eq!(
+            runtime
+                .terminate_backend(2, &mut authorize)
+                .unwrap_err()
+                .sqlstate(),
+            "42501"
+        );
+        assert!(!transport.requested.load(Ordering::Acquire));
+        assert!(!transport.cancel.load(Ordering::Acquire));
+    }
 }

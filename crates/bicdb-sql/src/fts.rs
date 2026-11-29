@@ -1496,6 +1496,10 @@ impl TextSearchConfig {
     }
 
     fn normalize(&self, token: &str) -> Option<String> {
+        self.normalize_lexeme(token).map(|lexeme| lexeme.text)
+    }
+
+    fn normalize_lexeme(&self, token: &str) -> Option<dictionary::Lexeme> {
         if matches!(self, Self::Mapped(_)) {
             let kind = if token.starts_with('/') {
                 TextToken::File
@@ -1512,13 +1516,13 @@ impl TextSearchConfig {
             };
             self.token_lexeme(token, kind.kind(token)).flatten()
         } else {
-            self.normalize_builtin(token)
+            self.normalize_builtin(token).map(dictionary::Lexeme::plain)
         }
     }
 
     // None marks an unmapped token. A stop word consumes a position but
     // produces no lexeme, represented by Some(None).
-    fn token_lexeme(&self, token: &str, kind: u8) -> Option<Option<String>> {
+    fn token_lexeme(&self, token: &str, kind: u8) -> Option<Option<dictionary::Lexeme>> {
         match self {
             Self::Mapped(mappings) => {
                 for &oid in mappings.get(&kind)? {
@@ -1534,12 +1538,20 @@ impl TextSearchConfig {
                     }
                     let name = builtin_regdictionary_name(i64::from(oid))?;
                     let language = name.strip_suffix("_stem").unwrap_or(name);
-                    let dictionary = Self::parse_builtin(language).ok()?;
-                    return Some(dictionary.normalize_builtin(token));
+                    let builtin = Self::parse_builtin(language).ok()?;
+                    return Some(
+                        builtin
+                            .normalize_builtin(token)
+                            .map(dictionary::Lexeme::plain),
+                    );
                 }
                 None
             }
-            config => Some(config.normalize_builtin(token)),
+            config => Some(
+                config
+                    .normalize_builtin(token)
+                    .map(dictionary::Lexeme::plain),
+            ),
         }
     }
 
@@ -1592,7 +1604,7 @@ fn ts_lexize(dictionary: &SqlValue, token: &SqlValue) -> Result<SqlValue> {
             return Ok(match result? {
                 None => SqlValue::Null,
                 Some(None) => crate::array_value(Vec::new()),
-                Some(Some(lexeme)) => crate::array_value(vec![SqlValue::String(lexeme)]),
+                Some(Some(lexeme)) => crate::array_value(vec![SqlValue::String(lexeme.text)]),
             });
         }
         if let Some(name) = builtin_regdictionary_name(i64::from(oid)) {
@@ -1709,6 +1721,10 @@ pub fn default_text_search_config_setting(
         .unwrap_or_else(|| "pg_catalog.english".to_string())
 }
 
+pub(crate) fn active_default_text_search_config() -> String {
+    DEFAULT_TEXT_SEARCH_CONFIG.with(|cell| cell.borrow().clone())
+}
+
 /// Sets this thread's configuration for text search calls without one.
 pub fn set_default_text_search_config(name: &str) {
     DEFAULT_TEXT_SEARCH_CONFIG.with(|cell| *cell.borrow_mut() = name.to_string());
@@ -1719,7 +1735,7 @@ pub struct TextSearchConfigScope(String);
 
 impl TextSearchConfigScope {
     pub fn enter(name: &str) -> Self {
-        let previous = DEFAULT_TEXT_SEARCH_CONFIG.with(|cell| cell.borrow().clone());
+        let previous = active_default_text_search_config();
         set_default_text_search_config(name);
         Self(previous)
     }
@@ -1739,7 +1755,7 @@ pub(crate) fn is_text_search_config(name: &str) -> bool {
 
 /// The configuration text search functions use when the call names none.
 fn session_default_config() -> Result<TextSearchConfig> {
-    let name = DEFAULT_TEXT_SEARCH_CONFIG.with(|cell| cell.borrow().clone());
+    let name = active_default_text_search_config();
     TextSearchConfig::parse(&SqlValue::String(name))
 }
 
@@ -1819,7 +1835,10 @@ fn classify_word(token: &str) -> u8 {
     }
 }
 
-fn normalized_text_search_tokens(config: &TextSearchConfig, input: &str) -> Vec<(String, u16)> {
+fn normalized_text_search_tokens(
+    config: &TextSearchConfig,
+    input: &str,
+) -> Vec<(dictionary::Lexeme, u16)> {
     let mut tokens = Vec::new();
     let mut position: u16 = 0;
     let mapped = matches!(config, TextSearchConfig::Mapped(_));
@@ -1827,7 +1846,11 @@ fn normalized_text_search_tokens(config: &TextSearchConfig, input: &str) -> Vec<
         let lexeme = if mapped {
             config.token_lexeme(&token, kind.kind(&token))
         } else {
-            Some(config.normalize_builtin(&token))
+            Some(
+                config
+                    .normalize_builtin(&token)
+                    .map(dictionary::Lexeme::plain),
+            )
         };
         if let Some(lexeme) = lexeme {
             position = position.saturating_add(1).min(MAX_POSITION);
@@ -1959,7 +1982,7 @@ fn scan_url(input: &str, offset: usize) -> Option<(usize, Vec<String>)> {
 fn to_tsvector(config: &TextSearchConfig, input: &str) -> PgTsVector {
     let mut entries = BTreeMap::<String, Vec<PgTsPosition>>::new();
     for (lexeme, position) in normalized_text_search_tokens(config, input) {
-        entries.entry(lexeme).or_default().push(PgTsPosition {
+        entries.entry(lexeme.text).or_default().push(PgTsPosition {
             position,
             weight: PgTsWeight::D,
         });
@@ -1997,9 +2020,10 @@ struct NormalizedQueryNode {
 
 fn normalize_query_node(node: PgTsQueryNode, config: &TextSearchConfig) -> NormalizedQueryNode {
     match node {
-        PgTsQueryNode::Operand(mut operand) => match config.normalize(&operand.text) {
-            Some(text) => {
-                operand.text = text;
+        PgTsQueryNode::Operand(mut operand) => match config.normalize_lexeme(&operand.text) {
+            Some(lexeme) => {
+                operand.text = lexeme.text;
+                operand.prefix |= lexeme.prefix;
                 NormalizedQueryNode {
                     node: Some(PgTsQueryNode::Operand(operand)),
                     ..Default::default()
@@ -2096,12 +2120,12 @@ fn to_tsquery(config: &TextSearchConfig, input: &str) -> Result<PgTsQuery> {
 fn plain_tsquery(config: &TextSearchConfig, input: &str, phrase: bool) -> PgTsQuery {
     let mut terms = normalized_text_search_tokens(config, input)
         .into_iter()
-        .map(|(text, position)| {
+        .map(|(lexeme, position)| {
             (
                 PgTsQueryNode::Operand(PgTsQueryOperand {
-                    text,
+                    text: lexeme.text,
                     weights: 0,
-                    prefix: false,
+                    prefix: lexeme.prefix,
                 }),
                 position,
             )
@@ -2819,6 +2843,9 @@ pub(crate) fn unpack_ts_position(packed: u16) -> PgTsPosition {
 /// index without re-parsing the document. The legacy shape (a plain array of
 /// term strings) is still read everywhere this object is read.
 pub(crate) fn fts_index_projection(value: &SqlValue) -> Result<serde_json::Value> {
+    if matches!(value, SqlValue::Null) {
+        return Ok(serde_json::Value::Null);
+    }
     let vector = sql_value_tsvector(value)?;
     let total_positions: u64 = vector
         .lexemes
@@ -2851,6 +2878,11 @@ pub(crate) fn fts_index_projection(value: &SqlValue) -> Result<serde_json::Value
 /// INDEX pre-pass hands to `BicDb::encode_fts_doc_terms` instead of
 /// embedding a JSON lexeme map into the row.
 pub(crate) fn fts_doc_terms_parts(value: &SqlValue) -> Result<(u32, u32, Vec<(String, Vec<u16>)>)> {
+    if matches!(value, SqlValue::Null) {
+        // Keep the same dense document numbering as the heap scan while
+        // contributing no term or position to the index.
+        return Ok((0, 0, Vec::new()));
+    }
     let vector = sql_value_tsvector(value)?;
     let total_positions: u64 = vector
         .lexemes
@@ -3507,7 +3539,7 @@ pub(crate) fn eval_fts_function_value(
                 args.len()
             )));
         }
-        let name = DEFAULT_TEXT_SEARCH_CONFIG.with(|cell| cell.borrow().clone());
+        let name = active_default_text_search_config();
         let name = name
             .strip_prefix("pg_catalog.")
             .unwrap_or(&name)

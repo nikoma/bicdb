@@ -12,6 +12,7 @@ mod create_table_as;
 pub(crate) mod deferred_constraints;
 mod domain_types;
 mod event_triggers;
+pub(crate) use event_triggers::has_concurrent_index_creation_prefix;
 pub(crate) use event_triggers::{
     event_trigger_function_error, pg_event_trigger_rows, EVENT_TRIGGER_COLLECTION,
     PG_EVENT_TRIGGER_COLUMNS,
@@ -27,7 +28,7 @@ pub(crate) mod materialized_views;
 pub(crate) mod merge;
 pub(crate) mod not_null_constraints;
 mod owned_objects;
-mod partition_indexes;
+pub(crate) mod partition_indexes;
 mod table_access_method;
 pub(crate) mod text_search_ddl;
 mod text_search_dictionaries;
@@ -2251,8 +2252,12 @@ impl SqlSessionDdlUndoLog {
 
 fn finish_committed_catalog_scopes(db: &BicDb, entries: &[DdlUndo]) -> Result<()> {
     for entry in entries {
-        if let DdlUndo::RestoreRenameJournal { id, .. } = entry {
-            rename_journal::finish_committed(db, id)?;
+        match entry {
+            DdlUndo::RestoreRenameJournal { id, .. } => rename_journal::finish_committed(db, id)?,
+            DdlUndo::RestoreScopedRecycleMove { bin_name, .. } => {
+                recycle_bin_journal::finish_scoped_move(db, bin_name)?;
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -2355,6 +2360,10 @@ pub(crate) enum DdlUndo {
         bin_name: String,
         target: String,
     },
+    RestoreScopedRecycleMove {
+        bin_name: String,
+        target: String,
+    },
     /// Undo of FLASHBACK TABLE ... TO BEFORE DROP.
     ReturnToRecycleBin {
         intent_id: String,
@@ -2395,9 +2404,6 @@ pub(crate) enum DdlUndo {
     RestoreEventTrigger {
         oid: i64,
         previous: Option<Box<event_triggers::EventTriggerSchema>>,
-    },
-    RestoreForeignCatalog {
-        previous: Box<crate::foreign_data::ForeignCatalog>,
     },
     RestoreUserCast {
         source: String,
@@ -3674,6 +3680,9 @@ impl<'db> SqlSession<'db> {
         // could bulk-load rows into any table that plain INSERT refused.
         self.require_table_privilege(&table, "INSERT")?;
         let schema = load_schema(self.db_ref(), &table)?;
+        if schema.as_ref().is_some_and(crate::citext::has_heap_columns) {
+            return Err(crate::citext::unsupported_heap_use());
+        }
         let columns = if columns.is_empty() {
             let Some(schema) = schema.as_ref() else {
                 return Err(SqlError::Unsupported(
@@ -4023,12 +4032,13 @@ impl<'db> SqlSession<'db> {
             postgres_batch
         };
         let path = if per_statement.is_some() { None } else { path };
-        let bound = match path.as_deref() {
-            Some(path) => crate::search_path::bind_sql_text(self.db_ref(), sql, path)?,
-            None => None,
+        let _catalog_scope = crate::search_path::CatalogScope::enter(&self.session_gucs);
+        let bound = if per_statement.is_some() {
+            None
+        } else {
+            crate::search_path::bind_statement_sql(self.db_ref(), sql, path.as_deref())?
         };
         let _path_scope = crate::search_path::PathScope::enter(path);
-        let _catalog_scope = crate::search_path::CatalogScope::enter(&self.session_gucs);
         let _stack_depth = crate::max_stack_depth::Scope::enter(&self.session_gucs);
         let sql = bound.as_deref().unwrap_or(sql);
         // A per-row routine call reaches raw SQL only through dynamic EXECUTE
@@ -4096,14 +4106,13 @@ impl<'db> SqlSession<'db> {
                                 &session.session_gucs,
                                 current_temp_schema.as_deref(),
                             )?;
-                            let bound = match path.as_deref() {
-                                Some(path) => crate::search_path::bind_sql_text(
-                                    session.db_ref(),
-                                    statement,
-                                    path,
-                                )?,
-                                None => None,
-                            };
+                            let _catalog_scope =
+                                crate::search_path::CatalogScope::enter(&session.session_gucs);
+                            let bound = crate::search_path::bind_statement_sql(
+                                session.db_ref(),
+                                statement,
+                                path.as_deref(),
+                            )?;
                             let _path_scope = crate::search_path::PathScope::enter(path);
                             session.conflict_arbiter_memo.borrow_mut().take();
                             drop(preprocessing_reads);
@@ -4417,6 +4426,9 @@ impl<'db> SqlSession<'db> {
             && !event_triggers::list_event_triggers(self.db_ref())?.is_empty()
         {
             let tag = event_triggers::event_trigger_command_tag(sql);
+            if tag == Some("CREATE INDEX") && has_concurrent_index_creation_prefix(sql) {
+                return Err(concurrent_index_creation_error(self.tx.is_some()));
+            }
             return self.with_ddl_event_triggers(tag, |session| session.execute_inner_body(sql));
         }
         self.execute_inner_body(sql)
@@ -5328,12 +5340,12 @@ impl<'db> SqlSession<'db> {
 
     fn finish_chained_transaction(&mut self, commit: bool) -> Result<SqlResult> {
         self.require_local_transaction_control()?;
-        let tx = self
-            .tx
-            .as_ref()
-            .ok_or_else(|| SqlError::InvalidTransactionState {
-                message: "AND CHAIN requires an active transaction".into(),
-            })?;
+        let tx = self.tx.as_ref().ok_or_else(|| {
+            let command = if commit { "COMMIT" } else { "ROLLBACK" };
+            SqlError::InvalidTransactionState {
+                message: format!("{command} AND CHAIN can only be used in transaction blocks"),
+            }
+        })?;
         let fixed = tx.isolation() != bicdb_core::TransactionIsolation::ReadCommitted;
         let read_only = self.transaction_read_only();
         let deferrable = self
@@ -5589,21 +5601,30 @@ impl<'db> SqlSession<'db> {
     }
 
     pub(crate) fn create_session_index(&mut self, definition: IndexDefinition) -> Result<()> {
-        self.create_session_index_inner(definition, false)
+        self.create_session_index_inner(definition, false, false)
     }
 
     pub(crate) fn create_new_table_index(&mut self, definition: IndexDefinition) -> Result<()> {
-        self.create_session_index_inner(definition, true)
+        self.create_session_index_inner(definition, true, false)
+    }
+
+    fn create_session_citext_index(&mut self, definition: IndexDefinition) -> Result<()> {
+        self.db_mut()?.enable_sql_citext_btree_v1()?;
+        self.create_session_index_inner(definition, false, true)
     }
 
     fn create_session_index_inner(
         &mut self,
         mut definition: IndexDefinition,
         created_in_this_statement: bool,
+        citext_btree: bool,
     ) -> Result<()> {
         let logical_name = catalog_display_name(&definition.name);
         let schema = load_schema(self.db_ref(), &definition.collection)?;
         if let Some(schema) = &schema {
+            if !citext_btree {
+                crate::citext::reject_indexes(schema)?;
+            }
             definition.name = sql_index_storage_name(&schema.schema_name, &definition.name);
         }
         let name = definition.name.clone();
@@ -5918,6 +5939,7 @@ impl<'db> SqlSession<'db> {
             .iter()
             .filter_map(|undo| match undo {
                 DdlUndo::RestoreRenameJournal { id, .. } => Some(id.clone()),
+                DdlUndo::RestoreScopedRecycleMove { bin_name, .. } => Some(bin_name.clone()),
                 _ => None,
             })
             .collect()
@@ -6233,6 +6255,13 @@ impl<'db> SqlSession<'db> {
         trigger: TriggerSchema,
         or_replace: bool,
     ) -> Result<()> {
+        if self.db_ref().sql_citext_heap_v1_enabled()
+            && load_schema(self.db_ref(), &trigger.table_name)?
+                .as_ref()
+                .is_some_and(crate::citext::has_heap_columns)
+        {
+            return Err(crate::citext::unsupported_heap_use());
+        }
         if let Some(previous) = load_trigger(self.db_ref(), &trigger.table_name, &trigger.name)? {
             if previous.partition_parent.is_some() {
                 return Err(SqlError::data_exception(
@@ -6355,11 +6384,12 @@ impl<'db> SqlSession<'db> {
         &mut self,
         owner_reads: Option<bicdb_core::CatalogReadAccess>,
     ) -> Result<()> {
-        while self
-            .ddl_undo
-            .iter()
-            .any(|undo| matches!(undo, DdlUndo::RestoreRenameJournal { .. }))
-        {
+        while self.ddl_undo.iter().any(|undo| {
+            matches!(
+                undo,
+                DdlUndo::RestoreRenameJournal { .. } | DdlUndo::RestoreScopedRecycleMove { .. }
+            )
+        }) {
             let len = self.ddl_undo.len() - 1;
             self.rollback_ddl_to_len(len)?;
         }
@@ -6393,6 +6423,12 @@ impl<'db> SqlSession<'db> {
                     Some(DdlUndo::RestoreRenameJournal {
                         id: id.clone(),
                         old_table: old_table.clone(),
+                    })
+                }
+                Some(DdlUndo::RestoreScopedRecycleMove { bin_name, target }) => {
+                    Some(DdlUndo::RestoreScopedRecycleMove {
+                        bin_name: bin_name.clone(),
+                        target: target.clone(),
                     })
                 }
                 Some(DdlUndo::DropCollection {
@@ -6580,6 +6616,9 @@ impl<'db> SqlSession<'db> {
                     self.restore_from_recycle_bin_undo(&entry, &target)?;
                 }
             }
+            DdlUndo::RestoreScopedRecycleMove { bin_name, .. } => {
+                recycle_bin_journal::undo_scoped_move(self, &bin_name)?;
+            }
             DdlUndo::ReturnToRecycleBin { intent_id } => {
                 recycle_bin_journal::undo_restore(self, &intent_id)?;
             }
@@ -6615,9 +6654,6 @@ impl<'db> SqlSession<'db> {
             },
             DdlUndo::RestoreEventTrigger { oid, previous } => {
                 event_triggers::restore_event_trigger(self.db_mut()?, oid, previous.as_deref())?
-            }
-            DdlUndo::RestoreForeignCatalog { previous } => {
-                crate::foreign_data::save_foreign_catalog(self.db_mut()?, &previous)?;
             }
             DdlUndo::RestoreOperator { id, previous } => match previous {
                 Some(previous) => crate::pg_operators::save_operator(self.db_mut()?, &previous)?,

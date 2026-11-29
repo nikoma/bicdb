@@ -609,6 +609,13 @@ pub(super) struct ManagedReindexOwner {
 }
 
 impl Reservation {
+    /// SQL identity held by an adopted ordinary index's drop tombstone.
+    #[doc(hidden)]
+    pub fn ordinary_sql_drop_identity(&self) -> Option<&PagedConcurrentSqlIndexIdentity> {
+        self.ordinary_drop.as_ref()?;
+        self.sql_identity.as_ref()
+    }
+
     fn catalog_state(&self) -> PagedConcurrentIndexCatalogState {
         PagedConcurrentIndexCatalogState {
             ready: self.ready_after().is_some() || self.phase.is_published(),

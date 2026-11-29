@@ -3,6 +3,66 @@
 //! separately restartable. The SQL dispatcher remains outside this module.
 use super::*;
 use crate::paged_collection::PagedRecords;
+use sha2::{Digest, Sha256};
+
+const SQL_SCHEMA_COLLECTION: &str = "__bicdb_pg_schema";
+
+fn ordinary_drop_catalog_index(
+    record: &Record,
+    definition: &IndexDefinition,
+    identity: &PagedConcurrentSqlIndexIdentity,
+) -> Result<Option<[u8; 32]>> {
+    let invalid = || {
+        BicDbError::Index("ordinary concurrent index drop lost its exact SQL table catalog".into())
+    };
+    let metadata = record.metadata.as_object().ok_or_else(invalid)?;
+    let namespace = match metadata.get("schema_name") {
+        None => "public",
+        Some(value) => match value.as_str().ok_or_else(invalid)? {
+            "" => "public",
+            namespace => namespace,
+        },
+    };
+    if record.id != definition.collection
+        || metadata.get("name").and_then(serde_json::Value::as_str)
+            != Some(definition.collection.as_str())
+        || namespace != identity.schema_name
+    {
+        return Err(invalid());
+    }
+    // Older SQL schemas derived this OID from the namespace/name at load time.
+    // The durable heap identity is checked independently by the caller.
+    if let Some(row_oid) = metadata
+        .get("row_type_oid")
+        .filter(|value| !value.is_null())
+    {
+        let row_oid = row_oid
+            .as_u64()
+            .and_then(|oid| u32::try_from(oid).ok())
+            .ok_or_else(invalid)?;
+        if row_oid ^ 0x4000_0000 != identity.table_oid {
+            return Err(invalid());
+        }
+    }
+    let indexes = metadata
+        .get("indexes")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(invalid)?;
+    let mut found = None;
+    for index in indexes {
+        let name = index
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(invalid)?;
+        if name == identity.index_name {
+            if found.is_some() {
+                return Err(invalid());
+            }
+            found = Some(Sha256::digest(serde_json::to_vec(index)?).into());
+        }
+    }
+    Ok(found)
+}
 
 /// Detached reader-drain ticket for one invalidated DROP. It pins neither a
 /// database guard nor an old page snapshot.
@@ -199,6 +259,13 @@ impl BicDb {
 
         let _cut = self.serializable_commit_admission.write();
         let after_commit_seq = self.close_concurrent_drop_commit_prefix()?;
+        if self.committed_ordinary_drop_catalog_index(definition, &identity)?
+            != Some(catalog_digest)
+        {
+            return Err(BicDbError::Index(
+                "ordinary concurrent index drop could not verify its exact SQL catalog row".into(),
+            ));
+        }
         let page_snapshot_xmax = self.concurrent_drop_page_cut(cancellation)?;
         format::enable_paged_ordinary_index_concurrent_drop(&self.path, &self.durability)?;
         let reservation = Reservation {
@@ -591,6 +658,83 @@ impl BicDb {
         paged.forget_physical_index_entry_format(&physical);
         Ok(true)
     }
+
+    fn committed_ordinary_drop_catalog_index(
+        &self,
+        definition: &IndexDefinition,
+        identity: &PagedConcurrentSqlIndexIdentity,
+    ) -> Result<Option<[u8; 32]>> {
+        let record = self
+            .get(SQL_SCHEMA_COLLECTION, &definition.collection)?
+            .ok_or_else(|| {
+                BicDbError::Index(
+                    "ordinary concurrent index drop cannot read its SQL table catalog".into(),
+                )
+            })?;
+        ordinary_drop_catalog_index(&record, definition, identity)
+    }
+
+    /// Release an adopted index's exact name and OID after its physical
+    /// namespace is empty and its original SQL catalog name is durably gone.
+    /// A failure leaves the same tombstone available for a fresh retry.
+    #[doc(hidden)]
+    pub fn finish_paged_ordinary_sql_index_drop(
+        &mut self,
+        reservation: &Reservation,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        cancellation.check()?;
+        self.ensure_writable("release adopted ordinary SQL index tombstone")?;
+        self.require_standalone_concurrent_drop()?;
+        self.require_current_paged_concurrent_index(reservation)?;
+        let dead = self.owned_reservation(reservation)?.clone();
+        let identity = dead
+            .ordinary_sql_drop_identity()
+            .filter(|_| matches!(dead.phase, Phase::DropDead { .. }))
+            .ok_or_else(|| {
+                BicDbError::Index(
+                    "ordinary concurrent index release requires its durable dead origin".into(),
+                )
+            })?;
+
+        // Recheck committed page state and the SQL row under the same write
+        // fence as durable release. SQL's cache is never consulted here.
+        let _cut = self.serializable_commit_admission.write();
+        self.close_concurrent_drop_commit_prefix()?;
+        self.require_private_baseline_namespace(&dead)?;
+        let paged = self.paged_records.as_ref().expect("validated page store");
+        let snapshot = paged.latest_snapshot();
+        let physical = dead.effective_physical_index();
+        let max_bytes = paged.page_only_batch_bytes();
+        if !paged
+            .scan_physical_index_batch_after_raw(&snapshot, &physical, None, 1, max_bytes)?
+            .is_empty()
+            || paged.has_physical_index_entry_format(&snapshot, &physical)?
+        {
+            return Err(BicDbError::Index(
+                "ordinary concurrent index release requires complete physical reclamation".into(),
+            ));
+        }
+        if self
+            .committed_ordinary_drop_catalog_index(&dead.definition, identity)?
+            .is_some()
+        {
+            return Err(BicDbError::Index(
+                "ordinary concurrent index release requires its SQL catalog name to be removed"
+                    .into(),
+            ));
+        }
+        cancellation.check()?;
+        let name = dead.definition.name.clone();
+        self.paged_concurrent_index_reservations.remove(&name);
+        if let Err(error) = self.persist_index_catalog() {
+            self.paged_concurrent_index_reservations.insert(name, dead);
+            return Err(error);
+        }
+        self.index_generation.fetch_add(1, AtomicOrdering::Relaxed);
+        self.schema_compatibility.invalidate();
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -609,10 +753,42 @@ pub(super) mod tests {
         }
     }
 
-    fn ordinary_fixture(root: &Path) -> (BicDb, IndexDefinition, PagedConcurrentSqlIndexIdentity) {
+    fn ordinary_catalog_index() -> serde_json::Value {
+        serde_json::json!({
+            "name": "ordinary",
+            "expression": "value",
+            "source_expressions": ["value"],
+            "access_method": "btree",
+        })
+    }
+
+    fn save_ordinary_catalog(db: &mut BicDb, indexes: Vec<serde_json::Value>) {
+        let record = Record::new("items").with_metadata(serde_json::json!({
+            "name": "items",
+            "schema_name": "public",
+            "row_type_oid": 33_009_u32 ^ 0x4000_0000,
+            "indexes": indexes,
+        }));
+        let mut tx = db.begin_transaction().unwrap();
+        tx.batch_insert(SQL_SCHEMA_COLLECTION, [record]).unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn ordinary_fixture(
+        root: &Path,
+    ) -> (
+        BicDb,
+        IndexDefinition,
+        PagedConcurrentSqlIndexIdentity,
+        [u8; 32],
+    ) {
         let mut db = BicDb::open_with_config(root, config()).unwrap();
         db.activate_local_namespace_identity_v1().unwrap();
         db.create_collection("items").unwrap();
+        db.create_collection(SQL_SCHEMA_COLLECTION).unwrap();
+        let catalog_index = ordinary_catalog_index();
+        let digest = Sha256::digest(serde_json::to_vec(&catalog_index).unwrap()).into();
+        save_ordinary_catalog(&mut db, vec![catalog_index]);
         let definition = definition("ordinary");
         db.create_empty_btree_index(definition.clone()).unwrap();
         // Keep the fixture direct V2 even when the test environment opted
@@ -633,18 +809,17 @@ pub(super) mod tests {
             index_oid: 1_000_012,
             table_oid: 33_009,
         };
-        (db, definition, identity)
+        (db, definition, identity, digest)
     }
 
     #[test]
     fn adopted_ordinary_v2_drop_preserves_readers_and_reopens_the_same_writer_namespace() {
         let root = tempfile::tempdir().unwrap();
-        let (mut db, definition, identity) = ordinary_fixture(root.path());
+        let (mut db, definition, identity, digest) = ordinary_fixture(root.path());
         let paged = db.paged_records.as_ref().unwrap().clone();
         let old_page = paged.pin_transaction_snapshot();
         let old_key = encode_index_key(&[IndexValue::from(2)]);
         let token = CancellationToken::uncancelable();
-        let digest = [7; 32];
         let (owner, frozen) = db
             .adopt_paged_ordinary_sql_index_for_concurrent_drop(
                 &definition,
@@ -660,6 +835,9 @@ pub(super) mod tests {
         assert!(!db
             .try_mark_paged_concurrent_sql_index_drop_dead(&frozen, &token)
             .unwrap());
+        assert!(db
+            .finish_paged_ordinary_sql_index_drop(&owner, &token)
+            .is_err());
         db.insert("items", row("updated", 3)).unwrap();
         assert!(paged
             .get_index_entry(old_page.snapshot(), "ordinary", &old_key, "updated")
@@ -695,9 +873,26 @@ pub(super) mod tests {
         assert!(db
             .try_mark_paged_concurrent_sql_index_drop_dead(&ticket, &token)
             .unwrap());
+        // Even a correctly committed SQL deletion is insufficient while
+        // physical entries still occupy the exact old namespace.
+        save_ordinary_catalog(&mut db, Vec::new());
+        assert!(matches!(
+            db.finish_paged_ordinary_sql_index_drop(&current, &token),
+            Err(BicDbError::Index(message)) if message.contains("physical reclamation")
+        ));
+        save_ordinary_catalog(&mut db, vec![ordinary_catalog_index()]);
         assert!(db
             .reclaim_paged_concurrent_sql_index_drop_step(&current, &token)
             .is_err());
+        assert!(!db
+            .reclaim_paged_ordinary_sql_index_drop_step(&current, &token)
+            .unwrap());
+        // All entries are gone, but the dedicated entry-format key
+        // has not yet been reclaimed by the strictly empty pass.
+        assert!(matches!(
+            db.finish_paged_ordinary_sql_index_drop(&current, &token),
+            Err(BicDbError::Index(message)) if message.contains("physical reclamation")
+        ));
         while !db
             .reclaim_paged_ordinary_sql_index_drop_step(&current, &token)
             .unwrap()
@@ -722,21 +917,60 @@ pub(super) mod tests {
         assert!(db
             .reclaim_paged_ordinary_sql_index_drop_step(&current, &token)
             .unwrap());
-        assert!(db.create_index(definition).is_err());
+        assert!(db.create_index(definition.clone()).is_err());
+        let mut changed = ordinary_catalog_index();
+        changed["expression"] = "different".into();
+        save_ordinary_catalog(&mut db, vec![changed]);
+        assert!(matches!(
+            db.finish_paged_ordinary_sql_index_drop(&current, &token),
+            Err(BicDbError::Index(message)) if message.contains("catalog name")
+        ));
+        let unrelated = serde_json::json!({"name": "unrelated"});
+        save_ordinary_catalog(&mut db, vec![unrelated.clone()]);
+        assert_eq!(current.ordinary_sql_drop_identity(), Some(&identity));
+        db.finish_paged_ordinary_sql_index_drop(&current, &token)
+            .unwrap();
+        assert_eq!(
+            db.get(SQL_SCHEMA_COLLECTION, "items")
+                .unwrap()
+                .unwrap()
+                .metadata["indexes"],
+            serde_json::json!([unrelated])
+        );
+        drop(db);
+
+        let mut db = BicDb::open_with_config(root.path(), config()).unwrap();
+        assert!(db.paged_concurrent_sql_index_oids().unwrap().is_empty());
+        db.create_index(definition).unwrap();
+        assert!(db
+            .finish_paged_ordinary_sql_index_drop(&current, &token)
+            .is_err());
+        assert_eq!(
+            db.lookup_index("ordinary", &[IndexValue::from(4)]).unwrap(),
+            vec!["updated"],
+        );
     }
 
     #[test]
     fn failed_ordinary_drop_adoption_reopens_the_old_index_without_a_second_owner() {
         let root = tempfile::tempdir().unwrap();
-        let (mut db, definition, identity) = ordinary_fixture(root.path());
+        let (mut db, definition, identity, digest) = ordinary_fixture(root.path());
         let token = CancellationToken::uncancelable();
+        assert!(db
+            .adopt_paged_ordinary_sql_index_for_concurrent_drop(
+                &definition,
+                identity.clone(),
+                [7; 32],
+                &token,
+            )
+            .is_err());
         let mut mismatched = definition.clone();
         mismatched.fields = vec![IndexField::MetadataPath(vec!["elsewhere".into()])];
         assert!(db
             .adopt_paged_ordinary_sql_index_for_concurrent_drop(
                 &mismatched,
                 identity.clone(),
-                [7; 32],
+                digest,
                 &token,
             )
             .is_err());
@@ -744,7 +978,7 @@ pub(super) mod tests {
             bicdb_page::test_faults::arm_io_failure("index_catalog.rename", root.path(), 1, false);
         assert!(matches!(
             db.adopt_paged_ordinary_sql_index_for_concurrent_drop(
-                &definition, identity.clone(), [7; 32], &token,
+                &definition, identity.clone(), digest, &token,
             ),
             Err(BicDbError::WriteFailed { site, .. }) if site == "index_catalog.rename"
         ));
@@ -769,11 +1003,108 @@ pub(super) mod tests {
             .adopt_paged_ordinary_sql_index_for_concurrent_drop(
                 &definition,
                 identity,
-                [7; 32],
+                digest,
                 &token,
             )
             .unwrap();
         assert!(private_entry(&db, &owner, "updated", 2));
+    }
+
+    #[test]
+    fn ordinary_drop_finish_recovers_the_correct_owner_across_catalog_crash_cuts() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut db, definition, identity, digest) = ordinary_fixture(root.path());
+        let token = CancellationToken::uncancelable();
+        let (owner, ticket) = db
+            .adopt_paged_ordinary_sql_index_for_concurrent_drop(
+                &definition,
+                identity,
+                digest,
+                &token,
+            )
+            .unwrap();
+        assert!(db
+            .try_mark_paged_concurrent_sql_index_drop_dead(&ticket, &token)
+            .unwrap());
+        while !db
+            .reclaim_paged_ordinary_sql_index_drop_step(&owner, &token)
+            .unwrap()
+        {}
+        save_ordinary_catalog(&mut db, Vec::new());
+        drop(ticket);
+        drop(db);
+
+        for (cut, released) in [
+            ("index_catalog.after_sync", false),
+            ("index_catalog.after_dir_sync", true),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "db::paged_concurrent_index::drop::tests::ordinary_drop_finish_child",
+                    "--nocapture",
+                ])
+                .current_dir(root.path())
+                .env("BICDB_TEST_PRIVATE_DROP_ROOT", root.path())
+                .env("BICDB_TEST_CRASH_AT", cut)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("entering ordinary drop release"),
+                "{stderr}"
+            );
+            assert!(
+                !stderr.contains("missed ordinary drop release crash cut"),
+                "{stderr}"
+            );
+            assert!(!output.status.success(), "{stderr}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{stderr}");
+            }
+
+            let db = BicDb::open_with_config(root.path(), config()).unwrap();
+            assert_eq!(
+                db.get(SQL_SCHEMA_COLLECTION, "items")
+                    .unwrap()
+                    .unwrap()
+                    .metadata["indexes"],
+                serde_json::json!([])
+            );
+            let observed = db
+                .resolve_paged_concurrent_sql_index("public", "ordinary")
+                .unwrap();
+            if released {
+                assert!(observed.is_none());
+            } else {
+                let observed = observed.unwrap();
+                assert!(!observed.state.ready && !observed.state.valid && !observed.state.live);
+                assert!(db
+                    .verify_paged_concurrent_sql_index_drop_owner(&observed)
+                    .unwrap()
+                    .same_run(&owner));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "subprocess crash fixture"]
+    fn ordinary_drop_finish_child() {
+        let root = std::env::var_os("BICDB_TEST_PRIVATE_DROP_ROOT").unwrap();
+        let mut db = BicDb::open_with_config(Path::new(&root), config()).unwrap();
+        let observed = db
+            .resolve_paged_concurrent_sql_index("public", "ordinary")
+            .unwrap()
+            .unwrap();
+        let owner = db
+            .verify_paged_concurrent_sql_index_drop_owner(&observed)
+            .unwrap();
+        eprintln!("entering ordinary drop release");
+        let _ = db.finish_paged_ordinary_sql_index_drop(&owner, &CancellationToken::uncancelable());
+        panic!("missed ordinary drop release crash cut");
     }
 
     pub(in crate::db) fn seed_published(root: &Path) -> Reservation {

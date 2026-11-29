@@ -48,6 +48,25 @@ fn on_commit_actions(temp_schema: &str) -> Vec<(String, OnCommitAction)> {
         .unwrap_or_default()
 }
 
+pub(crate) fn take_on_commit(temp_schema: &str) -> BTreeMap<String, OnCommitAction> {
+    ON_COMMIT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(temp_schema)
+        .unwrap_or_default()
+}
+
+pub(crate) fn restore_on_commit(temp_schema: String, actions: BTreeMap<String, OnCommitAction>) {
+    let mut registry = ON_COMMIT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if actions.is_empty() {
+        registry.remove(&temp_schema);
+    } else {
+        registry.insert(temp_schema, actions);
+    }
+}
+
 pub(crate) fn forget_on_commit(temp_schema: &str, table: Option<&str>) {
     let mut registry = ON_COMMIT
         .lock()

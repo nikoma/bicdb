@@ -2474,6 +2474,10 @@ pub(crate) enum DdlUndo {
     RestoreNamespace {
         namespace: NamespaceSchema,
     },
+    RestoreTempOnCommit {
+        schema: String,
+        actions: BTreeMap<String, temp_tables::OnCommitAction>,
+    },
     DeleteExtensionInstallation {
         name: String,
     },
@@ -6822,6 +6826,9 @@ impl<'db> SqlSession<'db> {
             }
             DdlUndo::RestoreNamespace { namespace } => {
                 save_namespace(self.db_mut()?, namespace)?;
+            }
+            DdlUndo::RestoreTempOnCommit { schema, actions } => {
+                temp_tables::restore_on_commit(schema, actions);
             }
             DdlUndo::DeleteExtensionInstallation { name } => {
                 let _ = delete_extension(self.db_mut()?, &name, true)?;

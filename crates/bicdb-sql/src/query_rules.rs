@@ -755,20 +755,20 @@ pub(crate) fn pg_rules_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>
 
 /// Deletes the rules of every relation in `relations` (a dropped schema's
 /// tables and views), as PostgreSQL drops a relation's rules with it.
-pub(crate) fn drop_rules_of_relations(db: &mut BicDb, relations: &[String]) -> Result<()> {
+pub(crate) fn drop_rules_of_relations(
+    db: &mut BicDb,
+    relations: &[String],
+) -> Result<Vec<(String, RuleSchema)>> {
     if relations.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let keys = list_rules(db)?
+    let rules = list_rules(db)?
         .iter()
         .filter(|rule| relations.iter().any(|relation| relation == &rule.table))
-        .map(|rule| rule_key(&rule.table, &rule.name))
+        .map(|rule| (rule_key(&rule.table, &rule.name), rule.clone()))
         .collect::<Vec<_>>();
-    for key in keys {
-        match db.delete(RULE_COLLECTION, &key) {
-            Ok(_) | Err(BicDbError::CollectionNotFound(_)) => {}
-            Err(error) => return Err(error.into()),
-        }
+    for (key, _) in &rules {
+        restore_rule(db, key, None)?;
     }
-    Ok(())
+    Ok(rules)
 }

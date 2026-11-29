@@ -1,7 +1,7 @@
 //! Constraint catalog texts as PostgreSQL 18 has them: exclusion constraints declared inside
 //! CREATE TABLE (named or not, elements in declared order) and NOT NULL constraints.
 use bicdb_core::BicDb;
-use bicdb_sql::SqlSession;
+use bicdb_sql::{SqlSession, SqlValue};
 
 fn run(db: &mut BicDb, sql: &str) {
     SqlSession::new(db)
@@ -97,5 +97,61 @@ fn not_null_constraint_definitions_name_the_column_after_the_keywords() {
              WHERE conrelid::regclass::text = 'n' AND contype = 'n'"
         ),
         [["n_id_not_null", "NOT NULL id"]]
+    );
+}
+
+#[test]
+fn check_constraint_definitions_observe_pretty_mode_and_validation_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    run(
+        &mut db,
+        "CREATE TABLE checks (a int, b numeric, ok bool,
+           CONSTRAINT codex_check_compound CHECK (a > 0 AND b < 7),
+           CONSTRAINT codex_check_membership CHECK (a IN (1, 2)),
+           CONSTRAINT codex_check_no_inherit CHECK (a > 0) NO INHERIT,
+           CONSTRAINT codex_check_not CHECK (NOT ok));
+         ALTER TABLE checks ADD CONSTRAINT codex_check_not_valid CHECK (a > 3) NOT VALID",
+    );
+    assert_eq!(
+        cells(
+            &mut db,
+            "SELECT conname, pg_get_constraintdef(oid), pg_get_constraintdef(oid, true)
+             FROM pg_constraint WHERE contype = 'c' AND conrelid = 'checks'::regclass
+             ORDER BY conname",
+        ),
+        [
+            [
+                "codex_check_compound",
+                "CHECK (((a > 0) AND (b < (7)::numeric)))",
+                "CHECK (a > 0 AND b < 7::numeric)",
+            ],
+            [
+                "codex_check_membership",
+                "CHECK ((a = ANY (ARRAY[1, 2])))",
+                "CHECK (a = ANY (ARRAY[1, 2]))",
+            ],
+            [
+                "codex_check_no_inherit",
+                "CHECK ((a > 0)) NO INHERIT",
+                "CHECK (a > 0) NO INHERIT",
+            ],
+            ["codex_check_not", "CHECK ((NOT ok))", "CHECK (NOT ok)"],
+            [
+                "codex_check_not_valid",
+                "CHECK ((a > 3)) NOT VALID",
+                "CHECK (a > 3) NOT VALID",
+            ],
+        ]
+    );
+    assert_eq!(
+        SqlSession::new(&mut db)
+            .execute(
+                "SELECT pg_get_constraintdef(oid, false), pg_get_constraintdef(oid, NULL)
+                 FROM pg_constraint WHERE conname = 'codex_check_not'",
+            )
+            .unwrap()
+            .rows,
+        [[SqlValue::String("CHECK ((NOT ok))".into()), SqlValue::Null]]
     );
 }

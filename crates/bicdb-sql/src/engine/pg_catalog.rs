@@ -87,6 +87,110 @@ pub(super) fn simple_qualified_filter(
 }
 
 impl<'db> SqlEngine<'db> {
+    /// The psql index footer uses a comma join over an aliasless `pg_index
+    /// LEFT JOIN pg_constraint`. Attach only its qualified catalog OID
+    /// equalities to the outer inner join; the generic path otherwise builds
+    /// a Cartesian product before WHERE. The nested LEFT JOIN stays intact.
+    pub(super) fn constrain_catalog_index_description_join(
+        &self,
+        relation: &TableFactor,
+        joins: &mut [Join],
+        selection: Option<&Expr>,
+    ) {
+        let ([index_class, nested], Some(selection)) = (joins, selection) else {
+            return;
+        };
+        if !matches!(
+            index_class.join_operator,
+            JoinOperator::CrossJoin(JoinConstraint::None)
+        ) || !matches!(
+            nested.join_operator,
+            JoinOperator::CrossJoin(JoinConstraint::None)
+        ) {
+            return;
+        }
+        let TableFactor::NestedJoin {
+            table_with_joins,
+            alias: None,
+        } = &nested.relation
+        else {
+            return;
+        };
+        let [constraint] = table_with_joins.joins.as_slice() else {
+            return;
+        };
+        if !matches!(
+            constraint.join_operator,
+            JoinOperator::Left(JoinConstraint::On(_))
+                | JoinOperator::LeftOuter(JoinConstraint::On(_))
+        ) {
+            return;
+        }
+        let (Some(table), Some(index_class), Some(index), Some(constraint)) = (
+            catalog_description_alias(relation, "pg_class"),
+            catalog_description_alias(&index_class.relation, "pg_class"),
+            catalog_description_alias(&table_with_joins.relation, "pg_index"),
+            catalog_description_alias(&constraint.relation, "pg_constraint"),
+        ) else {
+            return;
+        };
+        if BTreeSet::from([&table, &index_class, &index, &constraint]).len() != 4 {
+            return;
+        }
+        // An explicit search path before pg_catalog may shadow OID equality.
+        if oracle::simple_case::enabled()
+            || !crate::pg_operators::effective_search_path(&self.session_gucs)
+                .first()
+                .is_some_and(|namespace| namespace == "pg_catalog")
+        {
+            return;
+        }
+        let terms = and_terms(selection);
+        if terms.len() != 3 {
+            return;
+        }
+        let oid = |expr: &Expr| {
+            matches!(unwrap_nested_expr(expr), Expr::Value(value)
+                if matches!(&value.value, Value::SingleQuotedString(oid) | Value::Number(oid, false)
+                    if oid.parse::<u32>().is_ok()))
+        };
+        let mut anchored = false;
+        let mut parent_equality = None;
+        let mut index_equality = None;
+        for term in terms {
+            let Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } = term
+            else {
+                continue;
+            };
+            for (left, right) in [
+                (left.as_ref(), right.as_ref()),
+                (right.as_ref(), left.as_ref()),
+            ] {
+                if exact_catalog_column(left, &table, "oid") {
+                    anchored |= oid(right);
+                    if exact_catalog_column(right, &index, "indrelid") {
+                        parent_equality = Some(term);
+                    }
+                }
+                if exact_catalog_column(left, &index_class, "oid")
+                    && exact_catalog_column(right, &index, "indexrelid")
+                {
+                    index_equality = Some(term);
+                }
+            }
+        }
+        if let (true, Some(parent), Some(index)) = (anchored, parent_equality, index_equality) {
+            // Hash first by the index OID. The parent OID is a second ON
+            // conjunct, and the unmodified WHERE still rechecks both.
+            nested.join_operator =
+                JoinOperator::Inner(JoinConstraint::On(and_expr(index.clone(), parent.clone())));
+        }
+    }
+
     /// Bind unique catalog column names before the comma-join planner sees
     /// them. Its dependency proofs deliberately require qualified references;
     /// leaving a unique `atttypid` unbound can hide an equality join entirely.
@@ -1477,4 +1581,42 @@ impl<'db> SqlEngine<'db> {
         }
         Ok(pushdown)
     }
+}
+
+fn catalog_description_alias(relation: &TableFactor, catalog: &str) -> Option<String> {
+    let TableFactor::Table {
+        name,
+        alias: Some(alias),
+        args: None,
+        version: None,
+        sample: None,
+        with_ordinality: false,
+        json_path: None,
+        partitions,
+        with_hints,
+        index_hints,
+    } = relation
+    else {
+        return None;
+    };
+    let [schema, table] = name.0.as_slice() else {
+        return None;
+    };
+    if ident_value(schema.as_ident()?) != "pg_catalog"
+        || ident_value(table.as_ident()?) != catalog
+        || alias.name.quote_style.is_some()
+        || !alias.columns.is_empty()
+        || !partitions.is_empty()
+        || !with_hints.is_empty()
+        || !index_hints.is_empty()
+    {
+        return None;
+    }
+    Some(ident_value(&alias.name))
+}
+
+fn exact_catalog_column(expr: &Expr, alias: &str, column: &str) -> bool {
+    matches!(unwrap_nested_expr(expr), Expr::CompoundIdentifier(parts)
+        if matches!(parts.as_slice(), [binding, field]
+            if ident_value(binding) == alias && ident_value(field) == column))
 }

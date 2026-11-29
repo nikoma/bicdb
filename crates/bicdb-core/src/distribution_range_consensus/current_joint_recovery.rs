@@ -468,6 +468,7 @@ impl RangeWriteStore {
         native: &NativeRecoveryAdmission,
         scope: &RecoveryFenceScope,
         fact: &NativeCurrentJointRecoveryDomain,
+        frozen: Option<&FrozenRangeMutationPermit>,
     ) -> Result<()> {
         self.require_no_image_install(scope.range_id)?;
         self.require_native_recovery_identity(role, native)?;
@@ -478,7 +479,11 @@ impl RangeWriteStore {
         #[cfg(test)]
         crate::distribution_range_recovery::fence_trace::mark("joint-preflight-actual-fact-begin");
         // FENCE_TRACE_END
-        fact.require_current(db, self)?;
+        if let Some(frozen) = frozen {
+            fact.require_current_fenced(db, self, scope, frozen)?;
+        } else {
+            fact.require_current(db, self)?;
+        }
         // FENCE_TRACE_BEGIN
         #[cfg(test)]
         crate::distribution_range_recovery::fence_trace::mark("joint-preflight-actual-fact-ok");
@@ -619,7 +624,7 @@ impl RangeWriteStore {
         #[cfg(test)]
         crate::distribution_range_recovery::fence_trace::mark("joint-fence-preflight-begin");
         // FENCE_TRACE_END
-        self.preflight_current_joint_recovery(db, role, native, scope, fact)?;
+        self.preflight_current_joint_recovery(db, role, native, scope, fact, Some(frozen))?;
 
         // FENCE_TRACE_BEGIN
         #[cfg(test)]

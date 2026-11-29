@@ -330,6 +330,23 @@ impl NativeWriterHostState {
         self.require_original_database(database, range)?;
         self.require_verified_registry_database(database)
     }
+    pub(in crate::db::range_image_native) fn require_fenced_joint_recovery_database(
+        &self,
+        database: &BicDb,
+        binding: &crate::db::NativeCurrentJointBinding,
+        frozen: &crate::distribution_range_mutation::FrozenRangeMutationPermit,
+    ) -> Result<()> {
+        let range = &binding.range;
+        let gate = database.range_mutation_gate();
+        gate.validate_quiescent_frozen(range.id, frozen)?;
+        self.require_original_identity_database(database)?;
+        #[cfg(feature = "tls-replication")]
+        self.require_fenced_joint_recovery_policy(database, binding)?;
+        #[cfg(not(feature = "tls-replication"))]
+        self.record.facts.require_range(range)?;
+        self.require_verified_registry_database(database)?;
+        gate.validate_quiescent_frozen(range.id, frozen)
+    }
     /// Same proof from the commit callback that is completing `applying`,
     /// the only caller for which that exact pending command is expected.
     pub(crate) fn require_database_applying(

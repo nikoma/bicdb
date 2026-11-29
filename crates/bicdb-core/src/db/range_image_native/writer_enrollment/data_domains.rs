@@ -660,6 +660,37 @@ fn require_serving_quorum_audit(
     Ok(())
 }
 impl NativeWriterHostState {
+    pub(super) fn require_fenced_joint_recovery_policy(
+        &self,
+        db: &BicDb,
+        binding: &crate::db::NativeCurrentJointBinding,
+    ) -> Result<()> {
+        let range = &binding.range;
+        let domains = self.data_domains.read();
+        if domains.pending.contains(&range.id) {
+            return Err(invalid(
+                "selected writer DATA policy publication is CLOSED or unresolved",
+            ));
+        }
+        let verified = domains.serving.get(&range.id).cloned();
+        drop(domains);
+        let Some(verified) = verified else {
+            return self.record.facts.require_range(range);
+        };
+        if verified.record.range != *range
+            || verified.record.decision_sha256 != binding.joint_decision_sha256
+            || verified.record.native_bridge_sha256 != binding.native_bridge_sha256
+            || verified.record.catalogue_activation_sha256 != binding.activation_sha256
+        {
+            return Err(invalid(
+                "fenced recovery changed verified writer DATA domain",
+            ));
+        }
+        // Verify the original durable policy. The exact recovery freeze
+        // intentionally invalidated its former ordinary serving generation.
+        require_serving_record_current(db, self, &verified.record)
+    }
+
     pub(super) fn effective_serving_data_range(
         &self,
         range: RangeId,

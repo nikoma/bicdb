@@ -1253,6 +1253,16 @@ impl ClusterDataNodeService {
         scope: &crate::distribution_range_consensus::RecoveryFenceScope,
         cancellation: &crate::CancellationToken,
     ) -> Result<()> {
+        self.preflight_native_recovery_with_frozen(role, scope, None, cancellation)
+    }
+
+    pub(crate) fn preflight_native_recovery_with_frozen(
+        &self,
+        role: &crate::distribution_range_recovery::RecoveryRoleAdmission,
+        scope: &crate::distribution_range_consensus::RecoveryFenceScope,
+        frozen: Option<&crate::distribution_range_mutation::FrozenRangeMutationPermit>,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<()> {
         cancellation.check()?;
 
         // FENCE_TRACE_BEGIN
@@ -1300,11 +1310,21 @@ impl ClusterDataNodeService {
             #[cfg(test)]
             crate::distribution_range_recovery::fence_trace::mark("preflight-joint-domain-begin");
             // FENCE_TRACE_END
-            let fact = db.observe_current_joint_recovery_domain(
-                &self.range_writes,
-                scope.range_id,
-                cancellation,
-            )?;
+            let fact = if let Some(frozen) = frozen {
+                db.observe_fenced_current_joint_recovery_domain(
+                    &self.range_writes,
+                    role,
+                    scope,
+                    frozen,
+                    cancellation,
+                )?
+            } else {
+                db.observe_current_joint_recovery_domain(
+                    &self.range_writes,
+                    scope.range_id,
+                    cancellation,
+                )?
+            };
 
             // FENCE_TRACE_BEGIN
             #[cfg(test)]
@@ -1316,7 +1336,7 @@ impl ClusterDataNodeService {
             crate::distribution_range_recovery::fence_trace::mark("preflight-joint-store-begin");
             // FENCE_TRACE_END
             self.range_writes
-                .preflight_current_joint_recovery(&db, role, &native, scope, &fact)
+                .preflight_current_joint_recovery(&db, role, &native, scope, &fact, frozen)
         } else {
             self.range_writes
                 .preflight_recovery_fence(role, &native, scope)
@@ -1535,9 +1555,11 @@ impl ClusterDataNodeService {
             #[cfg(test)]
             crate::distribution_range_recovery::fence_trace::mark("fence-joint-domain-begin");
             // FENCE_TRACE_END
-            let fact = db.observe_current_joint_recovery_domain(
+            let fact = db.observe_fenced_current_joint_recovery_domain(
                 &self.range_writes,
-                scope.range_id,
+                role,
+                scope,
+                frozen,
                 cancellation,
             )?;
 

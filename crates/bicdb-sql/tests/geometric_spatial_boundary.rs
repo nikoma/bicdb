@@ -1,3 +1,6 @@
+mod geometric_support;
+use geometric_support::GeometryDisplay;
+
 use bicdb_core::{BicDb, Geometry, Record};
 use bicdb_sql::{SqlSession, SqlValue};
 
@@ -26,7 +29,7 @@ fn declared_planar_geometry_column_wins_over_intrinsic_spatial_field() {
             )
             .unwrap();
         assert_eq!(
-            result.rows,
+            result.rows.with_geometry_display(),
             vec![vec![
                 SqlValue::String("(1,2)".to_string()),
                 SqlValue::String("point".to_string()),
@@ -71,7 +74,8 @@ fn declared_planar_geometry_column_wins_over_intrinsic_spatial_field() {
         SqlSession::new(&mut db)
             .execute("SELECT geometry FROM boundary_geometry")
             .unwrap()
-            .rows,
+            .rows
+            .with_geometry_display(),
         vec![vec![SqlValue::String("(3,4)".to_string())]],
     );
 }
@@ -94,7 +98,8 @@ fn bicdb_spatial_and_postgis_boundaries_fail_closed() {
         session
             .execute("SELECT ST_AsText(geometry) FROM spatial_records")
             .unwrap()
-            .rows,
+            .rows
+            .with_geometry_display(),
         vec![vec![SqlValue::String("POINT(1 2)".to_string())]],
     );
 

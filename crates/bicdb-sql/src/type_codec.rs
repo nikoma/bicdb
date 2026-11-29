@@ -127,10 +127,16 @@ impl PgScalarCodec for PgCanonicalTextCodec {
 
     fn index_key(&self, value: &SqlValue, context: PgCodecContext) -> Result<Vec<u8>> {
         let codec_type = codec_type(context)?;
-        canonical_index_key(
-            codec_type.spec,
-            &canonical_value_for_type(codec_type, value)?,
-        )
+        // Existing index labels were derived by parsing the displayed scalar.
+        // Keep that encoding while evaluation uses the canonical coordinates.
+        let canonical = match value {
+            SqlValue::PgGeometric(geometry) => canonical_value_for_type(
+                codec_type,
+                &SqlValue::String(geometry.to_postgres_text()),
+            )?,
+            _ => canonical_value_for_type(codec_type, value)?,
+        };
+        canonical_index_key(codec_type.spec, &canonical)
     }
 }
 
@@ -215,6 +221,11 @@ pub(crate) fn canonical_value(spec: &PgTypeSpec, value: &SqlValue) -> Result<PgC
     reject_pseudo(spec)?;
     if matches!(value, SqlValue::Null) {
         return Ok(PgCanonicalValue::Null);
+    }
+    if let SqlValue::PgGeometric(value) = value {
+        if value.pg_type() == spec.name {
+            return Ok(PgCanonicalValue::Geometric((**value).clone()));
+        }
     }
     let text = value.to_cell();
     let invalid = || invalid_value(spec, value);
@@ -1810,6 +1821,7 @@ mod tests {
                     (_, SqlValue::JsonText(value)) => value.parsed().clone(),
                     (_, SqlValue::Json(value)) => (**value).clone(),
                     (_, SqlValue::Geometry(_)) => unreachable!("no geometry key fixtures"),
+                    (_, SqlValue::PgGeometric(value)) => json!(value.to_postgres_text()),
                     (_, SqlValue::Composite(_)) => unreachable!("no composite key fixtures"),
                     (_, SqlValue::OracleLob(_)) => unreachable!("no Oracle LOB array fixtures"),
                 };

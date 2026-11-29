@@ -4475,6 +4475,24 @@ fn database_setting_name(raw: &str) -> Result<String> {
     Ok(name)
 }
 
+pub(crate) fn setting_from_current(text: &str) -> Result<Option<String>> {
+    let mut words = text.split_ascii_whitespace();
+    let Some(name) = words.next() else {
+        return Ok(None);
+    };
+    let from_current = words
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("from"))
+        && words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("current"))
+        && words.next().is_none();
+    if from_current {
+        return database_setting_name(name).map(Some);
+    }
+    Ok(None)
+}
+
 /// `setting = value` / `setting TO value` / `setting TO DEFAULT` after `ALTER DATABASE name SET`.
 fn parse_database_setting_assignment(text: &str) -> Result<(String, Option<String>)> {
     let text = text.trim();
@@ -4493,8 +4511,8 @@ fn parse_database_setting_assignment(text: &str) -> Result<(String, Option<Strin
         return Ok((name, None));
     }
     if strip_prefix_ci(raw_value, "FROM CURRENT").is_some() {
-        return Err(SqlError::Unsupported(
-            "ALTER DATABASE ... SET ... FROM CURRENT is not supported".to_string(),
+        return Err(SqlError::InvalidSql(
+            "syntax error at or near \"FROM\"".to_string(),
         ));
     }
     if raw_value.is_empty() {
@@ -4706,6 +4724,12 @@ pub fn parse_database_ddl(sql: &str) -> Result<Option<DatabaseDdl>> {
             }));
         }
         if let Some(after_set) = strip_prefix_ci(rest, "SET ") {
+            if let Some(setting) = setting_from_current(after_set)? {
+                return Ok(Some(DatabaseDdl::SetSettingFromCurrent {
+                    name: normalize_database_name(&name),
+                    setting,
+                }));
+            }
             let (setting, value) = parse_database_setting_assignment(after_set)?;
             return Ok(Some(DatabaseDdl::SetSetting {
                 name: normalize_database_name(&name),

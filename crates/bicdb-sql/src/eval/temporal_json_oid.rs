@@ -721,6 +721,9 @@ pub(crate) fn cast_value_to_pg_type(value: SqlValue, pg_type: &str) -> Result<Sq
                 })
         }
         "json" => match value {
+            SqlValue::PgGeometric(value) => {
+                cast_value_to_pg_type(SqlValue::String(value.to_postgres_text()), pg_type)
+            }
             SqlValue::JsonText(value) => Ok(SqlValue::JsonText(value)),
             SqlValue::Json(value) => Ok(SqlValue::JsonText(PgJsonText::from_value(
                 SqlValue::into_json_value(value),
@@ -746,6 +749,12 @@ pub(crate) fn cast_value_to_pg_type(value: SqlValue, pg_type: &str) -> Result<Sq
         },
         "jsonb" => {
             let value = match value {
+                SqlValue::PgGeometric(value) => {
+                    return cast_value_to_pg_type(
+                        SqlValue::String(value.to_postgres_text()),
+                        pg_type,
+                    );
+                }
                 SqlValue::JsonText(value) => {
                     if value.has_invalid_unicode_escape() {
                         return Err(SqlError::invalid_text_representation(
@@ -870,7 +879,14 @@ pub(crate) fn cast_value_to_pg_type(value: SqlValue, pg_type: &str) -> Result<Sq
         | "daterange" | "int8range" | "int4multirange" | "nummultirange" | "tsmultirange"
         | "tstzmultirange" | "datemultirange" | "int8multirange" | "pg_snapshot"
         | "txid_snapshot" | "xid" | "xid8" | "cid" | "tid" => {
-            let text = value.to_cell();
+            let text = if let SqlValue::PgGeometric(geometry) = &value {
+                if geometry.pg_type() == pg_type {
+                    return Ok(value);
+                }
+                geometry.to_postgres_roundtrip_text()
+            } else {
+                value.to_cell()
+            };
             if is_builtin_multirange_type(pg_type) {
                 pg_multirange_literal_check(pg_type, &text)?;
             }
@@ -897,9 +913,7 @@ pub(crate) fn cast_value_to_pg_type(value: SqlValue, pg_type: &str) -> Result<Sq
                     PgCanonicalValue::MacAddress(address) => {
                         SqlValue::String(address.to_postgres_text())
                     }
-                    PgCanonicalValue::Geometric(geometry) => {
-                        SqlValue::String(geometry.to_postgres_text())
-                    }
+                    PgCanonicalValue::Geometric(geometry) => geometric_sql_value(geometry),
                     PgCanonicalValue::Range(range) => {
                         SqlValue::String(render_range_for_session(&range, pg_type))
                     }
@@ -2118,6 +2132,7 @@ pub(crate) fn sql_value_to_json_ref(value: &SqlValue) -> JsonValue {
         SqlValue::JsonText(value) => value.parsed().clone(),
         SqlValue::Json(value) => (**value).clone(),
         SqlValue::Geometry(value) => value.to_geojson_value(),
+        SqlValue::PgGeometric(value) => JsonValue::String(value.to_postgres_text()),
         SqlValue::Composite(value) => JsonValue::Object(
             value
                 .fields
@@ -3313,6 +3328,25 @@ pub(crate) fn validate_timezone_name(timezone: &str) -> bool {
         || timezone_abbreviation_offset(timezone).is_some()
         || posix_timezone(timezone).is_some()
         || crate::posix_tz::parse(timezone).is_some()
+}
+
+pub(crate) fn timestamp_calendar_timezone(zone: Option<&SqlValue>) -> Result<String> {
+    let Some(zone) = zone else {
+        return Ok(current_timezone_name());
+    };
+    let name = zone.to_cell();
+    if validate_timezone_name(&name) {
+        return Ok(name);
+    }
+    // The timezone lookup accepts case-insensitive IANA names. Use the
+    // canonical name with both the UTC and local-offset routines.
+    chrono_tz::TZ_VARIANTS
+        .iter()
+        .find(|zone| zone.name().eq_ignore_ascii_case(&name))
+        .map(|zone| zone.name().to_string())
+        .ok_or_else(|| {
+            SqlError::invalid_parameter_value(format!("time zone \"{name}\" not recognized"))
+        })
 }
 
 pub(crate) fn parse_fixed_timezone_offset(timezone: &str) -> Option<i32> {

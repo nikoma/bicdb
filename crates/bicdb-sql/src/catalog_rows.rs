@@ -8058,8 +8058,14 @@ fn constraint_definition_value(
             );
             let (mut names, mut referred_columns) = if postgres_foreign_key {
                 (
-                    column_names.iter().map(|name| pg_quote_ident(name)).collect(),
-                    referred_columns.iter().map(|name| pg_quote_ident(name)).collect(),
+                    column_names
+                        .iter()
+                        .map(|name| pg_quote_ident(name))
+                        .collect(),
+                    referred_columns
+                        .iter()
+                        .map(|name| pg_quote_ident(name))
+                        .collect(),
                 )
             } else {
                 (column_names.to_vec(), referred_columns)
@@ -8214,8 +8220,7 @@ pub(crate) fn pg_constraint_definition_for_oid(
         &schema_by_oid,
         &schemas,
         kind == "f" && postgres,
-    )
-    else {
+    ) else {
         return Ok(None);
     };
     if kind == "c" && postgres {

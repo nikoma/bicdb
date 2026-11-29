@@ -6070,10 +6070,9 @@ fn execute_server_sql_with_options_normalized(
     let started = Instant::now();
     // The session's statement_timeout (SET [LOCAL] statement_timeout) bounds
     // the statement together with the server/role limit; the shorter wins.
-    let timeout = match session_statement_timeout(state.session_state.session_gucs()) {
-        Some(session) if role_permit.timeout.is_zero() || session < role_permit.timeout => session,
-        _ => role_permit.timeout,
-    };
+    let session_timeout = session_statement_timeout(state.session_state.session_gucs())
+        .filter(|session| role_permit.timeout.is_zero() || *session <= role_permit.timeout);
+    let timeout = session_timeout.unwrap_or(role_permit.timeout);
     let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
     let cancellation = CancellationToken::new(state.cancel_token.clone(), deadline)
         .with_wait_admission(_permit.observer());
@@ -6329,7 +6328,21 @@ fn execute_server_sql_with_options_normalized(
         Ok(result) => result,
         Err(error) => {
             clear_active_query(server, state);
-            return classify_query_interrupt(server, state, error);
+            return classify_query_interrupt(server, state, error).map_err(|error| {
+                if matches!(error, PgWireError::QueryTimedOut)
+                    && session_timeout.is_some()
+                    && deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                    && !bicdb_sql::oracle::is_oracle_profile(&server.config.sql_profile)
+                {
+                    return SqlError::DataException {
+                        sqlstate: "57014",
+                        message: "canceling statement due to statement timeout".into(),
+                        data_type: None,
+                    }
+                    .into();
+                }
+                error
+            });
         }
     };
 

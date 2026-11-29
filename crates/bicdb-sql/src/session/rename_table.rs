@@ -34,9 +34,11 @@ pub(super) fn apply(
     schema: &mut TableSchema,
 ) -> Result<()> {
     require_user_relation_name(new)?;
-    if user_collection_names(session.db_ref())
-        .iter()
-        .any(|name| name == new)
+    if (!oracle::is_oracle_database(session.db_ref())?
+        && relation_namespace_occupied(session.db_ref(), &schema.schema_name, new)?)
+        || user_collection_names(session.db_ref())
+            .iter()
+            .any(|name| name == new)
         || load_schema(session.db_ref(), new)?.is_some()
         || load_view(session.db_ref(), new)?.is_some()
         || load_sequence(session.db_ref(), new)?.is_some()

@@ -1765,6 +1765,12 @@ impl PagedStore {
         self.transactions.pin_latest_snapshot()
     }
 
+    /// Whether an active transaction or retention pin may still see state
+    /// before the exclusive XID boundary of a durable page snapshot.
+    pub fn has_snapshot_before(&self, snapshot_xmax: Xid) -> bool {
+        self.transactions.snapshot_retention_horizon() < snapshot_xmax
+    }
+
     pub fn transactions(&self) -> &TransactionTable {
         &self.transactions
     }

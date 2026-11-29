@@ -1290,8 +1290,11 @@ impl BicDb {
         let mut persist_vector_dims = false;
         // Stage every collection and native index before publishing any resident
         // row, then commit the entire batch with a single page-WAL decision.
-        let paged_xid =
-            self.apply_record_writes_to_paged(writes_by_collection, deferred_page_commit)?;
+        let paged_xid = self.apply_record_writes_to_paged(
+            commit_seq,
+            writes_by_collection,
+            deferred_page_commit,
+        )?;
         for (&collection, writes) in writes_by_collection {
             let index_mutations =
                 index_mutations_by_collection
@@ -1823,6 +1826,9 @@ impl BicDb {
             .filter(|(name, _)| indexes.iter().any(|definition| &definition.name == *name))
             .map(|(name, physical)| (name.clone(), physical.clone()))
             .collect();
+        for reservation in self.paged_concurrent_index_reservations.values() {
+            reservation.validate_catalog_binding(&indexes, &btree_bindings)?;
+        }
         let catalog = IndexCatalog {
             decimal_predicate_semantics_version: (self.decimal_predicates_current
                 && indexes.iter().any(decimal_predicate::affected))
@@ -1830,13 +1836,18 @@ impl BicDb {
             decimal_predicate_upgrade: self.decimal_predicate_upgrade.clone(),
             indexes,
             btree_bindings,
+            paged_concurrent_index_reservations: self
+                .paged_concurrent_index_reservations
+                .values()
+                .cloned()
+                .collect(),
         };
         let bytes = serde_json::to_vec_pretty(&catalog)?;
         write_sidecar(
             &self.path.join(DEFAULT_INDEX_CATALOG),
             FrameKind::Index,
             &bytes,
-            self.config.fsync,
+            self.config.fsync || !catalog.paged_concurrent_index_reservations.is_empty(),
             &self.encryption,
             "index_catalog",
             storage::FailClosed::Always(&self.durability),
@@ -2087,6 +2098,7 @@ impl BicDb {
             .values()
             .filter(|index| index.read().definition.collection == collection)
             .map(|index| index.read().definition.name.clone())
+            .filter(|name| !self.is_published_concurrent_sql_index(name))
             .collect::<Vec<_>>();
         let mut events = Vec::new();
         for name in names {

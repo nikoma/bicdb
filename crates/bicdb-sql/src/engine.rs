@@ -84,7 +84,7 @@ pub fn is_postgres_text_search_ddl(sql: &str) -> bool {
 
 fn parse_inference_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
     if let Some((stripped, _)) = postgres_transaction_deferrability(sql)? {
-        return parse_statements(&stripped);
+        return parse_profiled_statements(db, &stripped);
     }
     if is_constraint_timing_command(sql)?
         || is_postgres_rule_command(sql)?
@@ -93,7 +93,7 @@ fn parse_inference_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
         return Ok(Vec::new());
     }
     if crate::recursive_search_cycle::lower(sql).is_some() {
-        let statements = parse_statements(sql)?;
+        let statements = parse_profiled_statements(db, sql)?;
         oracle::lock_waits::validate(db, &statements)?;
         return Ok(statements);
     }
@@ -104,7 +104,8 @@ fn parse_inference_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
         raw_do_block_language(sql)?;
         return Ok(Vec::new());
     }
-    if let Some(statements) = parse_postgres_conflict_inference(sql)? {
+    if let Some(mut statements) = parse_postgres_conflict_inference(sql)? {
+        fold_profiled_select_aliases(db, &mut statements)?;
         oracle::lock_waits::validate(db, &statements)?;
         return Ok(statements);
     }
@@ -115,7 +116,7 @@ fn parse_inference_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
     reject_oversized_sql(sql_for_parse)?;
     let bounded_sql = crate::boolean_parse::prepare(sql_for_parse)?;
     let sql_for_parse = bounded_sql.as_ref();
-    let statements = match Parser::parse_sql(&PostgreSqlDialect {}, sql_for_parse) {
+    let mut statements = match Parser::parse_sql(&PostgreSqlDialect {}, sql_for_parse) {
         Ok(statements) => statements,
         Err(error) => oracle::lock_waits::parse_lowered(sql_for_parse)?
             .ok_or_else(|| SqlError::InvalidSql(error.to_string()))?,
@@ -124,6 +125,7 @@ fn parse_inference_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
     if sql_for_parse.contains(crate::xml::XMLTABLE_DUPLICATE_NAMESPACE) {
         crate::xml::validate_xmltable_namespaces(&statements)?;
     }
+    fold_profiled_select_aliases(db, &mut statements)?;
     oracle::lock_waits::validate(db, &statements)?;
     Ok(statements)
 }
@@ -5181,7 +5183,7 @@ impl<'db> SqlEngine<'db> {
             return Ok(result);
         }
 
-        let statements = parse_statements(sql)?;
+        let statements = parse_profiled_statements(self.db_ref(), sql)?;
         oracle::lock_waits::validate(self.db_ref(), &statements)?;
         let [statement] = statements.as_slice() else {
             return Err(SqlError::Unsupported(

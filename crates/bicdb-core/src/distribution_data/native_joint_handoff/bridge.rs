@@ -253,6 +253,32 @@ impl ActualServiceNativeJointPreparedEvidence {
         } else {
             fresh.require_current(&database)?;
         }
+        self.require_fresh_preparation_binding(service, fresh)?;
+        self.prepared.require_current(
+            &database,
+            &service.range_writes,
+            fresh,
+            &self.catalogue,
+            self.lease.image(),
+            self.lease.frozen(),
+        )?;
+        let pin = self
+            .pin
+            .try_lock()
+            .ok_or_else(|| data_error("fresh joint phase pin transition busy"))?;
+        let gate = database.range_mutation_gate();
+        if let Some(pin) = pin.as_ref() {
+            gate.validate_source_capture_read_pin(fresh.data().old_range().id, pin)?;
+        } else {
+            gate.validate_quiescent_frozen(fresh.data().old_range().id, self.lease.frozen())?;
+        }
+        self.require_original_phase_owner(&database, &service.range_writes)
+    }
+    fn require_fresh_preparation_binding(
+        &self,
+        service: &ClusterDataNodeService,
+        fresh: &CommittedNativeJointDecisionObservation,
+    ) -> Result<()> {
         let old = self.committed.metadata_anchor();
         let current = fresh.metadata_anchor();
         let preparation = self.prepared.metadata_anchor();
@@ -273,25 +299,7 @@ impl ActualServiceNativeJointPreparedEvidence {
                 "fresh joint phase changed original decision/open or reused old metadata",
             ));
         }
-        self.prepared.require_current(
-            &database,
-            &service.range_writes,
-            fresh,
-            &self.catalogue,
-            self.lease.image(),
-            self.lease.frozen(),
-        )?;
-        let pin = self
-            .pin
-            .try_lock()
-            .ok_or_else(|| data_error("fresh joint phase pin transition busy"))?;
-        let gate = database.range_mutation_gate();
-        if let Some(pin) = pin.as_ref() {
-            gate.validate_source_capture_read_pin(fresh.data().old_range().id, pin)?;
-        } else {
-            gate.validate_quiescent_frozen(fresh.data().old_range().id, self.lease.frozen())?;
-        }
-        self.require_original_phase_owner(&database, &service.range_writes)
+        Ok(())
     }
     pub(crate) fn require_current_under_open_phase(
         &self,
@@ -599,6 +607,50 @@ impl ActualServiceNativeJointPreparedEvidence {
         fresh: &CommittedNativeJointDecisionObservation,
         custody: &crate::distribution_range_handoff::NativeJointPreparationCustody,
     ) -> Result<()> {
+        if fresh
+            .native_receipt()
+            .native_metadata_initialization_version()
+            == 1
+        {
+            let database = checked_database_read(&service.db, &service.storage_policy)?;
+            let store = &service.range_writes;
+            service.require_native_catalog_database(&database)?;
+            let frozen = self.lease.try_frozen()?;
+            self.require_phase_writer_lifetime(&self.writer_domain.phase_owner())?;
+            self.require_fresh_preparation_binding(service, fresh)?;
+            let scope = self.prepared.publication_read_scope(
+                &database,
+                store,
+                fresh,
+                &self.catalogue,
+                self.lease.image(),
+                frozen,
+            )?;
+            let history = PreparedHistory::Custody(custody);
+            history.require_publication_scope(self, &scope)?;
+            fresh.require_current_with_publication_scope(&scope)?;
+            self.require_original_phase_owner(&database, store)?;
+            let mut pin = self
+                .pin
+                .try_lock()
+                .ok_or_else(|| data_error("custody phase pin busy"))?;
+            let release = frozen.observe_source_pin_release(
+                pin.as_ref()
+                    .ok_or_else(|| data_error("custody phase lost original source pin"))?,
+            )?;
+            // The same service, database and journal still own the native
+            // proof. Refuse if a Controlled admission entered after Drop,
+            // even if it drained before the final freeze check.
+            drop(pin.take());
+            drop(pin);
+            history.require_publication_scope(self, &scope)?;
+            fresh.require_current_with_publication_scope(&scope)?;
+            self.require_original_phase_owner(&database, store)?;
+            fresh.require_native_publication_metadata(&database, store)?;
+            database.check_recovery_state()?;
+            release.require_quiescent_after_release()?;
+            return Ok(());
+        }
         self.require_current_under_preparation_custody(service, fresh, custody)?;
         let dropped = self
             .pin

@@ -287,13 +287,12 @@ pub(crate) fn nested_begin_modes(normalized: &str) -> Option<&str> {
     (!modes.is_empty()).then_some(modes)
 }
 
-/// The session's `statement_timeout` as a duration; `None` when unset or 0
-/// (disabled). A bare number is milliseconds, as in PostgreSQL; the units
-/// us, ms, s, min, h and d are accepted.
-pub(crate) fn session_statement_timeout(
+/// A PostgreSQL timeout GUC as a duration. Unset or zero disables it.
+pub(crate) fn session_timeout_duration(
     gucs: &std::collections::HashMap<String, String>,
+    name: &str,
 ) -> Option<Duration> {
-    let millis = bicdb_sql::postgres_timeout_milliseconds(gucs.get("statement_timeout")?)?;
+    let millis = bicdb_sql::postgres_timeout_milliseconds(gucs.get(name)?)?;
     (millis != 0).then(|| Duration::from_millis(u64::from(millis)))
 }
 

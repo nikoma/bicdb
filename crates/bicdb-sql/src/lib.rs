@@ -2800,6 +2800,7 @@ fn bicdb_error_sqlstate(error: &BicDbError) -> &'static str {
         BicDbError::ArchiveBackpressure(_) => "53100",
         BicDbError::ReadOnlyStandby(_) => "25006",
         BicDbError::QueryCanceled | BicDbError::QueryTimedOut => "57014",
+        BicDbError::RowLockTimedOut => "55P03",
         BicDbError::Flashback(message) => bicdb_core::flashback_error_sqlstate(message),
         BicDbError::PreparedTransaction { sqlstate, .. } => sqlstate,
         BicDbError::EmptyRecordId

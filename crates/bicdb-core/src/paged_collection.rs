@@ -4451,6 +4451,18 @@ impl PagedRecords {
         Ok(next)
     }
 
+    /// Whether this physical namespace still owns an entry-format record.
+    pub(crate) fn has_physical_index_entry_format(
+        &self,
+        snapshot: &Snapshot,
+        physical_index: &str,
+    ) -> Result<bool> {
+        self.store
+            .get_as_of(snapshot, &entry_format_key(physical_index))
+            .map(|record| record.is_some())
+            .map_err(page_error)
+    }
+
     /// The durable entry format of `index` plus the collection its intern ids
     /// resolve in (uncached read; [`PagedRecords`] callers go through the
     /// cached accessor). Record value: `b"3\x00{collection}"` for v3.

@@ -236,7 +236,18 @@ impl ActualServiceNativeJointPreparedEvidence {
         )?;
         self.require_original_phase_owner(&database, &service.range_writes)?;
         history.require_current(self, &database)?;
-        fresh.require_current(&database)?;
+        if matches!(&history, PreparedHistory::Custody(_))
+            && fresh
+                .native_receipt()
+                .native_metadata_initialization_version()
+                == 1
+        {
+            // The protected preparation readback below re-reads this exact
+            // fresh decision pointer/archive. Keep the live MQ check here.
+            fresh.require_current_metadata_only()?;
+        } else {
+            fresh.require_current(&database)?;
+        }
         let old = self.committed.metadata_anchor();
         let current = fresh.metadata_anchor();
         let preparation = self.prepared.metadata_anchor();
@@ -834,11 +845,13 @@ impl ClusterDataNodeService {
         let database = checked_database_read(&self.db, &self.storage_policy)?;
         actual.require_original_phase_owner(&database, &self.range_writes)?;
         self.require_native_catalog_database(&database)?;
-        actual.writer_domain.require_current(
-            &database,
-            &self.range_writes,
-            admission.data().activation_range(),
-        )?;
+        if !admission.has_protected_remote_publication_window() {
+            actual.writer_domain.require_current(
+                &database,
+                &self.range_writes,
+                admission.data().activation_range(),
+            )?;
+        }
         if actual.prepared.local_node_id() != &self.node_id {
             return Err(data_error(
                 "joint native bridge publishes on another actual service",

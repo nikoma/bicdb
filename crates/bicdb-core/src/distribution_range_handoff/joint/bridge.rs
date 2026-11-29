@@ -694,6 +694,20 @@ impl NativeJointActivationAdmission {
             ActivationBacking::Remote(_) => true,
         }
     }
+    pub(crate) fn has_protected_remote_publication_window(&self) -> bool {
+        match &self.backing {
+            #[cfg(feature = "tls-replication")]
+            ActivationBacking::Remote(remote) => {
+                remote.has_first_window()
+                    && self
+                        .fresh
+                        .native_receipt()
+                        .native_metadata_initialization_version()
+                        == 1
+            }
+            ActivationBacking::Local { .. } => false,
+        }
+    }
     pub(crate) fn require_publication_service_entry(
         &self,
         service: &ClusterDataNodeService,

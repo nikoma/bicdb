@@ -365,6 +365,10 @@ pub(super) struct RemoteActivationBacking {
 pub(crate) const RECOVERY_ONLY_FOUND_NO_BRIDGE: &str =
     "a recovery of this member's own bridge found no durable bridge to recover";
 impl RemoteActivationBacking {
+    pub(super) fn has_first_window(&self) -> bool {
+        self.window.is_some()
+    }
+
     fn window(&self) -> Result<&RemotePreparationWindow> {
         self.window
             .as_ref()

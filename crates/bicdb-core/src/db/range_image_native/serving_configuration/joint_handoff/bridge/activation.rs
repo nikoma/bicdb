@@ -977,10 +977,19 @@ impl BicDb {
         let scope =
             prepared.publication_read_scope(self, store, original, catalogue, image, frozen)?;
         traced("publication read scope");
-        admission.require_local_publication_scope(&scope, store)?;
-        admission
-            .committed()
-            .require_native_publication_metadata(self, store)?;
+        // Check for an existing bridge under the same journal that governs
+        // the write. A missing bridge grants nothing. The controlled pre-WAL
+        // boundary below still runs the complete local and MStore checks.
+        let early_existing = admission
+            .has_protected_remote_publication_window()
+            .then(|| scope.actual_existing_bridge())
+            .transpose()?;
+        if !matches!(&early_existing, Some(None)) {
+            admission.require_local_publication_scope(&scope, store)?;
+            admission
+                .committed()
+                .require_native_publication_metadata(self, store)?;
+        }
         if !self.config.fsync || !format::native_joint_data_handoff_active(self.data_path())? {
             return Err(invalid(
                 "scoped native joint publication requires actual fsync/reader fence",
@@ -988,7 +997,10 @@ impl BicDb {
         }
         traced("local scope and metadata");
         let (term, index, context) = admission.committed().metadata_anchor();
-        let existing = scope.actual_existing_bridge()?;
+        let existing = match early_existing {
+            Some(existing) => existing,
+            None => scope.actual_existing_bridge()?,
+        };
         let recovered = existing.is_some();
         if !recovered {
             // A recovery-only admission never writes.

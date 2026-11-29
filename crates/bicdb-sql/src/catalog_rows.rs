@@ -1866,7 +1866,13 @@ pub(crate) fn pg_attribute_rows_for_columns(
                 ("attislocal", SqlValue::Bool(true)),
                 ("attinhcount", SqlValue::Int(0)),
                 ("attcollation", SqlValue::Int(attcollation)),
-                ("attstattarget", SqlValue::Null),
+                (
+                    "attstattarget",
+                    column
+                        .attributes
+                        .statistics_target
+                        .map_or(SqlValue::Null, |target| SqlValue::Int(i64::from(target))),
+                ),
                 ("attacl", SqlValue::Null),
                 ("attoptions", SqlValue::Null),
                 ("attfdwoptions", SqlValue::Null),

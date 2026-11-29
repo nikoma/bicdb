@@ -3857,6 +3857,9 @@ struct ColumnAttributes {
     /// is the type's default. Catalog-only: values are always stored whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     storage: Option<char>,
+    /// Per-relation optimizer statistics target exposed by `pg_attribute`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    statistics_target: Option<i16>,
     /// Whether this definition is also local when it has inheritance
     /// parents. Legacy records did not retain explicit redeclarations.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -66,6 +66,66 @@ fn cold_monitoring_validator_uses_an_ordinary_protocol_stack() {
 }
 
 #[test]
+fn postgres_column_statistics_target_requires_standalone_autocommit() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = PgWireServer::open(dir.path(), PgWireConfig::default()).unwrap();
+    let serving = Arc::clone(&server);
+    let task = thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let open = || {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        startup(&mut stream);
+        read_until_ready(&mut stream);
+        stream
+    };
+    let mut writer = open();
+    let mut observer = open();
+    let target = |client: &mut TcpStream| {
+        send_query(
+            client,
+            "SELECT coalesce(attstattarget, -1) FROM pg_attribute
+             WHERE attrelid = 'ab1'::regclass AND attname = 'a'",
+        );
+        read_query_rows(client)
+    };
+    let alter = "ALTER TABLE ab1 ALTER a SET STATISTICS 0";
+    send_query(&mut writer, "CREATE TABLE ab1 (a integer)");
+    assert!(!read_tags_until_ready(&mut writer).0.contains(&b'E'));
+    send_query(&mut writer, &format!("{alter}; SELECT 1"));
+    let (error, status) = read_error_response_with_status(&mut writer);
+    assert!(error.contains("C25001"), "{error:?}");
+    assert_eq!(status, b'I');
+    assert_eq!(target(&mut observer), vec![vec!["-1".to_string()]]);
+
+    send_query(&mut writer, "BEGIN");
+    read_until_ready(&mut writer);
+    send_query(&mut writer, alter);
+    let (error, status) = read_error_response_with_status(&mut writer);
+    assert!(error.contains("C25001"), "{error:?}");
+    assert_eq!(status, b'E');
+    assert_eq!(target(&mut observer), vec![vec!["-1".to_string()]]);
+    send_query(&mut writer, "ROLLBACK");
+    read_until_ready(&mut writer);
+
+    send_query(&mut writer, alter);
+    assert!(!read_tags_until_ready(&mut writer).0.contains(&b'E'));
+    assert_eq!(target(&mut observer), vec![vec!["0".to_string()]]);
+    send_query(&mut writer, "ALTER TABLE ab1 ALTER a SET STATISTICS -1");
+    assert!(!read_tags_until_ready(&mut writer).0.contains(&b'E'));
+    assert_eq!(target(&mut observer), vec![vec!["-1".to_string()]]);
+
+    for stream in [&mut writer, &mut observer] {
+        stream.write_all(b"X\0\0\0\x04").unwrap();
+    }
+    server.request_shutdown();
+    task.join().unwrap().unwrap();
+}
+
+#[test]
 fn postgres_concurrent_index_commands_use_standalone_execution_and_safe_describe() {
     let dir = tempfile::tempdir().unwrap();
     {

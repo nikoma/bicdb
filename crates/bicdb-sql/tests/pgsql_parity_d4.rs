@@ -707,3 +707,124 @@ fn alter_operator_assigns_reciprocal_links_atomically() {
     assert_eq!(state, "42P13");
     assert!(message.contains("only boolean operators can have negators"));
 }
+
+#[test]
+fn column_statistics_target_is_typed_and_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = DbConfig::default().with_fsync(false);
+    let target = "SELECT attstattarget FROM pg_catalog.pg_attribute
+                  WHERE attrelid = 'ab1'::regclass AND attname = 'a'";
+    {
+        let mut db = BicDb::open_with_config(dir.path(), config.clone()).unwrap();
+        let mut session = SqlSession::new(&mut db);
+        session
+            .execute("CREATE TABLE ab1 (a integer, b integer)")
+            .unwrap();
+        session
+            .execute("CREATE TABLE stats_virtual (a integer, c integer GENERATED ALWAYS AS (a + 1) VIRTUAL)")
+            .unwrap();
+        assert_eq!(
+            session.execute(target).unwrap().rows,
+            vec![vec![SqlValue::Null]]
+        );
+        // These are the original PostgreSQL 18.4 stats_ext statements.
+        session
+            .execute("ALTER TABLE ab1 ALTER a SET STATISTICS 0")
+            .unwrap();
+        let result = session.execute(target).unwrap();
+        assert_eq!(result.column_types, vec![Some("int2".into())]);
+        assert_eq!(result.rows, vec![vec![SqlValue::Int(0)]]);
+        session
+            .execute("ALTER TABLE ab1 ALTER a SET STATISTICS -1")
+            .unwrap();
+        assert_eq!(
+            session.execute(target).unwrap().rows,
+            vec![vec![SqlValue::Null]]
+        );
+        for (statement, state) in [
+            ("ALTER TABLE ab1 ALTER a SET STATISTICS -2", "22023"),
+            ("ALTER TABLE ab1 ALTER a SET STATISTICS 1.0", "42601"),
+            ("ALTER TABLE ab1 ALTER a SET STATISTICS 2147483648", "42601"),
+            ("ALTER TABLE ab1 ALTER ctid SET STATISTICS 0", "0A000"),
+            (
+                "ALTER TABLE stats_virtual ALTER c SET STATISTICS 0",
+                "0A000",
+            ),
+            ("ALTER TABLE ab1 ALTER missing SET STATISTICS 0", "42703"),
+        ] {
+            assert_eq!(error(&mut session, statement).0, state, "{statement}");
+        }
+        let clipped = session
+            .execute("ALTER TABLE ONLY public.ab1 ALTER COLUMN \"a\" SET\n STATISTICS +10001")
+            .unwrap();
+        assert_eq!(clipped.notices.len(), 1);
+        assert_eq!(clipped.notices[0].sqlstate, "22023");
+        assert_eq!(
+            session.execute(target).unwrap().rows,
+            vec![vec![SqlValue::Int(10000)]]
+        );
+        session
+            .execute("CREATE TABLE ab1_child () INHERITS (ab1)")
+            .unwrap();
+        assert_eq!(
+            session
+                .execute("SELECT attstattarget FROM pg_attribute WHERE attrelid = 'ab1_child'::regclass AND attname = 'a'")
+                .unwrap()
+                .rows,
+            vec![vec![SqlValue::Null]]
+        );
+        assert_eq!(
+            error(&mut session, "ALTER TABLE ab1 ALTER a SET STATISTICS 99").0,
+            "0A000"
+        );
+    }
+    let mut db = BicDb::open_with_config(dir.path(), config).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    assert_eq!(
+        session.execute(target).unwrap().rows,
+        vec![vec![SqlValue::Int(10000)]]
+    );
+    session.execute("CREATE TABLE defaults(a integer)").unwrap();
+    session
+        .execute("ALTER TABLE defaults ALTER a SET STATISTICS 5")
+        .unwrap();
+    session
+        .execute("ALTER TABLE defaults ALTER a SET STATISTICS DEFAULT")
+        .unwrap();
+    assert_eq!(
+        session.execute("SELECT attstattarget FROM pg_attribute WHERE attrelid = 'defaults'::regclass AND attname = 'a'").unwrap().rows,
+        vec![vec![SqlValue::Null]]
+    );
+}
+
+#[test]
+fn column_statistics_target_refuses_embedded_transaction_and_text_batch() {
+    with_session(|session| {
+        session.execute("CREATE TABLE ab1(a integer)").unwrap();
+        session.execute("BEGIN").unwrap();
+        assert_eq!(
+            error(session, "ALTER TABLE ab1 ALTER a SET STATISTICS 7").0,
+            "25001"
+        );
+        session.execute("ROLLBACK").unwrap();
+        assert_eq!(
+            error(
+                session,
+                "ALTER TABLE ab1 ALTER a SET STATISTICS 7; SELECT 1"
+            )
+            .0,
+            "25001"
+        );
+        assert_eq!(
+            error(
+                session,
+                "SELECT 1; ALTER TABLE ab1 ALTER a SET STATISTICS 7"
+            )
+            .0,
+            "25001"
+        );
+        assert_eq!(session
+            .execute("SELECT attstattarget FROM pg_attribute WHERE attrelid = 'ab1'::regclass AND attname = 'a'")
+            .unwrap().rows, vec![vec![SqlValue::Null]]);
+    });
+}

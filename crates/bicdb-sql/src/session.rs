@@ -4646,7 +4646,7 @@ impl<'db> SqlSession<'db> {
             return Ok(result);
         }
 
-        if let Some(result) = self.execute_raw_alter_column_identity(sql)? {
+        if let Some(result) = self.execute_raw_alter_column_identity(sql, false)? {
             return Ok(result);
         }
 
@@ -5148,7 +5148,7 @@ impl<'db> SqlSession<'db> {
                 last_result = Some(result);
                 continue;
             }
-            if let Some(result) = self.execute_raw_alter_column_identity(&statement)? {
+            if let Some(result) = self.execute_raw_alter_column_identity(&statement, true)? {
                 last_result = Some(result);
                 continue;
             }

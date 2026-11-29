@@ -8,7 +8,7 @@ use crate::*;
 fn startup_custom_settings_preserve_values_and_libpq_backslash_escapes() {
     let params=HashMap::from([("options".into(),
         r"-c walknorth.phi_lookup_hmac_key=synthetic-key -capp.label=hello\ world -c app.path=C:\\fixture -c app.unicode=食事 -c search_path=public%2Ccare".into())]);
-    let settings = startup_session_gucs(&params);
+    let settings = startup_session_gucs(&params).unwrap();
     assert_eq!(
         settings
             .get("walknorth.phi_lookup_hmac_key")
@@ -35,9 +35,14 @@ fn startup_custom_settings_preserve_values_and_libpq_backslash_escapes() {
 
 #[test]
 fn startup_custom_settings_never_import_native_or_carrier_authority() {
-    let params=HashMap::from([("options".into(),
-        "-c app.safe=kept -c bicdb.rls_check_as=owner -c carrier.current_tenant=other -c bicdb.postgres_version_banner=on -c role=bicdb -c pg_catalog.flag=on".into())]);
-    let settings = startup_session_gucs(&params);
+    let params = HashMap::from([
+        ("options".into(),
+         "-c app.safe=kept -c bicdb.rls_check_as=owner -c carrier.current_tenant=other -c bicdb.postgres_version_banner=on -c role=bicdb -c pg_catalog.flag=on".into()),
+        ("carrier.current_tenant".into(), "other".into()),
+        ("bicdb.connection_client_address".into(), "203.0.113.1".into()),
+        ("session_authorization".into(), "bicdb".into()),
+    ]);
+    let settings = startup_session_gucs(&params).unwrap();
     assert_eq!(
         settings,
         HashMap::from([("app.safe".into(), "kept".into())])
@@ -4360,6 +4365,7 @@ fn jdbc_current_schema_startup_parameter_is_retained() {
     ]);
     assert_eq!(
         startup_session_gucs(&params)
+            .unwrap()
             .get("search_path")
             .map(String::as_str),
         Some("\"Application Schema\"")

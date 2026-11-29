@@ -1292,23 +1292,8 @@ pub(crate) fn numeric_combine_pg_type(left: Option<&str>, right: Option<&str>) -
     }
 }
 
-pub(crate) fn common_type_user_schema(
-    db: &BicDb,
-    pg_type: &str,
-) -> Result<Option<UserTypeColumnSchema>> {
-    let (scalar, array) = pg_type
-        .strip_suffix("[]")
-        .map(|scalar| (scalar, true))
-        .unwrap_or((pg_type, false));
-    let (schema_name, name) = scalar
-        .rsplit_once('.')
-        .map(|(schema, name)| (schema, name))
-        .unwrap_or(("public", scalar));
-    Ok(load_user_type(db, schema_name, name)?.map(|schema| schema.column_type(array)))
-}
-
 pub(crate) fn common_type_base_name(db: &BicDb, pg_type: &str) -> Result<String> {
-    let Some(user_type) = common_type_user_schema(db, pg_type)? else {
+    let Some(user_type) = crate::schema_meta::load_user_type_column_by_name(db, pg_type)? else {
         let (scalar, array) = pg_type
             .strip_suffix("[]")
             .map(|scalar| (scalar, true))
@@ -1348,7 +1333,7 @@ pub(crate) fn common_type_category(db: &BicDb, pg_type: &str) -> Result<char> {
     if let Some(spec) = pg_type_spec(pg_type) {
         return Ok(spec.category);
     }
-    let Some(user_type) = common_type_user_schema(db, pg_type)? else {
+    let Some(user_type) = crate::schema_meta::load_user_type_column_by_name(db, pg_type)? else {
         return Ok('U');
     };
     Ok(match user_type.kind {
@@ -2161,8 +2146,19 @@ fn projected_expr_pg_type_uncached(expr: &Expr, schema: Option<&TableSchema>) ->
         if unqualified_name == "regexp_replace" {
             return Some("text".to_string());
         }
+        if unqualified_name == "pg_terminate_backend" && matches!(argument_nodes.len(), 1 | 2) {
+            return Some("bool".to_string());
+        }
         if unqualified_name == "pg_backend_pid" && argument_nodes.is_empty() {
             return Some("int4".to_string());
+        }
+        if (unqualified_name == "pg_relation_size" && matches!(argument_nodes.len(), 1 | 2))
+            || (matches!(
+                unqualified_name,
+                "pg_table_size" | "pg_total_relation_size" | "pg_indexes_size" | "pg_database_size"
+            ) && argument_nodes.len() == 1)
+        {
+            return Some("int8".to_string());
         }
         if matches!(
             unqualified_name,

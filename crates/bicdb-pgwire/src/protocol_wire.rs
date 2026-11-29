@@ -661,6 +661,9 @@ pub(crate) fn type_oid(result: &SqlResult, column: usize) -> i32 {
         Some(SqlValue::Json(json)) if json.is_array() => 1009,
         Some(SqlValue::Json(_)) => 114,
         Some(SqlValue::Geometry(_)) => 25,
+        Some(SqlValue::PgGeometric(value)) => {
+            bicdb_sql::pg_type_oid_by_name(value.pg_type()).unwrap_or(25)
+        }
         Some(SqlValue::TsQuery(_)) => 3615,
         Some(SqlValue::Composite(value)) => value
             .type_oid
@@ -762,6 +765,14 @@ pub(crate) fn result_column_types_inner(
             // context. An explicit type in the original DML is authoritative.
             if dml_returning {
                 if let Some(oid) = dml_inferred.get(idx).copied().flatten() {
+                    return Ok(oid);
+                }
+            }
+            // A session-resolved citext declaration already carries its
+            // exact schema. The generic source-SQL fallback has no session
+            // path and can resolve the same spelling to a different type.
+            if let (Some(db), Some(Some(type_name))) = (db, result.column_types.get(idx)) {
+                if let Some(oid) = bicdb_sql::pg_citext_type_oid_by_name(db, type_name)? {
                     return Ok(oid);
                 }
             }
@@ -1765,6 +1776,11 @@ pub(crate) fn canonical_special_result(
     pg_type: &str,
     oid: i32,
 ) -> Result<PgCanonicalValue> {
+    if let SqlValue::PgGeometric(value) = value {
+        if value.pg_type() == pg_type {
+            return Ok(PgCanonicalValue::Geometric((**value).clone()));
+        }
+    }
     parse_pg_canonical_special(pg_type, &value.to_cell())
         .map_err(|error| PgWireError::Protocol(error.to_string()))?
         .ok_or_else(|| {
@@ -1814,48 +1830,7 @@ pub(crate) fn geometric_result(value: &SqlValue, oid: i32) -> Result<Vec<u8>> {
     else {
         return unsupported_binary_result(oid, value);
     };
-    let mut output = Vec::new();
-    let push_float = |output: &mut Vec<u8>, value: PgFloat8| {
-        output.extend_from_slice(&value.to_value().to_be_bytes());
-    };
-    let push_point = |output: &mut Vec<u8>, point: PgPoint| {
-        push_float(output, point.x);
-        push_float(output, point.y);
-    };
-    match geometry {
-        PgGeometric::Point(point) => push_point(&mut output, point),
-        PgGeometric::Line { a, b, c } => {
-            push_float(&mut output, a);
-            push_float(&mut output, b);
-            push_float(&mut output, c);
-        }
-        PgGeometric::LineSegment { start, end } => {
-            push_point(&mut output, start);
-            push_point(&mut output, end);
-        }
-        PgGeometric::Box { high, low } => {
-            push_point(&mut output, high);
-            push_point(&mut output, low);
-        }
-        PgGeometric::Path { closed, points } => {
-            output.push(u8::from(closed));
-            output.extend_from_slice(&(points.len() as i32).to_be_bytes());
-            for point in points {
-                push_point(&mut output, point);
-            }
-        }
-        PgGeometric::Polygon { points } => {
-            output.extend_from_slice(&(points.len() as i32).to_be_bytes());
-            for point in points {
-                push_point(&mut output, point);
-            }
-        }
-        PgGeometric::Circle { center, radius } => {
-            push_point(&mut output, center);
-            push_float(&mut output, radius);
-        }
-    }
-    Ok(output)
+    Ok(geometry.to_postgres_binary())
 }
 
 pub(crate) fn oid_alias_result(value: &SqlValue, oid: i32) -> Result<Vec<u8>> {
@@ -2348,6 +2323,21 @@ pub(crate) enum AutomaticPagedCheckpointTick {
     Idle,
     Paused { operation_id: Uuid },
     Advanced(PagedCheckpointScheduleAdvance),
+}
+
+#[test]
+fn scalar_geometry_text_precision_does_not_round_binary_output() {
+    let x = 1.0000000000000002_f64;
+    let geometry = PgGeometric::Point(PgPoint {
+        x: PgFloat8::from_value(x),
+        y: PgFloat8::from_value(-0.0),
+    });
+    let value = SqlValue::PgGeometric(geometry.into());
+    let _scope = bicdb_sql::ExtraFloatDigitsScope::enter(0);
+    assert_eq!(encode_text_result_value(&value, 600).unwrap(), b"(1,-0)");
+    let bytes = encode_binary_result_value(&value, 600).unwrap();
+    assert_eq!(&bytes[..8], &x.to_bits().to_be_bytes());
+    assert_eq!(&bytes[8..], &(-0.0_f64).to_bits().to_be_bytes());
 }
 
 #[cfg(test)]

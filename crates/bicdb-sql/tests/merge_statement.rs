@@ -224,6 +224,138 @@ fn shape_errors_match_postgres() {
 }
 
 #[test]
+fn joined_source_keeps_leaf_qualifiers_for_all_merge_match_kinds() {
+    let (_root, mut db) = open();
+    let mut session = SqlSession::new(&mut db);
+    run(
+        &mut session,
+        &[
+            "CREATE TABLE jt(id int PRIMARY KEY, n int)",
+            "CREATE TABLE js1(id int, delta int)",
+            "CREATE TABLE js2(id int, extra int)",
+            "INSERT INTO jt VALUES (1,100),(3,300)",
+            "INSERT INTO js1 VALUES (1,4),(2,5)",
+            "INSERT INTO js2 VALUES (1,100),(2,200)",
+        ],
+    );
+    let result = session
+        .execute(
+            "MERGE INTO jt t
+         USING js1 s1 INNER JOIN js2 s2 ON s1.id = s2.id
+         ON t.id = s1.id
+         WHEN MATCHED THEN UPDATE SET n = s1.delta + s2.extra
+         WHEN NOT MATCHED BY TARGET THEN INSERT VALUES (s2.id, delta + s2.extra)
+         WHEN NOT MATCHED BY SOURCE AND id = 3 AND s2.extra IS NULL
+           THEN UPDATE SET n = coalesce(s2.extra, -1)
+         RETURNING t.id, t.n, merge_action()",
+        )
+        .unwrap();
+    assert_eq!(result.command_tag.as_deref(), Some("MERGE 3"));
+    let mut returned = result
+        .rows
+        .iter()
+        .map(|row| row.iter().map(|v| v.to_cell()).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    returned.sort();
+    assert_eq!(
+        returned,
+        grid(&[
+            &["1", "104", "UPDATE"],
+            &["2", "205", "INSERT"],
+            &["3", "-1", "UPDATE"]
+        ])
+    );
+
+    run(&mut session, &["TRUNCATE js1"]);
+    for (sql, code) in [
+        (
+            "MERGE INTO jt t USING js1 s1 JOIN js2 s2 ON s1.id = s2.id
+             ON t.id = s1.id WHEN NOT MATCHED THEN INSERT VALUES (id, s2.extra)",
+            "42702",
+        ),
+        (
+            "MERGE INTO jt t USING js1 s1 JOIN js2 s2 ON t.id = s2.id
+             ON t.id = s1.id WHEN MATCHED THEN UPDATE SET n = s2.extra",
+            "42P01",
+        ),
+        (
+            "MERGE INTO jt t USING js1 s1 JOIN js2 s2 ON s1.id = s2.id
+             ON t.id = s1.id WHEN NOT MATCHED THEN INSERT VALUES (s2.id, t.n)",
+            "42P01",
+        ),
+        (
+            "MERGE INTO jt t USING (js1 s1 JOIN js2 s2 ON s1.id = s2.id) j
+             ON t.id = s1.id WHEN MATCHED THEN UPDATE SET n = 1",
+            "0A000",
+        ),
+    ] {
+        assert_eq!(session.execute(sql).unwrap_err().sqlstate(), code, "{sql}");
+    }
+    assert_eq!(
+        rows(&mut session, "SELECT * FROM jt ORDER BY id"),
+        grid(&[&["1", "104"], &["2", "205"], &["3", "-1"]])
+    );
+}
+
+#[test]
+fn joined_source_keeps_the_single_update_path_and_on_boundaries() {
+    let (_root, mut db) = open();
+    let mut session = SqlSession::new(&mut db);
+    setup(&mut session);
+    run(
+        &mut session,
+        &[
+            "CREATE TABLE mx(id int, extra int)",
+            "INSERT INTO mx VALUES (1,2)",
+        ],
+    );
+    for source in [
+        "ms s INNER JOIN mx x ON s.id = CASE WHEN x.extra > 0 THEN x.id ELSE -1 END /* café ON */",
+        "(ms s INNER JOIN mx x ON s.id = x.id)",
+    ] {
+        let result = session
+            .execute(&format!(
+                "MERGE INTO mt t USING {source}
+             ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = s.n + x.extra"
+            ))
+            .unwrap();
+        assert_eq!(result.command_tag.as_deref(), Some("MERGE 1"));
+    }
+    assert_eq!(
+        rows(&mut session, "SELECT n FROM mt WHERE id = 1"),
+        grid(&[&["102"]])
+    );
+}
+
+#[test]
+fn joined_merge_can_insert_from_a_null_extended_derived_source() {
+    let (_root, mut db) = open();
+    let mut session = SqlSession::new(&mut db);
+    run(
+        &mut session,
+        &[
+            "CREATE TABLE jt(id int PRIMARY KEY, note text)",
+            "CREATE TABLE jl(id int)",
+            "CREATE TABLE jr(id_r int)",
+            "INSERT INTO jr VALUES (42)",
+            "MERGE INTO jt t USING
+               (SELECT id, 'join input'::text AS note FROM jl) s1
+               FULL JOIN jr s2 ON s1.id = s2.id_r
+             ON t.id = s1.id
+             WHEN NOT MATCHED THEN INSERT VALUES (s2.id_r, s1.note)",
+        ],
+    );
+    let returned = session.execute("SELECT id, note FROM jt").unwrap();
+    assert_eq!(
+        returned.rows,
+        [vec![
+            bicdb_sql::SqlValue::Int(42),
+            bicdb_sql::SqlValue::Null
+        ]]
+    );
+}
+
+#[test]
 fn triggers_fire_for_each_action() {
     let (_root, mut db) = open();
     let mut session = SqlSession::new(&mut db);

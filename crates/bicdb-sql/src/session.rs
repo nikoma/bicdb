@@ -12,6 +12,7 @@ mod create_table_as;
 pub(crate) mod deferred_constraints;
 mod domain_types;
 mod event_triggers;
+pub(crate) use event_triggers::has_concurrent_index_creation_prefix;
 pub(crate) use event_triggers::{
     event_trigger_function_error, pg_event_trigger_rows, EVENT_TRIGGER_COLLECTION,
     PG_EVENT_TRIGGER_COLUMNS,
@@ -27,7 +28,7 @@ pub(crate) mod materialized_views;
 pub(crate) mod merge;
 pub(crate) mod not_null_constraints;
 mod owned_objects;
-mod partition_indexes;
+pub(crate) mod partition_indexes;
 mod table_access_method;
 pub(crate) mod text_search_ddl;
 mod text_search_dictionaries;
@@ -80,6 +81,7 @@ mod primary_key_updates;
 mod privilege_projection;
 mod raw_ddl_analyze;
 mod raw_index_fts;
+pub(crate) use raw_index_fts::role_admin_of;
 mod read_only;
 mod row_assignments;
 mod row_triggers;
@@ -172,6 +174,24 @@ pub(crate) fn is_trusted_postgres_extension(name: &str) -> bool {
 /// The temporary-object schema of backend `pid`.
 pub fn temp_schema_for_backend(pid: i32) -> String {
     format!("pg_temp_{pid}")
+}
+
+/// PostgreSQL stores application names as clipped, printable ASCII identifiers.
+pub fn postgres_application_name(name: &str) -> String {
+    let mut end = name.len().min(63);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut result = String::with_capacity(end);
+    for byte in name.as_bytes()[..end].iter().copied() {
+        if (32..=126).contains(&byte) {
+            result.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(result, "\\x{byte:02x}");
+        }
+    }
+    result
 }
 
 pub fn is_protected_security_setting(name: &str) -> bool {
@@ -282,7 +302,7 @@ pub(crate) fn bind_trusted_security_settings(
     }
 }
 
-fn protected_security_setting_error(name: &str) -> SqlError {
+pub(crate) fn protected_security_setting_error(name: &str) -> SqlError {
     SqlError::BicDb(BicDbError::Authorization(format!(
         "{name} is a protected session attribute"
     )))
@@ -1257,6 +1277,8 @@ pub struct SqlSession<'db> {
     pub(crate) fresh_relations: Vec<String>,
     pub(crate) settings: SqlSettings,
     pub(crate) session_gucs: Arc<HashMap<String, String>>,
+    pub(crate) catalog_setting_capture: Option<CatalogSettingCapture>,
+    startup_gucs: Option<Arc<HashMap<String, String>>>,
     pub(crate) guc_transaction_start: Option<SqlSessionGucSnapshot>,
     pub(crate) transaction_timestamp_micros: Option<i64>,
     pub(crate) guc_local_restore: HashMap<String, Option<String>>,
@@ -1312,6 +1334,7 @@ pub struct SqlSession<'db> {
 pub struct SqlSessionGucState {
     settings: SqlSettings,
     session_gucs: Arc<HashMap<String, String>>,
+    startup_gucs: Option<Arc<HashMap<String, String>>>,
     transaction_start: Option<SqlSessionGucSnapshot>,
     transaction_timestamp_micros: Option<i64>,
     local_restore: HashMap<String, Option<String>>,
@@ -1363,6 +1386,17 @@ impl SqlSessionGucState {
         if !is_protected_security_setting(&key) {
             Arc::make_mut(&mut self.session_gucs).insert(key, value);
         }
+    }
+
+    /// Records the authenticated connection's defaults at login.
+    pub fn set_startup_gucs(&mut self, mut defaults: HashMap<String, String>) {
+        strip_protected_security_settings(&mut defaults);
+        Arc::make_mut(&mut self.session_gucs).extend(
+            defaults
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+        self.startup_gucs = Some(Arc::new(defaults));
     }
 
     fn strip_protected_security_settings(&mut self) {
@@ -1442,6 +1476,9 @@ impl SqlSessionGucState {
     /// savepoints) share until a setting changes.
     pub fn note_shared_maps(&self, counted: &mut FxHashSet<usize>) {
         counted.insert(Arc::as_ptr(&self.session_gucs) as usize);
+        if let Some(defaults) = &self.startup_gucs {
+            counted.insert(Arc::as_ptr(defaults) as usize);
+        }
         if let Some(start) = &self.transaction_start {
             counted.insert(Arc::as_ptr(&start.session_gucs) as usize);
         }
@@ -1465,6 +1502,12 @@ impl SqlSessionGucState {
     ) -> usize {
         std::mem::size_of::<Self>()
             .saturating_add(map_estimate(&self.session_gucs))
+            .saturating_add(
+                self.startup_gucs
+                    .as_ref()
+                    .map(&mut map_estimate)
+                    .unwrap_or_default(),
+            )
             .saturating_add(
                 self.transaction_start
                     .as_ref()
@@ -2251,8 +2294,12 @@ impl SqlSessionDdlUndoLog {
 
 fn finish_committed_catalog_scopes(db: &BicDb, entries: &[DdlUndo]) -> Result<()> {
     for entry in entries {
-        if let DdlUndo::RestoreRenameJournal { id, .. } = entry {
-            rename_journal::finish_committed(db, id)?;
+        match entry {
+            DdlUndo::RestoreRenameJournal { id, .. } => rename_journal::finish_committed(db, id)?,
+            DdlUndo::RestoreScopedRecycleMove { bin_name, .. } => {
+                recycle_bin_journal::finish_scoped_move(db, bin_name)?;
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -2355,6 +2402,10 @@ pub(crate) enum DdlUndo {
         bin_name: String,
         target: String,
     },
+    RestoreScopedRecycleMove {
+        bin_name: String,
+        target: String,
+    },
     /// Undo of FLASHBACK TABLE ... TO BEFORE DROP.
     ReturnToRecycleBin {
         intent_id: String,
@@ -2395,9 +2446,6 @@ pub(crate) enum DdlUndo {
     RestoreEventTrigger {
         oid: i64,
         previous: Option<Box<event_triggers::EventTriggerSchema>>,
-    },
-    RestoreForeignCatalog {
-        previous: Box<crate::foreign_data::ForeignCatalog>,
     },
     RestoreUserCast {
         source: String,
@@ -2460,6 +2508,7 @@ pub(crate) struct SavepointMark {
     pub(crate) transaction: bicdb_core::TransactionRollbackMark,
     pub(crate) pg_large_objects: SqlLargeObjectSavepoint,
     pub(crate) ddl_undo_len: usize,
+    pub(crate) notifications_len: usize,
     pub(crate) settings: SqlSettings,
     pub(crate) session_gucs: Arc<HashMap<String, String>>,
     pub(crate) guc_local_restore: HashMap<String, Option<String>>,
@@ -2728,6 +2777,8 @@ impl<'db> SqlSession<'db> {
             fresh_relations: Vec::new(),
             settings: SqlSettings::default(),
             session_gucs: Arc::new(HashMap::new()),
+            catalog_setting_capture: None,
+            startup_gucs: None,
             guc_transaction_start: None,
             transaction_timestamp_micros: None,
             guc_local_restore: HashMap::new(),
@@ -2758,6 +2809,9 @@ impl<'db> SqlSession<'db> {
     /// `ALTER DATABASE name SET setting = value` defaults: any setting this session has not set itself
     /// starts at the database's value, and `RESET` returns to it (PostgreSQL's per-database defaults).
     pub(crate) fn apply_database_setting_defaults(&mut self) {
+        if self.startup_gucs.is_some() {
+            return;
+        }
         let name = current_database_from_gucs(&self.session_gucs);
         let Ok(settings) = database_settings(self.db_ref(), &name) else {
             return;
@@ -2891,6 +2945,7 @@ impl<'db> SqlSession<'db> {
     fn install_session_guc_state(&mut self, state: SqlSessionGucState) {
         self.settings = state.settings;
         self.session_gucs = state.session_gucs;
+        self.startup_gucs = state.startup_gucs;
         self.guc_transaction_start = state.transaction_start;
         self.transaction_timestamp_micros = state.transaction_timestamp_micros;
         self.guc_local_restore = state.local_restore;
@@ -2909,6 +2964,7 @@ impl<'db> SqlSession<'db> {
         let mut state = SqlSessionGucState {
             settings: self.settings,
             session_gucs: std::mem::take(&mut self.session_gucs),
+            startup_gucs: std::mem::take(&mut self.startup_gucs),
             transaction_start: self.guc_transaction_start.take(),
             transaction_timestamp_micros: self.transaction_timestamp_micros.take(),
             local_restore: std::mem::take(&mut self.guc_local_restore),
@@ -3163,6 +3219,7 @@ impl<'db> SqlSession<'db> {
         SqlSessionGucState {
             settings: self.settings,
             session_gucs: self.session_gucs.clone(),
+            startup_gucs: self.startup_gucs.clone(),
             transaction_start: self.guc_transaction_start.clone(),
             transaction_timestamp_micros: self.transaction_timestamp_micros,
             local_restore: self.guc_local_restore.clone(),
@@ -3303,6 +3360,7 @@ impl<'db> SqlSession<'db> {
         &mut self,
         execute: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        let notifications_len = self.pending_notifications.len();
         if let Some(transaction) = self.tx.as_ref().map(Transaction::rollback_mark) {
             let large_objects = self.pg_large_objects.savepoint()?;
             let ddl_undo_len = self.ddl_undo.len();
@@ -3310,6 +3368,7 @@ impl<'db> SqlSession<'db> {
             let mut gucs = self.session_guc_state();
             let result = execute(self);
             if result.is_err() {
+                self.pending_notifications.truncate(notifications_len);
                 self.pg_large_objects.restore(large_objects)?;
                 if let Some(tx) = self.tx.as_mut() {
                     tx.rollback_to_mark(transaction)?;
@@ -3335,6 +3394,7 @@ impl<'db> SqlSession<'db> {
                 Ok(result)
             }
             Err(error) => {
+                self.pending_notifications.truncate(notifications_len);
                 self.rollback_current_transaction()?;
                 Err(error)
             }
@@ -3674,6 +3734,9 @@ impl<'db> SqlSession<'db> {
         // could bulk-load rows into any table that plain INSERT refused.
         self.require_table_privilege(&table, "INSERT")?;
         let schema = load_schema(self.db_ref(), &table)?;
+        if schema.as_ref().is_some_and(crate::citext::has_heap_columns) {
+            return Err(crate::citext::unsupported_heap_use());
+        }
         let columns = if columns.is_empty() {
             let Some(schema) = schema.as_ref() else {
                 return Err(SqlError::Unsupported(
@@ -4023,12 +4086,13 @@ impl<'db> SqlSession<'db> {
             postgres_batch
         };
         let path = if per_statement.is_some() { None } else { path };
-        let bound = match path.as_deref() {
-            Some(path) => crate::search_path::bind_sql_text(self.db_ref(), sql, path)?,
-            None => None,
+        let _catalog_scope = crate::search_path::CatalogScope::enter(&self.session_gucs);
+        let bound = if per_statement.is_some() {
+            None
+        } else {
+            crate::search_path::bind_statement_sql(self.db_ref(), sql, path.as_deref())?
         };
         let _path_scope = crate::search_path::PathScope::enter(path);
-        let _catalog_scope = crate::search_path::CatalogScope::enter(&self.session_gucs);
         let _stack_depth = crate::max_stack_depth::Scope::enter(&self.session_gucs);
         let sql = bound.as_deref().unwrap_or(sql);
         // A per-row routine call reaches raw SQL only through dynamic EXECUTE
@@ -4096,14 +4160,13 @@ impl<'db> SqlSession<'db> {
                                 &session.session_gucs,
                                 current_temp_schema.as_deref(),
                             )?;
-                            let bound = match path.as_deref() {
-                                Some(path) => crate::search_path::bind_sql_text(
-                                    session.db_ref(),
-                                    statement,
-                                    path,
-                                )?,
-                                None => None,
-                            };
+                            let _catalog_scope =
+                                crate::search_path::CatalogScope::enter(&session.session_gucs);
+                            let bound = crate::search_path::bind_statement_sql(
+                                session.db_ref(),
+                                statement,
+                                path.as_deref(),
+                            )?;
                             let _path_scope = crate::search_path::PathScope::enter(path);
                             session.conflict_arbiter_memo.borrow_mut().take();
                             drop(preprocessing_reads);
@@ -4417,6 +4480,9 @@ impl<'db> SqlSession<'db> {
             && !event_triggers::list_event_triggers(self.db_ref())?.is_empty()
         {
             let tag = event_triggers::event_trigger_command_tag(sql);
+            if tag == Some("CREATE INDEX") && has_concurrent_index_creation_prefix(sql) {
+                return Err(concurrent_index_creation_error(self.tx.is_some()));
+            }
             return self.with_ddl_event_triggers(tag, |session| session.execute_inner_body(sql));
         }
         self.execute_inner_body(sql)
@@ -5328,12 +5394,12 @@ impl<'db> SqlSession<'db> {
 
     fn finish_chained_transaction(&mut self, commit: bool) -> Result<SqlResult> {
         self.require_local_transaction_control()?;
-        let tx = self
-            .tx
-            .as_ref()
-            .ok_or_else(|| SqlError::InvalidTransactionState {
-                message: "AND CHAIN requires an active transaction".into(),
-            })?;
+        let tx = self.tx.as_ref().ok_or_else(|| {
+            let command = if commit { "COMMIT" } else { "ROLLBACK" };
+            SqlError::InvalidTransactionState {
+                message: format!("{command} AND CHAIN can only be used in transaction blocks"),
+            }
+        })?;
         let fixed = tx.isolation() != bicdb_core::TransactionIsolation::ReadCommitted;
         let read_only = self.transaction_read_only();
         let deferrable = self
@@ -5486,6 +5552,7 @@ impl<'db> SqlSession<'db> {
             transaction: tx.rollback_mark(),
             pg_large_objects: self.pg_large_objects.savepoint()?,
             ddl_undo_len: self.ddl_undo.len(),
+            notifications_len: self.pending_notifications.len(),
             settings: self.settings,
             session_gucs: self.session_gucs.clone(),
             guc_local_restore: self.guc_local_restore.clone(),
@@ -5523,6 +5590,8 @@ impl<'db> SqlSession<'db> {
         self.session_gucs = session_gucs;
         self.guc_local_restore = guc_local_restore;
         self.guc_local_settings_restore = guc_local_settings_restore;
+        self.pending_notifications
+            .truncate(self.savepoints[position].notifications_len);
         self.savepoints.truncate(position + 1);
         descriptor_rollback?;
         write_rollback?;
@@ -5589,21 +5658,30 @@ impl<'db> SqlSession<'db> {
     }
 
     pub(crate) fn create_session_index(&mut self, definition: IndexDefinition) -> Result<()> {
-        self.create_session_index_inner(definition, false)
+        self.create_session_index_inner(definition, false, false)
     }
 
     pub(crate) fn create_new_table_index(&mut self, definition: IndexDefinition) -> Result<()> {
-        self.create_session_index_inner(definition, true)
+        self.create_session_index_inner(definition, true, false)
+    }
+
+    fn create_session_citext_index(&mut self, definition: IndexDefinition) -> Result<()> {
+        self.db_mut()?.enable_sql_citext_btree_v1()?;
+        self.create_session_index_inner(definition, false, true)
     }
 
     fn create_session_index_inner(
         &mut self,
         mut definition: IndexDefinition,
         created_in_this_statement: bool,
+        citext_btree: bool,
     ) -> Result<()> {
         let logical_name = catalog_display_name(&definition.name);
         let schema = load_schema(self.db_ref(), &definition.collection)?;
         if let Some(schema) = &schema {
+            if !citext_btree {
+                crate::citext::reject_indexes(schema)?;
+            }
             definition.name = sql_index_storage_name(&schema.schema_name, &definition.name);
         }
         let name = definition.name.clone();
@@ -5918,6 +5996,7 @@ impl<'db> SqlSession<'db> {
             .iter()
             .filter_map(|undo| match undo {
                 DdlUndo::RestoreRenameJournal { id, .. } => Some(id.clone()),
+                DdlUndo::RestoreScopedRecycleMove { bin_name, .. } => Some(bin_name.clone()),
                 _ => None,
             })
             .collect()
@@ -6233,6 +6312,13 @@ impl<'db> SqlSession<'db> {
         trigger: TriggerSchema,
         or_replace: bool,
     ) -> Result<()> {
+        if self.db_ref().sql_citext_heap_v1_enabled()
+            && load_schema(self.db_ref(), &trigger.table_name)?
+                .as_ref()
+                .is_some_and(crate::citext::has_heap_columns)
+        {
+            return Err(crate::citext::unsupported_heap_use());
+        }
         if let Some(previous) = load_trigger(self.db_ref(), &trigger.table_name, &trigger.name)? {
             if previous.partition_parent.is_some() {
                 return Err(SqlError::data_exception(
@@ -6355,11 +6441,12 @@ impl<'db> SqlSession<'db> {
         &mut self,
         owner_reads: Option<bicdb_core::CatalogReadAccess>,
     ) -> Result<()> {
-        while self
-            .ddl_undo
-            .iter()
-            .any(|undo| matches!(undo, DdlUndo::RestoreRenameJournal { .. }))
-        {
+        while self.ddl_undo.iter().any(|undo| {
+            matches!(
+                undo,
+                DdlUndo::RestoreRenameJournal { .. } | DdlUndo::RestoreScopedRecycleMove { .. }
+            )
+        }) {
             let len = self.ddl_undo.len() - 1;
             self.rollback_ddl_to_len(len)?;
         }
@@ -6395,6 +6482,12 @@ impl<'db> SqlSession<'db> {
                         old_table: old_table.clone(),
                     })
                 }
+                Some(DdlUndo::RestoreScopedRecycleMove { bin_name, target }) => {
+                    Some(DdlUndo::RestoreScopedRecycleMove {
+                        bin_name: bin_name.clone(),
+                        target: target.clone(),
+                    })
+                }
                 Some(DdlUndo::DropCollection {
                     name,
                     creation_intent: Some(id),
@@ -6426,9 +6519,10 @@ impl<'db> SqlSession<'db> {
     pub(crate) fn apply_ddl_undo(&mut self, undo: DdlUndo) -> Result<()> {
         match undo {
             DdlUndo::RestoreRole { name, previous } => {
-                delete_role_record(self.db_mut()?, &name)?;
                 if let Some(role) = previous {
-                    create_role_record(self.db_mut()?, role, false)?;
+                    save_role_record(self.db_mut()?, role)?;
+                } else {
+                    delete_role_record(self.db_mut()?, &name)?;
                 }
             }
             DdlUndo::RestoreMembership {
@@ -6580,6 +6674,9 @@ impl<'db> SqlSession<'db> {
                     self.restore_from_recycle_bin_undo(&entry, &target)?;
                 }
             }
+            DdlUndo::RestoreScopedRecycleMove { bin_name, .. } => {
+                recycle_bin_journal::undo_scoped_move(self, &bin_name)?;
+            }
             DdlUndo::ReturnToRecycleBin { intent_id } => {
                 recycle_bin_journal::undo_restore(self, &intent_id)?;
             }
@@ -6615,9 +6712,6 @@ impl<'db> SqlSession<'db> {
             },
             DdlUndo::RestoreEventTrigger { oid, previous } => {
                 event_triggers::restore_event_trigger(self.db_mut()?, oid, previous.as_deref())?
-            }
-            DdlUndo::RestoreForeignCatalog { previous } => {
-                crate::foreign_data::save_foreign_catalog(self.db_mut()?, &previous)?;
             }
             DdlUndo::RestoreOperator { id, previous } => match previous {
                 Some(previous) => crate::pg_operators::save_operator(self.db_mut()?, &previous)?,
@@ -7352,21 +7446,9 @@ impl<'db> SqlSession<'db> {
             Arc::make_mut(&mut self.session_gucs).retain(|key, _| {
                 preserved.contains(&key.as_str())
                     || key == POSTGRES_VERSION_BANNER_GUC
-                    || key.starts_with(crate::datestyle_output::STARTUP_DEFAULT_PREFIX)
                     || is_protected_security_setting(key)
             });
-            // Settings given at connection start reset to those values.
-            let defaults = self
-                .session_gucs
-                .iter()
-                .filter_map(|(key, value)| {
-                    key.strip_prefix(crate::datestyle_output::STARTUP_DEFAULT_PREFIX)
-                        .map(|name| (name.to_string(), value.clone()))
-                })
-                .collect::<Vec<_>>();
-            for (name, value) in defaults {
-                Arc::make_mut(&mut self.session_gucs).insert(name, value);
-            }
+            self.restore_startup_gucs();
             self.settings = SqlSettings::default();
             return Ok(targets);
         }
@@ -7397,7 +7479,10 @@ impl<'db> SqlSession<'db> {
     }
 
     fn apply_database_setting_default(&mut self, setting: &str) {
-        if self.session_gucs.contains_key(setting) || is_protected_security_setting(setting) {
+        if self.startup_gucs.is_some()
+            || self.session_gucs.contains_key(setting)
+            || is_protected_security_setting(setting)
+        {
             return;
         }
         let name = current_database_from_gucs(&self.session_gucs);
@@ -7473,21 +7558,7 @@ impl<'db> SqlSession<'db> {
             | "max_stack_depth"
             | "timezone" => {
                 // A setting given at connection start resets to that value.
-                let startup = self
-                    .session_gucs
-                    .get(&format!(
-                        "{}{setting}",
-                        crate::datestyle_output::STARTUP_DEFAULT_PREFIX
-                    ))
-                    .cloned();
-                match startup {
-                    Some(value) => {
-                        Arc::make_mut(&mut self.session_gucs).insert(setting.clone(), value);
-                    }
-                    None => {
-                        Arc::make_mut(&mut self.session_gucs).remove(&setting);
-                    }
-                }
+                self.reset_session_guc_value(&setting);
                 // Output and text search read these per thread.
                 crate::set_extra_float_digits(crate::extra_float_digits_setting(
                     &self.session_gucs,
@@ -7498,7 +7569,7 @@ impl<'db> SqlSession<'db> {
                 Ok(())
             }
             other if planner_gucs::is_planner_guc(other) => {
-                Arc::make_mut(&mut self.session_gucs).remove(other);
+                self.reset_session_guc_value(other);
                 Ok(())
             }
             "bicdb.vector_search" => {
@@ -7519,7 +7590,7 @@ impl<'db> SqlSession<'db> {
                 "parameter \"{setting}\" cannot be changed"
             )))),
             other if other.contains('.') => {
-                Arc::make_mut(&mut self.session_gucs).remove(other);
+                self.reset_session_guc_value(other);
                 Ok(())
             }
             other => Err(SqlError::Unsupported(format!(
@@ -7529,10 +7600,35 @@ impl<'db> SqlSession<'db> {
         Ok(targets)
     }
 
+    fn reset_session_guc_value(&mut self, name: &str) {
+        let gucs = Arc::make_mut(&mut self.session_gucs);
+        if let Some(value) = self
+            .startup_gucs
+            .as_ref()
+            .and_then(|defaults| defaults.get(name))
+        {
+            gucs.insert(name.to_string(), value.clone());
+        } else {
+            gucs.remove(name);
+        }
+    }
+
+    fn restore_startup_gucs(&mut self) {
+        if let Some(defaults) = &self.startup_gucs {
+            Arc::make_mut(&mut self.session_gucs).extend(
+                defaults
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone())),
+            );
+        }
+    }
+
     fn discard_all(&mut self) -> Result<()> {
         if self.in_transaction() {
-            return Err(SqlError::InvalidSql(
-                "DISCARD ALL cannot run inside a transaction block".to_string(),
+            return Err(SqlError::data_exception_public(
+                "25001",
+                "DISCARD ALL cannot run inside a transaction block",
+                None,
             ));
         }
         let transport: Vec<_> = [SESSION_CLIENT_ADDRESS_GUC, SESSION_CLIENT_HOST_GUC]
@@ -7585,6 +7681,7 @@ impl<'db> SqlSession<'db> {
                 .insert("bicdb.sql_profile".to_string(), sql_profile);
         }
         Arc::make_mut(&mut self.session_gucs).extend(transport);
+        self.restore_startup_gucs();
         self.guc_transaction_start = None;
         self.transaction_timestamp_micros = None;
         self.guc_local_restore.clear();

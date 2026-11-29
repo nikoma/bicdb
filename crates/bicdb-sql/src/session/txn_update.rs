@@ -818,6 +818,9 @@ impl<'db> SqlSession<'db> {
         match_policy: UpdateMatchPolicy,
         mut merge: Option<&mut super::merge::MergeActionRows>,
     ) -> Result<SqlResult> {
+        if crate::citext::reads_heap(self.db_ref(), update)? {
+            return Err(crate::citext::unsupported_heap_use());
+        }
         if merge.is_none() {
             if let Some(result) = self.execute_inherited_update(update, &ctes, match_policy)? {
                 return Ok(result);
@@ -2302,6 +2305,9 @@ impl<'db> SqlSession<'db> {
         ctes: BTreeMap<String, CteResult>,
         mut merge: Option<&mut super::merge::MergeActionRows>,
     ) -> Result<SqlResult> {
+        if crate::citext::reads_heap(self.db_ref(), delete)? {
+            return Err(crate::citext::unsupported_heap_use());
+        }
         if merge.is_none() {
             if let Some(result) = self.execute_inherited_delete(delete, &ctes)? {
                 return Ok(result);
@@ -3425,9 +3431,13 @@ impl<'db> SqlSession<'db> {
         if let Some(value) = eval_session_function_value(&name, &args, &self.session_gucs)? {
             return Ok(value);
         }
-        if let Some(value) =
-            eval_privilege_function_value(self.db_ref(), &name, &args, &self.session_gucs)?
-        {
+        if let Some(value) = eval_privilege_function_value(
+            self.db_ref(),
+            self.read_tx(),
+            &name,
+            &args,
+            &self.session_gucs,
+        )? {
             return Ok(value);
         }
         if let Some(value) = eval_db_catalog_function_value_with_engine(
@@ -4235,7 +4245,10 @@ impl<'db> SqlSession<'db> {
             session.apply_setting_value(setting.clone(), SqlValue::String(value.clone()))
         })?;
         // PostgreSQL returns the setting's normalised value (`65536` -> `64MB`).
-        if crate::session::planner_gucs::is_planner_guc(&setting) || setting == "xmloption" {
+        if crate::session::planner_gucs::is_planner_guc(&setting)
+            || crate::timeout_guc::is_timeout(&setting)
+            || matches!(setting.as_str(), "application_name" | "xmloption")
+        {
             if let Some(normalized) = self.session_gucs.get(&setting) {
                 return Ok(SqlValue::String(normalized.clone()));
             }
@@ -4264,18 +4277,7 @@ impl<'db> SqlSession<'db> {
                 SqlValue::Null => String::new(),
                 value => value.to_cell(),
             };
-        if channel.is_empty() {
-            return Err(SqlError::invalid_parameter_value(
-                "channel name cannot be empty",
-            ));
-        }
-        // NAMEDATALEN - 1 bytes, and payloads under 8000 bytes.
-        if channel.len() >= 64 {
-            return Err(SqlError::invalid_parameter_value("channel name too long"));
-        }
-        if payload.len() >= 8000 {
-            return Err(SqlError::invalid_parameter_value("payload string too long"));
-        }
+        crate::pg_notification::validate_notification_values(&channel, &payload)?;
         self.pending_notifications.push((channel, payload));
         Ok(SqlValue::String(String::new()))
     }
@@ -5215,6 +5217,7 @@ impl<'db> SqlSession<'db> {
         let transaction = self.tx.as_ref().map(Transaction::rollback_mark);
         let ddl_undo_len = self.ddl_undo.len();
         let savepoint_len = self.savepoints.len();
+        let notifications_len = self.pending_notifications.len();
         match self.execute_routine_statements(frame, statements) {
             Ok(control) => Ok(control),
             Err(error) => self.execute_routine_exception_handler(
@@ -5224,6 +5227,7 @@ impl<'db> SqlSession<'db> {
                 transaction,
                 ddl_undo_len,
                 savepoint_len,
+                notifications_len,
             ),
         }
     }
@@ -5236,6 +5240,7 @@ impl<'db> SqlSession<'db> {
         transaction: Option<bicdb_core::TransactionRollbackMark>,
         ddl_undo_len: usize,
         savepoint_len: usize,
+        notifications_len: usize,
     ) -> Result<RoutineControl> {
         if error.requires_exclusive_database_access() {
             return Err(error);
@@ -5257,6 +5262,7 @@ impl<'db> SqlSession<'db> {
             0
         };
         if !frame.oracle_statement_rollback {
+            self.pending_notifications.truncate(notifications_len);
             if let (Some(tx), Some(transaction)) = (self.tx.as_mut(), transaction) {
                 tx.rollback_to_mark(transaction)?;
             }
@@ -6619,7 +6625,9 @@ impl<'db> SqlSession<'db> {
             )
         });
         let _sql_diagnostics = (!call).then(|| oracle::errors::DiagnosticScope::new(None));
-        let result = if self.event_trigger_ddl_depth == 0
+        let result = if matches!(statement, Statement::CreateIndex(index) if index.concurrently) {
+            Err(concurrent_index_creation_error(self.tx.is_some()))
+        } else if self.event_trigger_ddl_depth == 0
             && !crate::session::event_triggers::list_event_triggers(self.db_ref())?.is_empty()
         {
             let tag =

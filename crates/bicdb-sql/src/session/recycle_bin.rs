@@ -341,9 +341,46 @@ impl<'db> SqlSession<'db> {
                 .map(|(position, original)| (format!("{bin_name}_i{position}"), original.clone()))
                 .collect(),
         };
-        let intent_sequence = super::recycle_bin_journal::prepare(self.db_mut()?, &entry)?;
+        // Recycle renames executable index names out of the global catalog.
+        // An indexed move would need a separate reservation for those names
+        // through rollback. This scope never makes such a name available.
+        let scoped = entry.indexes.is_empty()
+            && schema.indexes.is_empty()
+            && primary_key_index_definition_for_schema(schema).is_none()
+            && !schema.constraints.iter().any(|constraint| {
+                matches!(
+                    constraint,
+                    ConstraintSchema::Unique { .. }
+                        | ConstraintSchema::UniqueWithNullPolicy { .. }
+                        | ConstraintSchema::Exclusion { .. }
+                )
+            })
+            && !self.db_ref().has_vector_index(table)
+            && self.db_ref().local_namespace_identity_feature_active()
+            && self
+                .tx
+                .as_ref()
+                .is_some_and(|tx| tx.has_pending_writes(table))
+            && !oracle::is_oracle_database(self.db_ref())?
+            && self.db_ref().flashback_config(table)?.is_none();
+        let (intent_sequence, _access) = if scoped {
+            let (sequence, access) = super::recycle_bin_journal::prepare_scoped_move(self, &entry)?;
+            self.ddl_undo.push(DdlUndo::RestoreScopedRecycleMove {
+                bin_name: bin_name.clone(),
+                target: table.to_string(),
+            });
+            (sequence, Some(access))
+        } else {
+            (
+                super::recycle_bin_journal::prepare(self.db_mut()?, &entry)?,
+                None,
+            )
+        };
         super::recycle_bin_journal::stage("intent");
         if let Err(error) = self.rename_recycle_collection(table, &bin_name) {
+            if scoped {
+                return Err(error);
+            }
             // The rename did not happen: withdraw the intent, or startup
             // recovery later finds an undecided move it cannot resolve.
             let collections = self.db_ref().collections();
@@ -409,7 +446,7 @@ impl<'db> SqlSession<'db> {
         }
         super::recycle_bin_journal::stage("decision");
         sql_index_definitions_cache_clear();
-        if self.tx.is_some() {
+        if self.tx.is_some() && !scoped {
             self.ddl_undo.push(DdlUndo::RestoreFromRecycleBin {
                 bin_name,
                 target: table.to_string(),

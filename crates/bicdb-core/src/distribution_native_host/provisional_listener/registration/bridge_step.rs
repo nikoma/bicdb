@@ -97,6 +97,9 @@ pub(super) struct NativeBridgeMemberStep {
     release_pending: bool,
     release_confirmed: bool,
     released_generation: Option<Uuid>,
+    /// Historical member identities from a completed local drop and arm.
+    /// A retry must freshly prove the actual released owner and other members.
+    release_first: Option<Arc<NativeRemoteBridgeReleased>>,
 }
 impl Drop for NativeBridgeMemberStep {
     fn drop(&mut self) {
@@ -427,6 +430,7 @@ pub(super) fn retained_prepare_step<'a>(
                 release_pending: false,
                 release_confirmed: false,
                 released_generation: None,
+                release_first: None,
             },
         );
     }
@@ -1376,14 +1380,14 @@ pub(super) fn release_member_bridge(
         outcome.released_generation = Some(generation);
         outcome
     };
-    let (confirmed, claim) = {
+    let (confirmed, claim, first) = {
         let mut held = steps.hold()?;
         let step = held
             .get_mut(&request.range_id)
             .filter(|step| step.decision_sha256 == decision)
             .ok_or_else(|| invalid("joint bridge release member custody ended"))?;
         if step.release_confirmed && !step.release_pending {
-            (step.released_generation, None)
+            (step.released_generation, None, None)
         } else {
             // A precondition this member can check locally: its own OLD
             // custody must be retired before its freeze can be released.
@@ -1395,7 +1399,11 @@ pub(super) fn release_member_bridge(
             }
             // Uncertain from here until a second window confirms.
             step.release_pending = true;
-            (None, Some(PublishingClaim(step.publishing.clone())))
+            (
+                None,
+                Some(PublishingClaim(step.publishing.clone())),
+                step.release_first.take(),
+            )
         }
     };
     let BridgeStepOwn { own, business, .. } = fresh;
@@ -1433,14 +1441,29 @@ pub(super) fn release_member_bridge(
         drop(ended);
         Ok(())
     };
-    let released = release.release_remote(
-        transport,
-        &leader,
-        &own,
-        business,
-        token,
-        &mut end_preparation,
-    )?;
+    let released = match first {
+        // Consume the suggested second-window retry once. If the fresh
+        // observations cannot confirm it, the next attempt re-establishes
+        // both windows through the same existing release continuation.
+        Some(first) => first,
+        None => {
+            let released = Arc::new(release.release_remote(
+                transport,
+                &leader,
+                &own,
+                business,
+                token,
+                &mut end_preparation,
+            )?);
+            let mut held = steps.hold_for_retention();
+            let step = held
+                .get_mut(&request.range_id)
+                .filter(|step| step.decision_sha256 == decision)
+                .ok_or_else(|| invalid("joint bridge release member custody ended"))?;
+            step.release_first = Some(released.clone());
+            released
+        }
+    };
     let incomplete = || {
         NativeJointHandoffStepOutcomeV1::bridge_progress(
             binding.clone(),
@@ -1484,6 +1507,7 @@ pub(super) fn release_member_bridge(
         step.released_generation = Some(generation);
         step.release_confirmed = true;
         step.release_pending = false;
+        step.release_first = None;
     }
     token.check()?;
     Ok((complete(generation), anchor))

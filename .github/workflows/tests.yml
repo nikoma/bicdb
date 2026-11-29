@@ -390,7 +390,7 @@ jobs:
         shell: bash
         run: |
           options=()
-          if [[ "$WORKSPACE_TEST_SHARD" == cli || "$WORKSPACE_TEST_SHARD" == app-runtime ]]; then
+          if [[ "$WORKSPACE_TEST_SHARD" == cli || "$WORKSPACE_TEST_SHARD" == app-runtime || "$WORKSPACE_TEST_SHARD" == bench ]]; then
             options+=(--keep-going)
           fi
           python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/workspace.jsonl" -- python3 scripts/platform/run_workspace_tests_bounded.py \

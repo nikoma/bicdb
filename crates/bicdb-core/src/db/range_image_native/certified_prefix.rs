@@ -1187,21 +1187,26 @@ impl BicDb {
             NativeCompletionMaterializationEvidence::Quorum(certificate),
             receipt,
             authority,
+            |_| Ok(()),
         )
     }
-    fn complete_native_range_command_with_evidence(
+    fn complete_native_range_command_with_evidence<R>(
         &self,
         pending: &NativeRangePendingApply,
         proof: NativeCompletionMaterializationEvidence<'_>,
         receipt: &NativeWalApplyReceipt,
         authority: &RangeMutationAuthority<'_>,
-    ) -> Result<()> {
+        after_durable: impl FnOnce(&NativeImageJournalGuard<'_>) -> Result<R>,
+    ) -> Result<R> {
         proof.require_live()?;
         let intent = proof.intent();
-        let _journal = self
-            .native_range_image_journal
-            .try_lock_for(NATIVE_COMMAND_JOURNAL_WAIT)
-            .ok_or_else(|| invalid("native journal busy after certification"))?;
+        let journal = NativeImageJournalGuard {
+            database_incarnation: &self.incarnation,
+            _guard: self
+                .native_range_image_journal
+                .try_lock_for(NATIVE_COMMAND_JOURNAL_WAIT)
+                .ok_or_else(|| invalid("native journal busy after certification"))?,
+        };
         let record = self.require_native_pending(pending, receipt, authority)?;
         if intent.scope_sha256() != pending.intent.scope_sha256()
             || intent.command_id() != pending.intent.command_id()
@@ -1308,6 +1313,6 @@ impl BicDb {
         })?
         .ok_or_else(|| invalid("native completion has no page store"))?;
         proof.require_live()?;
-        Ok(())
+        after_durable(&journal)
     }
 }

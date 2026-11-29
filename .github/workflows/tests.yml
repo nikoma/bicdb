@@ -576,6 +576,8 @@ jobs:
       RUST_TEST_THREADS: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -586,6 +588,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/native-cli-evidence"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/tests.yml
+          git rev-parse HEAD^ > "$RUNNER_TEMP/native-cli-evidence/product-source.txt"
           git rev-parse HEAD > "$RUNNER_TEMP/native-cli-evidence/source-revision.txt"
           git show --no-patch --format=fuller HEAD > "$RUNNER_TEMP/native-cli-evidence/source-commit.txt"
           git archive --format=tar.gz --output="$RUNNER_TEMP/native-cli-evidence/tracked-source.tar.gz" HEAD
@@ -595,7 +599,7 @@ jobs:
             exit 2
           fi
           printf '%s\n' "$BICDB_CLI_TEST_TARGET" > "$RUNNER_TEMP/native-cli-evidence/cli-target.txt"
-          cargo test -p bicdb --test "$BICDB_CLI_TEST_TARGET" --locked -- --list \
+          python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/native-cli-evidence/build-pressure.jsonl" -- cargo test -p bicdb --test "$BICDB_CLI_TEST_TARGET" --locked -- --list \
             2>&1 | tee "$RUNNER_TEMP/native-cli-evidence/selected-tests.log"
           python3 - <<'PYCODE'
           import os, pathlib
@@ -618,7 +622,7 @@ jobs:
             mkdir -p "$BICDB_TEST_CLI_DB_EVIDENCE_ROOT"
           fi
           export BICDB_TEST_SOURCE_SHA="$GITHUB_SHA"
-          cargo test -p bicdb --test "$BICDB_CLI_TEST_TARGET" --locked -- --nocapture --test-threads=1 \
+          python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/native-cli-evidence/run-pressure.jsonl" -- cargo test -p bicdb --test "$BICDB_CLI_TEST_TARGET" --locked -- --nocapture --test-threads=1 \
             2>&1 | tee "$RUNNER_TEMP/native-cli-evidence/tests.log"
           python3 - <<'PYCODE'
           import os, pathlib, re

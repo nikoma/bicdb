@@ -381,6 +381,31 @@ pub(crate) fn eval_money_arithmetic(
             }
             SqlValue::Float(money_cents(&left)? as f64 / right as f64)
         }
+        BinaryOperator::Divide
+            if left_money
+                && matches!(right_type, Some("int2" | "int4" | "int8"))
+                && !oracle::simple_case::enabled() =>
+        {
+            let divisor = match right {
+                SqlValue::Int(value) => value,
+                value => value.to_cell().parse::<i64>().map_err(|_| {
+                    SqlError::InvalidTextRepresentation("invalid money scalar".into())
+                })?,
+            };
+            if divisor == 0 {
+                return Err(division_by_zero());
+            }
+            // PostgreSQL's integer overloads divide cents and truncate toward zero.
+            let cents = money_cents(&left)?.checked_div(divisor).ok_or_else(|| {
+                SqlError::coded(
+                    "22P01",
+                    "floating-point exception",
+                    Some("An invalid floating-point operation was signaled. This probably means an out-of-range result or an invalid operation, such as division by zero.".into()),
+                    None,
+                )
+            })?;
+            SqlValue::String(crate::pg_money_text_from_cents(cents))
+        }
         BinaryOperator::Divide if left_money && right_type.is_some_and(is_money_scalar_pg_type) => {
             eval_money_scaled(&left, &right, op)?
         }

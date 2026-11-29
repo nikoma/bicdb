@@ -750,9 +750,12 @@ pub(crate) fn array_set_slice_nd(
 
 /// `j[k1][k2] = v` on jsonb: `jsonb_set(j, ARRAY[k1, k2], v, true)`, with a
 /// NULL target starting from an empty object as PostgreSQL does.
-fn eval_jsonb_subscript_assign(args: &[SqlValue]) -> Result<SqlValue> {
-    let keys = nullable_array_values(&args[1], "jsonb subscript")?.unwrap_or_default();
-    let mut target = match &args[0] {
+pub(crate) fn eval_jsonb_subscript_assign(
+    target: &SqlValue,
+    keys: &[SqlValue],
+    value: &SqlValue,
+) -> Result<SqlValue> {
+    let mut target = match target {
         SqlValue::Null => JsonValue::Object(Default::default()),
         SqlValue::Json(json) => (**json).clone(),
         SqlValue::JsonText(text) => text.parsed().clone(),
@@ -760,7 +763,7 @@ fn eval_jsonb_subscript_assign(args: &[SqlValue]) -> Result<SqlValue> {
             SqlError::InvalidSql("jsonb subscript assignment requires jsonb".to_string())
         })?,
     };
-    let value = match &args[4] {
+    let value = match value {
         SqlValue::Null => JsonValue::Null,
         SqlValue::Json(json) => (**json).clone(),
         SqlValue::JsonText(text) => text.parsed().clone(),
@@ -797,10 +800,10 @@ fn eval_jsonb_subscript_assign(args: &[SqlValue]) -> Result<SqlValue> {
                         None,
                     ));
                 }
-                let index = index as usize;
-                while items.len() <= index {
-                    items.push(JsonValue::Null);
+                if index >= len {
+                    items.resize(checked_array_expansion_span(0, index)?, JsonValue::Null);
                 }
+                let index = index as usize;
                 if last {
                     items[index] = value.clone();
                     return Ok(SqlValue::Json(target.into()));
@@ -833,7 +836,8 @@ pub(crate) fn eval_array_assign(args: &[SqlValue]) -> Result<SqlValue> {
             )
         })
     {
-        return eval_jsonb_subscript_assign(args);
+        let keys = nullable_array_values(&args[1], "jsonb subscript")?.unwrap_or_default();
+        return eval_jsonb_subscript_assign(&args[0], &keys, &args[4]);
     }
     // An untyped array literal on the right of a slice assignment.
     let args = &match &args[4] {

@@ -55,6 +55,27 @@ pub(crate) fn list_rules(db: &BicDb) -> Result<Arc<Vec<RuleSchema>>> {
     Ok(list)
 }
 
+fn insert_indirection_rule_error() -> SqlError {
+    SqlError::Unsupported(
+        "INSERT indirection on a relation with INSERT rules is unsupported".into(),
+    )
+}
+
+pub(crate) fn check_insert_indirection_rules<'a>(
+    db: &BicDb,
+    targets: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let rules = list_rules(db)?;
+    if targets.into_iter().any(|table| {
+        rules
+            .iter()
+            .any(|rule| rule.event == "insert" && rule.table == table)
+    }) {
+        return Err(insert_indirection_rule_error());
+    }
+    Ok(())
+}
+
 pub(crate) fn is_rule_command(sql: &str) -> Result<bool> {
     Ok(parse_create(sql, None)?.is_some()
         || strip_prefix_ci(trim_sql_statement(sql), "DROP RULE ").is_some())
@@ -371,6 +392,13 @@ impl SqlSession<'_> {
             .collect();
         if matching.is_empty() {
             return Ok(None);
+        }
+        // Rule NEW bindings currently expect complete values by column name.
+        // A partial target must not be read as a default or evaluated twice.
+        if matches!(statement, Statement::Insert(insert)
+            if crate::session::insert_targets::has_insert_indirection(insert))
+        {
+            return Err(insert_indirection_rule_error());
         }
         // PostgreSQL applies a relation's rules in name order.
         matching.sort_by(|left, right| left.name.cmp(&right.name));

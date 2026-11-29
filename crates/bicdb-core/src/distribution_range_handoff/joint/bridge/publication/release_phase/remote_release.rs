@@ -539,6 +539,63 @@ impl NativeJointMemberRelease {
         request.check()?;
         Ok(facts)
     }
+    fn observe_release_window(
+        &self,
+        client: &TcpClusterRelocationTransport,
+        metadata_leader: &ClusterNodeId,
+        collector: &crate::distribution_consensus::HostMetadataReadObservation,
+        collector_business: Uuid,
+        phase: &crate::CancellationToken,
+    ) -> Result<(
+        ActualServiceNativeJointReleaseEvidence,
+        RemotePreparationWindow,
+        crate::CancellationToken,
+    )> {
+        let business = Uuid::now_v7();
+        let host = client.acquire_host_metadata_observation(
+            metadata_leader,
+            business,
+            observation_budget(phase)?,
+            phase,
+        )?;
+        // The local evidence retains the same metadata deadline as `host`.
+        // Collect the other members while this member validates its own
+        // durable activation. All observations must remain live before any
+        // custody ends or the post-all-member observation starts.
+        let window_phase = phase.child_with_deadline(host.deadline());
+        window_phase.check()?;
+        let collect = || {
+            RemotePreparationWindow::collect(
+                NativeJointBridgePhaseKindV1::Release,
+                self.data(),
+                client,
+                collector,
+                collector_business,
+                &window_phase,
+            )
+        };
+        let (local, window) = std::thread::scope(|scope| -> Result<_> {
+            let worker = std::thread::Builder::new()
+                .name("joint-release-remote-phase".into())
+                .spawn_scoped(scope, collect);
+            let local = self.observe(host, business, phase).and_then(|local| {
+                self.facts_of(&local)?;
+                Ok(local)
+            });
+            let window = match worker {
+                Ok(worker) => worker
+                    .join()
+                    .unwrap_or_else(|_| Err(invalid("the release remote phase worker panicked"))),
+                Err(_) => return Ok((local?, collect()?)),
+            };
+            Ok((local?, window?))
+        })?;
+        window_phase.check()?;
+        local.require_live()?;
+        window.require_live()?;
+        Ok((local, window, window_phase))
+    }
+
     /// This member's own proof that EVERY NEW member is durably open, for
     /// retiring its own obsolete OLD custody: own fresh release observation
     /// plus one authenticated RELEASE frame from every other NEW member.
@@ -554,14 +611,9 @@ impl NativeJointMemberRelease {
         request.check()?;
         self.require_actor(client)?;
         let phase = request.child_with_deadline(Instant::now() + REMOTE_PHASE_BUDGET);
-        let local_phase = self.acquire_and_observe(client, metadata_leader, &phase)?;
-        self.facts_of(&local_phase)?;
-        let phase = phase.child_with_deadline(local_phase.committed().deadline());
-        phase.check()?;
-        let window = RemotePreparationWindow::collect(
-            NativeJointBridgePhaseKindV1::Release,
-            self.data(),
+        let (local_phase, window, phase) = self.observe_release_window(
             client,
+            metadata_leader,
             collector,
             collector_business,
             &phase,
@@ -597,18 +649,11 @@ impl NativeJointMemberRelease {
         let request = self.bound(parent);
         request.check()?;
         self.require_actor(client)?;
-        let data = self.data();
         let phase = request.child_with_deadline(Instant::now() + REMOTE_PHASE_BUDGET);
-        // (1) Own pre-quorum RELEASE observation.
-        let local_phase = self.acquire_and_observe(client, metadata_leader, &phase)?;
-        self.facts_of(&local_phase)?;
-        let phase = phase.child_with_deadline(local_phase.committed().deadline());
-        phase.check()?;
-        // (2) Every other NEW member's own durable activation, under its lock.
-        let window = RemotePreparationWindow::collect(
-            NativeJointBridgePhaseKindV1::Release,
-            data,
+        // (1–2) Own observation and every other NEW member's durable activation.
+        let (local_phase, window, phase) = self.observe_release_window(
             client,
+            metadata_leader,
             collector,
             collector_business,
             &phase,

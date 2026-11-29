@@ -3576,16 +3576,28 @@ pub(crate) fn describe_message(
     state: &mut ConnectionState,
 ) -> Result<()> {
     extended_transaction::start_preparation(server, state)?;
-    let describe_explain = |sql: &str| {
-        if bicdb_sql::oracle::is_oracle_profile(&server.config.sql_profile) {
-            return Ok(None);
-        }
-        bicdb_sql::describe_postgres_explain(sql)
-    };
     let _prepared_catalog = PreparedStatementCatalogScope::enter(&state.prepared_catalog);
     let mut catalog_owner = connection_catalog_read_access(server, state)?;
     let temp_schema =
         bicdb_sql::temp_schema_for_backend(i32::try_from(state.connection_id).unwrap_or(i32::MAX));
+    let describe_utility = |sql: &str, state: &ConnectionState| -> Result<Option<SqlResult>> {
+        if bicdb_sql::oracle::is_oracle_profile(&server.config.sql_profile) {
+            return Ok(None);
+        }
+        if bicdb_sql::leading_sql_keyword(sql).is_some_and(|word| word.eq_ignore_ascii_case("call"))
+        {
+            let db = server.read_db_for_transaction_progress()?;
+            let session = with_connection_guc_state(
+                sql_session_shared_for_server(server, &db),
+                server,
+                state,
+            );
+            return session
+                .describe_postgres_call(sql, Some(&temp_schema))
+                .map_err(Into::into);
+        }
+        bicdb_sql::describe_postgres_explain(sql).map_err(Into::into)
+    };
     let mut idx = 0;
     let target = *payload
         .get(idx)
@@ -3618,7 +3630,7 @@ pub(crate) fn describe_message(
                     None,
                     Some(&mut state.catalog_cache),
                 )?;
-            } else if let Some(result) = describe_explain(&statement.sql)? {
+            } else if let Some(result) = describe_utility(&statement.sql, state)? {
                 describe_result(
                     stream,
                     server,
@@ -3756,7 +3768,7 @@ pub(crate) fn describe_message(
                 || is_mutation_without_returning(&portal_sql)
             {
                 no_data(stream)?;
-            } else if let Some(result) = describe_explain(&portal_sql)? {
+            } else if let Some(result) = describe_utility(&portal_sql, state)? {
                 describe_result(
                     stream,
                     server,

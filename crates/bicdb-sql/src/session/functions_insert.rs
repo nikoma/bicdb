@@ -515,10 +515,48 @@ impl<'db> SqlSession<'db> {
         Ok(Some(SqlResult::command("CREATE PROCEDURE")))
     }
 
-    pub(crate) fn execute_call(&mut self, function: &Function) -> Result<SqlResult> {
-        if let Some(result) = self.execute_output_call(function)? {
-            return Ok(result);
+    /// Resolve CALL's output columns without evaluating any argument or
+    /// executing the procedure. A void CALL has no row description.
+    pub fn describe_postgres_call(
+        &self,
+        sql: &str,
+        temp_schema: Option<&str>,
+    ) -> Result<Option<SqlResult>> {
+        if !leading_sql_keyword(sql).is_some_and(|word| word.eq_ignore_ascii_case("call")) {
+            return Ok(None);
         }
+        let statements = parse_statements(sql)?;
+        let [Statement::Call(function)] = statements.as_slice() else {
+            return Ok(None);
+        };
+        let _path =
+            crate::search_path::PathScope::enter(crate::search_path::binding_path_with_temp(
+                self.db_ref(),
+                &self.session_gucs,
+                temp_schema,
+            )?);
+        let (_, routine) = self.resolve_called_procedure(function)?;
+        procedure_actual_arguments(function, &routine.ir.params, true)?;
+        let (columns, types) = routine
+            .ir
+            .params
+            .iter()
+            .filter(|param| matches!(param.mode, RoutineArgMode::Out | RoutineArgMode::InOut))
+            .map(|param| {
+                let name = param
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("arg{}", param.index + 1));
+                (
+                    normalize_object_name(&name),
+                    param.type_schema.as_ref().map(|ty| ty.pg_type.clone()),
+                )
+            })
+            .unzip();
+        Ok(Some(SqlResult::empty(columns).with_column_types(types)))
+    }
+
+    fn resolve_called_procedure(&self, function: &Function) -> Result<(String, CachedRoutine)> {
         let name = object_name(&function.name)?.to_ascii_lowercase();
         let routine = resolve_routine_cached(self.db_ref(), RoutineKind::Procedure, &name)?
             .ok_or_else(|| SqlError::InvalidSql(format!("procedure \"{name}\" does not exist")))?;
@@ -532,6 +570,14 @@ impl<'db> SqlSession<'db> {
             ));
         }
         self.ensure_routine_execute_privilege(&name)?;
+        Ok((name, routine))
+    }
+
+    pub(crate) fn execute_call(&mut self, function: &Function) -> Result<SqlResult> {
+        if let Some(result) = self.execute_output_call(function)? {
+            return Ok(result);
+        }
+        let (name, routine) = self.resolve_called_procedure(function)?;
         // Evaluate the arguments in place: `function_args` deep-clones every
         // argument expression (TPC-C's NEW_ORDER call carries eleven, one a
         // nested cast) only for them to be evaluated once and dropped.

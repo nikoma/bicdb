@@ -99,15 +99,37 @@ pub(crate) fn export_snapshot(
     Ok(SqlValue::String(id))
 }
 
+fn snapshot_requires_fixed_isolation() -> SqlError {
+    SqlError::Unsupported(
+        "a snapshot-importing transaction must have isolation level SERIALIZABLE or REPEATABLE READ".into(),
+    )
+}
+
 impl SqlSession<'_> {
     /// `SET TRANSACTION SNAPSHOT 'id'`.
     pub(crate) fn set_transaction_snapshot(&mut self, id: &str) -> Result<()> {
-        let instance = self.db_ref().instance_id();
-        let Some(tx) = self.tx.as_ref() else {
-            return Err(SqlError::InvalidTransactionState {
-                message: "SET TRANSACTION SNAPSHOT can only be used in transaction blocks".into(),
+        if self.tx.is_none() {
+            let isolation = self.default_transaction_isolation()?;
+            if !matches!(isolation, "repeatable read" | "serializable") {
+                return Err(snapshot_requires_fixed_isolation());
+            }
+            return self.with_statement_transaction(|session| {
+                session.adopt_transaction_snapshot(id, isolation == "serializable")
             });
-        };
+        }
+        let serializable = self
+            .session_gucs
+            .get("transaction_isolation")
+            .is_some_and(|level| level == "serializable");
+        self.adopt_transaction_snapshot(id, serializable)
+    }
+
+    fn adopt_transaction_snapshot(&mut self, id: &str, serializable: bool) -> Result<()> {
+        let instance = self.db_ref().instance_id();
+        let tx = self
+            .tx
+            .as_ref()
+            .expect("snapshot import has an owning transaction");
         if tx.statement_snapshot_acquired()
             || tx.write_len() != 0
             || tx.lock_len() != 0
@@ -116,19 +138,13 @@ impl SqlSession<'_> {
             return Err(snapshot_already_acquired());
         }
         if tx.isolation() != TransactionIsolation::RepeatableRead {
-            return Err(SqlError::Unsupported(
-                "a snapshot-importing transaction must have isolation level SERIALIZABLE or REPEATABLE READ".into(),
-            ));
+            return Err(snapshot_requires_fixed_isolation());
         }
-        if self
+        let read_only = self.transaction_read_only();
+        let deferrable = self
             .session_gucs
-            .get("transaction_isolation")
-            .is_some_and(|level| level == "serializable")
-        {
-            return Err(SqlError::Unsupported(
-                "SERIALIZABLE snapshot import is not supported".into(),
-            ));
-        }
+            .get("transaction_deferrable")
+            .is_some_and(|value| value == "on");
         if !well_formed(id) {
             return Err(invalid_identifier(id));
         }
@@ -142,13 +158,19 @@ impl SqlSession<'_> {
             })
             .ok_or_else(|| missing_snapshot(id))?;
         let tx = self.tx.as_mut().expect("checked above");
-        tx.adopt_read_snapshot(&entry).map_err(|error| match error {
+        let adopted = if serializable {
+            tx.adopt_postgres_serializable_snapshot(&entry, read_only, deferrable)
+        } else {
+            tx.adopt_read_snapshot(&entry)
+        };
+        adopted.map_err(|error| match error {
             BicDbError::TransactionConflict(message)
                 if message.contains("before transaction access") =>
             {
                 snapshot_already_acquired()
             }
             BicDbError::TransactionConflict(_) => missing_snapshot(id),
+            BicDbError::Unsupported(message) => SqlError::Unsupported(message),
             other => other.into(),
         })
     }

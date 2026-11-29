@@ -1801,6 +1801,56 @@ fn insert_indirection_binds_select_and_cte_sources_once() {
 }
 
 #[test]
+fn insert_indirection_rejects_select_width_without_running_the_source() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = open(root.path());
+    let mut session = SqlSession::new(&mut db);
+    exec(
+        &mut session,
+        "CREATE TABLE width_targets (a bigint[]);
+         CREATE SEQUENCE width_seq START WITH 42;",
+    );
+    for sql in [
+        "INSERT INTO width_targets (a[1]) SELECT nextval('width_seq'), 1",
+        "INSERT INTO width_targets (a[1], a[2]) SELECT nextval('width_seq')",
+        "INSERT INTO width_targets (a[1])
+         SELECT * FROM (SELECT nextval('width_seq') AS n, 1 AS extra) src",
+        "WITH src AS (SELECT nextval('width_seq') AS n)
+         INSERT INTO width_targets (a[1]) SELECT n, 1 FROM src",
+    ] {
+        assert_eq!(sqlstate(&mut session, sql), "42601", "{sql}");
+        assert_eq!(
+            session
+                .execute("SELECT last_value, is_called FROM width_seq")
+                .unwrap()
+                .rows,
+            [[SqlValue::Int(42), SqlValue::Bool(false)]],
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        rows(&mut session, "SELECT count(*) FROM width_targets"),
+        ["0"]
+    );
+}
+
+#[test]
+fn insert_indirection_keeps_existing_shallow_values_slices() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = open(root.path());
+    let mut session = SqlSession::new(&mut db);
+    exec(
+        &mut session,
+        "CREATE TABLE slice_targets (id int, a int[]);
+         INSERT INTO slice_targets (id, a[2], a[2:3]) VALUES (1, 4, ARRAY[7,8]);",
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT id, a::text FROM slice_targets"),
+        ["1|[2:3]={7,8}"]
+    );
+}
+
+#[test]
 fn insert_indirection_validates_root_and_nested_domains_at_their_boundaries() {
     let root = tempfile::tempdir().unwrap();
     let mut db = open(root.path());

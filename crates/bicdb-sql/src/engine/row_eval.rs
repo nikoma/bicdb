@@ -2100,7 +2100,7 @@ impl<'db> SqlEngine<'db> {
             return Ok(value);
         }
         if let Some(value) =
-            eval_privilege_function_value(self.db_ref(), &name, &args, &self.session_gucs)?
+            eval_privilege_function_value(self.db_ref(), self.tx, &name, &args, &self.session_gucs)?
         {
             return Ok(value);
         }
@@ -3878,7 +3878,7 @@ impl<'db> SqlEngine<'db> {
             return Ok(value);
         }
         if let Some(value) =
-            eval_privilege_function_value(self.db_ref(), &name, &args, &self.session_gucs)?
+            eval_privilege_function_value(self.db_ref(), self.tx, &name, &args, &self.session_gucs)?
         {
             return Ok(value);
         }
@@ -4091,6 +4091,9 @@ impl<'db> SqlEngine<'db> {
         ) {
             return self.eval_runtime_transaction_id(bare_name, args);
         }
+        if bare_name == "pg_terminate_backend" {
+            return self.terminate_backend_value(args).map(Some);
+        }
         let Some(runtime) = &self.runtime else {
             return Ok(None);
         };
@@ -4104,6 +4107,97 @@ impl<'db> SqlEngine<'db> {
             return Ok(Some(SqlValue::Int(i64::from(runtime.backend_pid()))));
         }
         runtime.execute_advisory_lock(bare_name, args, &self.cancellation)
+    }
+
+    fn terminate_backend_value(&self, args: &[SqlValue]) -> Result<SqlValue> {
+        let [pid, timeout @ ..] = args else {
+            return Err(SqlError::undefined_function(
+                "function pg_terminate_backend() does not exist",
+            ));
+        };
+        if timeout.len() > 1 {
+            return Err(SqlError::undefined_function(
+                "pg_terminate_backend expects a PID and an optional timeout",
+            ));
+        }
+        if args.iter().any(|arg| matches!(arg, SqlValue::Null)) {
+            return Ok(SqlValue::Null);
+        }
+        let SqlValue::Int(pid) = pid else {
+            return Err(SqlError::undefined_function(
+                "pg_terminate_backend expects an integer PID",
+            ));
+        };
+        let pid = i32::try_from(*pid)
+            .map_err(|_| SqlError::data_exception_public("22003", "integer out of range", None))?;
+        if let Some(timeout) = timeout.first() {
+            match timeout {
+                SqlValue::Int(0) => {}
+                SqlValue::Int(timeout) if *timeout < 0 => {
+                    return Err(SqlError::data_exception_public(
+                        "22003",
+                        "\"timeout\" must not be negative",
+                        None,
+                    ));
+                }
+                SqlValue::Int(_) => {
+                    return Err(SqlError::Unsupported(
+                        "pg_terminate_backend supports immediate termination only".into(),
+                    ));
+                }
+                _ => {
+                    return Err(SqlError::undefined_function(
+                        "pg_terminate_backend expects an integer timeout",
+                    ))
+                }
+            }
+        }
+        let Some(runtime) = &self.runtime else {
+            return Err(SqlError::Unsupported(
+                "pg_terminate_backend requires a live server session".into(),
+            ));
+        };
+        let db = self.db_ref();
+        let caller = current_user_from_gucs(&self.session_gucs);
+        let superuser = pg_role_is_superuser(db, &caller)?;
+        let terminated = runtime.terminate_backend(pid, &mut |target, cross_database| {
+            if cross_database && caller != BOOTSTRAP_ROLE_NAME {
+                return Err(SqlError::coded(
+                    "42501",
+                    "permission denied to terminate process",
+                    Some("Cross-database termination requires the bootstrap SQL role.".into()),
+                    None,
+                ));
+            }
+            if superuser {
+                return Ok(());
+            }
+            let detail = if pg_role_is_superuser(db, target)?
+                || (!is_predefined_role(target) && load_role_schema(db, target)?.is_none())
+            {
+                "Only roles with the SUPERUSER attribute may terminate processes of roles with the SUPERUSER attribute."
+            } else {
+                let roles = role_privilege_closure(db, &caller)?;
+                if roles.contains(&normalize_role_name(target)) || roles.contains("pg_signal_backend") {
+                    return Ok(());
+                }
+                "Only roles with privileges of the role whose process is being terminated or with privileges of the \"pg_signal_backend\" role may terminate this process."
+            };
+            Err(SqlError::coded(
+                "42501",
+                "permission denied to terminate process",
+                Some(detail.into()),
+                None,
+            ))
+        })?;
+        if !terminated {
+            crate::statement_context::report_notice(
+                Some("WARNING"),
+                "01000",
+                format!("PID {pid} is not a PostgreSQL backend process"),
+            );
+        }
+        Ok(SqlValue::Bool(terminated))
     }
 
     pub(crate) fn infer_sql_row_expr_type(&self, row: &SqlRow, expr: &Expr) -> Option<String> {
@@ -4651,6 +4745,7 @@ fn function_is_volatile(name: &str) -> bool {
             | "uuidv7"
             | "set_config"
             | "pg_notify"
+            | "pg_terminate_backend"
             | "txid_current"
             | "pg_current_xact_id"
     ) || bare.starts_with("pg_sleep")

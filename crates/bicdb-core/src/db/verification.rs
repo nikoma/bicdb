@@ -46,8 +46,7 @@ impl BicDb {
                     .as_ref()
                     .ok_or_else(|| replication_error("lazy collection has no page store"))?;
                 let snapshot = tx
-                    .paged_snapshot
-                    .as_ref()
+                    .paged_read_snapshot()
                     .ok_or_else(|| replication_error("verification did not pin page storage"))?;
                 for record in paged.scan(snapshot, &collection.name)? {
                     visit(&record?)?;

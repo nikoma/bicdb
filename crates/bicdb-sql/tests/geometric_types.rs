@@ -1,3 +1,6 @@
+mod geometric_support;
+use geometric_support::GeometryDisplay;
+
 use bicdb_core::BicDb;
 use bicdb_sql::{SqlSession, SqlValue};
 
@@ -44,7 +47,8 @@ fn postgres_geometric_types_are_canonical_typed_and_durable() {
                      FROM geometric_values WHERE id = 'shapes'",
                 )
                 .unwrap()
-                .rows,
+                .rows
+                .with_geometry_display(),
             vec![vec![
                 SqlValue::String("{1,-1,1}".to_string()),
                 SqlValue::String("[(1,2),(3,4)]".to_string()),
@@ -65,7 +69,8 @@ fn postgres_geometric_types_are_canonical_typed_and_durable() {
                             '<(NaN,Infinity),NaN>'::circle",
                 )
                 .unwrap()
-                .rows,
+                .rows
+                .with_geometry_display(),
             vec![vec![
                 SqlValue::String("{NaN,Infinity,-0}".to_string()),
                 SqlValue::String("[(NaN,Infinity),(-Infinity,-0)]".to_string()),
@@ -120,7 +125,8 @@ fn postgres_geometric_types_are_canonical_typed_and_durable() {
                  FROM geometric_values WHERE id = 'shapes'",
             )
             .unwrap()
-            .rows[0],
+            .rows
+            .with_geometry_display()[0],
         vec![
             SqlValue::String("{1,-1,1}".to_string()),
             SqlValue::String("[(1,2),(3,4)]".to_string()),

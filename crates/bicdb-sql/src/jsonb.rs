@@ -1912,6 +1912,7 @@ pub(crate) fn sql_value_to_json(value: &SqlValue) -> JsonValue {
         SqlValue::JsonText(value) => value.parsed().clone(),
         SqlValue::Json(value) => (**value).clone(),
         SqlValue::Geometry(value) => JsonValue::String(value.to_wkt()),
+        SqlValue::PgGeometric(value) => JsonValue::String(value.to_postgres_text()),
         SqlValue::Composite(value) => JsonValue::Object(
             value
                 .fields

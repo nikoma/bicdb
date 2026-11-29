@@ -428,7 +428,15 @@ pub(crate) fn raw_routine_language(sql: &str) -> Result<Option<Ident>> {
     };
     Parser::new(&PostgreSqlDialect {})
         .try_with_sql(&sql[language_idx + "LANGUAGE".len()..])
-        .and_then(|mut parser| parser.parse_identifier())
+        .and_then(|mut parser| match parser.peek_token().token {
+            // Like an ordinary quoted language string, these spellings keep
+            // the decoded value's case. Only unquoted words fold later.
+            Token::EscapedStringLiteral(value) | Token::UnicodeStringLiteral(value) => {
+                Ok(Ident::with_quote('\'', value))
+            }
+            Token::DollarQuotedString(literal) => Ok(Ident::with_quote('\'', literal.value)),
+            _ => parser.parse_identifier(),
+        })
         .map(Some)
         .map_err(|error| SqlError::InvalidSql(error.to_string()))
 }
@@ -1297,7 +1305,10 @@ pub(crate) fn eval_virtual_value(
             if let Some(value) = eval_fts_function_value(&name, &args, Some(&arg_types))? {
                 return Ok(value);
             }
-            if matches!(name.as_str(), "concat" | "pg_catalog.concat") {
+            if matches!(
+                name.as_str(),
+                "concat" | "pg_catalog.concat" | "pg_size_pretty" | "pg_catalog.pg_size_pretty"
+            ) {
                 if let Some(value) =
                     eval_compatibility_function_value(&name, &args, Some(&arg_types))?
                 {
@@ -1531,6 +1542,10 @@ pub(crate) fn execute_builtin_function_with_engine(
             | "pg_last_wal_replay_lsn"
             | "pg_wal_lsn_diff"
             | "pg_database_size"
+            | "pg_relation_size"
+            | "pg_table_size"
+            | "pg_total_relation_size"
+            | "pg_indexes_size"
     ) {
         let Some(db) = db else {
             return Err(SqlError::Unsupported(format!(
@@ -1539,37 +1554,51 @@ pub(crate) fn execute_builtin_function_with_engine(
         };
         let args = function_args(function)
             .iter()
-            .map(|arg| match arg {
-                Expr::Function(nested) => {
-                    let nested_name = object_name(&nested.name)?.to_ascii_lowercase();
-                    let nested_bare = nested_name
-                        .strip_prefix("pg_catalog.")
-                        .unwrap_or(&nested_name);
-                    if matches!(
-                        nested_bare,
-                        "pg_current_wal_lsn"
-                            | "pg_current_wal_insert_lsn"
-                            | "pg_current_wal_flush_lsn"
-                            | "pg_last_wal_receive_lsn"
-                            | "pg_last_wal_replay_lsn"
-                    ) {
-                        return eval_db_catalog_function_value_with_engine(
-                            db,
-                            nested_bare,
-                            &[],
-                            tx.map(Transaction::visibility_watermark),
-                            session_gucs,
-                            query_engine,
-                        )?
-                        .ok_or_else(|| {
-                            SqlError::Unsupported(format!(
-                                "function {nested_bare} is not supported"
-                            ))
-                        });
+            .map(|arg| {
+                if matches!(
+                    bare_name,
+                    "pg_relation_size"
+                        | "pg_table_size"
+                        | "pg_total_relation_size"
+                        | "pg_indexes_size"
+                        | "pg_database_size"
+                ) {
+                    if let Some(engine) = query_engine {
+                        return engine.eval_select_constant_expr(arg);
                     }
-                    eval_constant_expr(arg)
                 }
-                _ => eval_constant_expr(arg),
+                match arg {
+                    Expr::Function(nested) => {
+                        let nested_name = object_name(&nested.name)?.to_ascii_lowercase();
+                        let nested_bare = nested_name
+                            .strip_prefix("pg_catalog.")
+                            .unwrap_or(&nested_name);
+                        if matches!(
+                            nested_bare,
+                            "pg_current_wal_lsn"
+                                | "pg_current_wal_insert_lsn"
+                                | "pg_current_wal_flush_lsn"
+                                | "pg_last_wal_receive_lsn"
+                                | "pg_last_wal_replay_lsn"
+                        ) {
+                            return eval_db_catalog_function_value_with_engine(
+                                db,
+                                nested_bare,
+                                &[],
+                                tx.map(Transaction::visibility_watermark),
+                                session_gucs,
+                                query_engine,
+                            )?
+                            .ok_or_else(|| {
+                                SqlError::Unsupported(format!(
+                                    "function {nested_bare} is not supported"
+                                ))
+                            });
+                        }
+                        eval_constant_expr(arg)
+                    }
+                    _ => eval_constant_expr(arg),
+                }
             })
             .collect::<Result<Vec<_>>>()?;
         let value = eval_db_catalog_function_value_with_engine(
@@ -1878,8 +1907,17 @@ pub(crate) fn execute_builtin_function_with_engine(
             }
             // Scalar functions shared with the row evaluator (bytea overloads first, then
             // strpos/lpad/floor/...); CEIL/FLOOR syntax is normalized into these calls.
-            if let Some(value) = eval_compatibility_function_value(other, &args, Some(&arg_types))?
-            {
+            let compatibility = if matches!(other, "pg_size_pretty" | "pg_catalog.pg_size_pretty") {
+                Some(crate::pg_float_text_functions::pg_size_pretty(
+                    db,
+                    other,
+                    &args,
+                    Some(&arg_types),
+                )?)
+            } else {
+                eval_compatibility_function_value(other, &args, Some(&arg_types))?
+            };
+            if let Some(value) = compatibility {
                 return Ok(SqlResult::new(
                     vec![name.replace("pg_catalog.", "")],
                     vec![vec![value]],
@@ -3443,8 +3481,17 @@ pub(crate) fn array_projection_field(index_name: &str) -> String {
     format!("$bicdb_array_{index_name}")
 }
 
+// Projections using the original prefix may contain coordinates rounded
+// before the scalar reached storage. Only this prefix can supply candidates
+// for predicates that read canonical coordinates.
+pub(crate) const EXACT_GEOMETRIC_PROJECTION_PREFIX: &str = "$bicdb_geometric-v2_";
+
 pub(crate) fn geometric_projection_field(index_name: &str, position: usize) -> String {
-    format!("$bicdb_geometric_{index_name}_{position}")
+    format!("{EXACT_GEOMETRIC_PROJECTION_PREFIX}{index_name}_{position}")
+}
+
+pub(crate) fn is_geometric_projection_field(name: &str) -> bool {
+    name.starts_with("$bicdb_geometric_") || name.starts_with(EXACT_GEOMETRIC_PROJECTION_PREFIX)
 }
 
 pub(crate) fn geometric_internal_index_name(index_name: &str, position: usize) -> String {
@@ -3875,10 +3922,11 @@ pub(crate) fn estimate_generate_series_rows(args: &TableFunctionArgs) -> Result<
         .iter()
         .map(|arg| projected_expr_pg_type(arg, None))
         .collect::<Vec<_>>();
+    validate_zoned_generate_series_types(&types)?;
     match GenerateSeriesKind::resolve(&types, values.first().unwrap_or(&SqlValue::Null)) {
         GenerateSeriesKind::Numeric => Ok(NumericSeries::new(&values)?.map_or(0, |s| s.rows)),
         kind @ (GenerateSeriesKind::Timestamp | GenerateSeriesKind::Timestamptz)
-            if values.len() == 3 =>
+            if matches!(values.len(), 3 | 4) =>
         {
             estimate_generate_series_timestamp_rows(kind, &values)
         }
@@ -3966,7 +4014,7 @@ impl GenerateSeriesKind {
                 .take(2)
                 .any(|pg_type| pg_type.as_deref() == Some(name))
         };
-        if declared("timestamptz") {
+        if bound_types.len() == 4 || declared("timestamptz") {
             return Self::Timestamptz;
         }
         if declared("timestamp") {
@@ -4003,6 +4051,37 @@ impl GenerateSeriesKind {
             Self::Timestamptz => Some("timestamptz"),
         }
     }
+}
+
+/// The fourth argument exists only on the timestamptz overload.
+pub(crate) fn validate_zoned_generate_series_types(types: &[Option<String>]) -> Result<()> {
+    let [start, stop, step, zone] = types else {
+        return Ok(());
+    };
+    let timestamp = |pg_type: &Option<String>| {
+        matches!(
+            pg_type.as_deref(),
+            None | Some("unknown" | "date" | "timestamp" | "timestamptz")
+        )
+    };
+    if timestamp(start)
+        && timestamp(stop)
+        && matches!(step.as_deref(), None | Some("unknown" | "interval"))
+        && matches!(
+            zone.as_deref(),
+            None | Some("unknown" | "text" | "varchar" | "bpchar" | "name" | "citext")
+        )
+    {
+        return Ok(());
+    }
+    let types = types
+        .iter()
+        .map(|kind| common_type_display(kind.as_deref().unwrap_or("unknown")))
+        .collect::<Vec<_>>();
+    Err(SqlError::undefined_function(format!(
+        "function generate_series({}) does not exist",
+        types.join(", ")
+    )))
 }
 
 struct NumericSeries {
@@ -4118,14 +4197,19 @@ fn generate_series_step(step: &SqlValue) -> Result<(PgInterval, i128)> {
             "invalid input syntax for type interval: \"{text}\""
         ))
     })?;
+    if !interval.is_finite() {
+        return Err(SqlError::invalid_parameter_value(
+            "step size cannot be infinite",
+        ));
+    }
     // Interval comparison as PostgreSQL does it: a month is 30 days, a day 24 hours.
     const MICROS_PER_DAY: i128 = 86_400_000_000;
     let span = i128::from(interval.months) * 30 * MICROS_PER_DAY
         + i128::from(interval.days) * MICROS_PER_DAY
         + i128::from(interval.micros);
     if span == 0 {
-        return Err(SqlError::InvalidSql(
-            "generate_series step size cannot equal zero".to_string(),
+        return Err(SqlError::invalid_parameter_value(
+            "step size cannot equal zero",
         ));
     }
     Ok((interval, span))
@@ -4145,6 +4229,9 @@ pub(crate) fn estimate_generate_series_timestamp_rows(
     let stop = generate_series_timestamp(kind, &values[1])?
         .finite_micros()
         .unwrap_or(0);
+    if values.len() == 4 {
+        timestamp_calendar_timezone(values.get(3))?;
+    }
     let (_, span) = generate_series_step(&values[2])?;
     let distance = i128::from(stop) - i128::from(start);
     if distance != 0 && (distance > 0) != (span > 0) {
@@ -4161,59 +4248,51 @@ pub(crate) fn generate_series_timestamp_values(
     values: &[SqlValue],
     mut check: impl FnMut(usize) -> Result<()>,
 ) -> Result<Vec<SqlValue>> {
-    let [start, stop, step] = values else {
+    let [start, stop, step, timezone @ ..] = values else {
+        return Err(SqlError::InvalidSql(
+            "generate_series expects start, stop, and interval".to_string(),
+        ));
+    };
+    if timezone.len() > usize::from(kind == GenerateSeriesKind::Timestamptz) {
         return Err(SqlError::InvalidSql(format!(
-            "generate_series expects 3 arguments for timestamps, got {}",
+            "invalid number of arguments to generate_series: {}",
             values.len()
         )));
-    };
-    if [start, stop, step]
-        .iter()
-        .any(|value| matches!(value, SqlValue::Null))
-    {
+    }
+    if values.iter().any(|value| matches!(value, SqlValue::Null)) {
         return Ok(Vec::new());
     }
-    let (_, span) = generate_series_step(step)?;
+    let timezone = timestamp_calendar_timezone(timezone.first())?;
+    let (step, span) = generate_series_step(step)?;
     let stop = generate_series_timestamp(kind, stop)?
         .finite_micros()
-        .unwrap_or(0);
-    let render = |timestamp: PgTimestamp| {
-        SqlValue::String(if kind == GenerateSeriesKind::Timestamptz {
-            render_timestamptz(timestamp)
-        } else {
-            timestamp.to_iso_text(false)
-        })
-    };
+        .expect("finite generate_series stop");
     let mut timestamp = generate_series_timestamp(kind, start)?;
-    let mut current = render(timestamp);
     let mut series = Vec::new();
     loop {
-        let micros = timestamp.finite_micros().unwrap_or(0);
+        let micros = timestamp
+            .finite_micros()
+            .expect("finite generate_series value");
         if (span > 0 && micros > stop) || (span < 0 && micros < stop) {
             return Ok(series);
         }
         check(series.len())?;
         let next = if kind == GenerateSeriesKind::Timestamptz {
-            eval_typed_timestamptz_arithmetic(
-                &current,
-                &BinaryOperator::Plus,
-                step,
-                Some("timestamptz"),
-                Some("interval"),
-            )?
+            shift_timestamptz_finite_interval(timestamp, step, &timezone)?
         } else {
-            eval_typed_timestamp_arithmetic(
-                &current,
-                &BinaryOperator::Plus,
-                step,
-                Some("timestamp"),
-                Some("interval"),
-            )?
-        }
-        .unwrap_or(SqlValue::Null);
-        series.push(current);
-        timestamp = generate_series_timestamp(kind, &next)?;
-        current = next;
+            timestamp
+                .checked_add_interval(step)
+                .map_err(|_| SqlError::data_exception("22008", "timestamp out of range", None))?
+        };
+        series.push(SqlValue::String(
+            if kind == GenerateSeriesKind::Timestamptz {
+                // Explicit stepping zone does not change the session display zone.
+                render_timestamptz(timestamp)
+            } else {
+                timestamp.to_iso_text(false)
+            },
+        ));
+        timestamp = next;
     }
 }
 
@@ -4470,7 +4549,85 @@ pub(crate) struct RawCreateIndexSchema {
     pub(crate) if_not_exists: bool,
 }
 
-pub(crate) fn parse_raw_create_index_on_only(sql: &str) -> Result<Option<RawCreateIndexSchema>> {
+pub(crate) fn concurrent_index_creation_error(in_transaction: bool) -> SqlError {
+    if in_transaction {
+        return SqlError::data_exception_public(
+            "25001",
+            "CREATE INDEX CONCURRENTLY cannot run inside a transaction block",
+            None,
+        );
+    }
+    SqlError::Unsupported(
+        "CREATE INDEX CONCURRENTLY is not supported yet: BicDB index builds \
+         currently serialize writes for the build's duration. Run CREATE INDEX \
+         (blocking) in a maintenance window, or track \
+         docs/create-index-concurrently-design.md for the non-blocking design."
+            .to_string(),
+    )
+}
+
+/// sqlparser has no `ONLY` field on CREATE INDEX. Locate the actual keyword
+/// so ordinary relation builds can use the same parsed statement as CREATE
+/// INDEX without ONLY, including all names, options, and quoted expressions.
+pub(crate) fn create_index_without_only(sql: &str) -> Option<String> {
+    use sqlparser::keywords::Keyword;
+
+    if !leading_sql_keyword(sql)?.eq_ignore_ascii_case("create")
+        || !sql
+            .as_bytes()
+            .windows(4)
+            .any(|word| word.eq_ignore_ascii_case(b"only"))
+    {
+        return None;
+    }
+    let tokens = crate::eval::rewrite_helpers::tokens_with_source(&PostgreSqlDialect {}, sql)?;
+    let mut keywords = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(position, (token, _))| match token {
+            Token::Whitespace(_) => None,
+            Token::Word(word) if word.quote_style.is_none() => Some((position, word.keyword)),
+            _ => Some((position, Keyword::NoKeyword)),
+        });
+    if keywords.next()?.1 != Keyword::CREATE {
+        return None;
+    }
+    let index = keywords.next()?.1;
+    let index = if index == Keyword::UNIQUE {
+        keywords.next()?.1
+    } else {
+        index
+    };
+    if index != Keyword::INDEX {
+        return None;
+    }
+    let (on_position, _) = keywords.find(|(_, keyword)| *keyword == Keyword::ON)?;
+    if tokens[..on_position]
+        .iter()
+        .any(|(token, _)| matches!(token, Token::SemiColon))
+    {
+        return None;
+    }
+    let (only_position, only) = keywords.next()?;
+    if only != Keyword::ONLY {
+        return None;
+    }
+    Some(
+        tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(position, (_, source))| (position != only_position).then_some(*source))
+            .collect(),
+    )
+}
+
+pub(crate) fn parse_raw_create_index_on_only(
+    sql: &str,
+    in_transaction: bool,
+) -> Result<Option<RawCreateIndexSchema>> {
+    if crate::session::has_concurrent_index_creation_prefix(sql) {
+        return Err(concurrent_index_creation_error(in_transaction));
+    }
     let mut rest = trim_sql_statement(sql);
     let Some(after_create) = strip_prefix_ci(rest, "CREATE ") else {
         return Ok(None);
@@ -4486,17 +4643,6 @@ pub(crate) fn parse_raw_create_index_on_only(sql: &str) -> Result<Option<RawCrea
         return Ok(None);
     };
     rest = after_index.trim_start();
-    if strip_prefix_ci(rest, "CONCURRENTLY ").is_some() {
-        // Same refusal as the parsed path: a silently-blocking "concurrent"
-        // build is a lie to the client. docs/create-index-concurrently-design.md.
-        return Err(SqlError::Unsupported(
-            "CREATE INDEX CONCURRENTLY is not supported yet: BicDB index builds \
-             currently serialize writes for the build's duration. Run CREATE INDEX \
-             (blocking) in a maintenance window, or track \
-             docs/create-index-concurrently-design.md for the non-blocking design."
-                .to_string(),
-        ));
-    }
     let if_not_exists = if let Some(after_if_not_exists) = strip_prefix_ci(rest, "IF NOT EXISTS ") {
         rest = after_if_not_exists.trim_start();
         true
@@ -6541,6 +6687,7 @@ pub(crate) fn index_value_from_sql(value: SqlValue) -> Result<IndexValue> {
             }
         },
         SqlValue::Geometry(value) => IndexValue::String(value.to_wkt()),
+        SqlValue::PgGeometric(value) => IndexValue::String(value.to_postgres_text()),
         SqlValue::Composite(value) => {
             return Err(SqlError::Unsupported(format!(
                 "composite type {} requires a typed composite index key",

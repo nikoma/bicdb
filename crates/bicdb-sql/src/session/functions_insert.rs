@@ -1203,7 +1203,13 @@ impl<'db> SqlSession<'db> {
             names.add_items(returning);
             self.require_select_on_names(&table, &names, &[])?;
         }
+        let has_indirection = super::insert_targets::has_insert_indirection(insert);
         if let Some(view) = load_view(self.db_ref(), &table)? {
+            if has_indirection {
+                return Err(SqlError::Unsupported(
+                    "INSERT indirection through a view is unsupported".into(),
+                ));
+            }
             let triggers = self.instead_of_triggers(&view.name, "insert")?;
             if !triggers.is_empty() {
                 return self.execute_instead_of_insert(insert, view, triggers, ctes);
@@ -1271,19 +1277,50 @@ impl<'db> SqlSession<'db> {
                 }
             }
         }
-        let mut columns = insert
-            .columns
-            .iter()
-            .map(object_name)
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .map(|name| name.rsplit('.').next().unwrap_or(&name).to_string())
-            .collect::<Vec<_>>();
+        let indirection = if has_indirection {
+            let schema = schema.as_deref().ok_or_else(|| {
+                SqlError::Unsupported("INSERT indirection requires a typed relation".into())
+            })?;
+            super::insert_targets::InsertTargets::bind(&table, schema, insert)?
+        } else {
+            None
+        };
+        let mut columns = if let Some(indirection) = &indirection {
+            indirection.columns.clone()
+        } else {
+            insert
+                .columns
+                .iter()
+                .map(object_name)
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .map(|name| name.rsplit('.').next().unwrap_or(&name).to_string())
+                .collect::<Vec<_>>()
+        };
         // Rows built through the insert template carry their cast values:
         // the local constraints are checked on those instead of decoding the
         // freshly encoded row, unless a BEFORE trigger may have changed it.
         let mut prechecked: Option<(Rc<InsertValuesTemplate>, Vec<Vec<Option<SqlValue>>>)> = None;
-        let mut records = if insert.source.is_none() {
+        let mut records = if let Some(indirection) = &indirection {
+            let source = insert.source.as_ref().ok_or_else(|| {
+                SqlError::InvalidSql("INSERT DEFAULT VALUES does not accept a column list".into())
+            })?;
+            let schema = schema.as_deref().expect("indirection requires a schema");
+            if insert_columns_need_grants {
+                self.require_column_privilege(&table, "INSERT", &columns)?;
+            }
+            if let Some(width) = self.insert_source_width(source, &ctes)? {
+                indirection.check_width(width)?;
+            }
+            validate_generated_always_insert(
+                self.db_ref(),
+                schema,
+                &indirection.source_columns(),
+                source,
+                overriding_system_value,
+            )?;
+            self.records_from_partial_insert_source(&table, schema, indirection, source, ctes)?
+        } else if insert.source.is_none() {
             if !columns.is_empty() {
                 return Err(SqlError::InvalidSql(
                     "INSERT DEFAULT VALUES does not accept a column list".to_string(),
@@ -1886,6 +1923,93 @@ impl<'db> SqlSession<'db> {
             schema,
             fields,
         )?])
+    }
+
+    fn records_from_partial_insert_source(
+        &mut self,
+        table: &str,
+        schema: &TableSchema,
+        indirection: &super::insert_targets::InsertTargets,
+        source: &Query,
+        ctes: BTreeMap<String, CteResult>,
+    ) -> Result<Vec<Record>> {
+        if let SetExpr::Values(values) = source.body.as_ref() {
+            for row in &values.rows {
+                for (target, expr) in indirection.targets.iter().zip(row.iter()) {
+                    if expr_is_default(expr) {
+                        target.check_default()?;
+                    }
+                }
+            }
+            if source.with.is_none() && ctes.is_empty() {
+                let mut records = Vec::with_capacity(values.rows.len());
+                for row in &values.rows {
+                    self.cancellation.check()?;
+                    indirection.check_width(row.len())?;
+                    let mut evaluated = Vec::with_capacity(row.len());
+                    for (target, expr) in indirection.targets.iter().zip(row.iter()) {
+                        let value = if expr_is_default(expr) {
+                            self.default_value_for_column(Some(schema), &target.value_type.name)?
+                                .unwrap_or(SqlValue::Null)
+                        } else {
+                            let value = self.eval_session_expr(expr)?;
+                            let source_type = (!is_string_literal_expr(expr))
+                                .then(|| projected_expr_pg_type(expr, None))
+                                .flatten();
+                            partial_xml_assignment(
+                                &target.value_type,
+                                source_type.as_deref(),
+                                value,
+                            )?
+                        };
+                        evaluated.push(value);
+                    }
+                    let projected = indirection.project(self, evaluated)?;
+                    records.extend(self.records_from_insert_result(
+                        table,
+                        Some(schema),
+                        &indirection.columns,
+                        vec![projected],
+                    )?);
+                }
+                return Ok(records);
+            }
+            if values
+                .rows
+                .iter()
+                .any(|row| row.iter().any(expr_is_default))
+            {
+                return Err(SqlError::Unsupported(
+                    "DEFAULT in INSERT VALUES with a common table expression is unsupported".into(),
+                ));
+            }
+        }
+        let result = if ctes.is_empty() {
+            self.execute_query(source)?
+        } else {
+            self.sql_engine_with_ctes(ctes).execute_query(source)?
+        };
+        indirection.check_width(result.columns.len())?;
+        let mut projected = Vec::with_capacity(result.rows.len());
+        for row in result.rows {
+            self.cancellation.check()?;
+            indirection.check_width(row.len())?;
+            let values = row
+                .into_iter()
+                .zip(&indirection.targets)
+                .enumerate()
+                .map(|(index, (value, target))| {
+                    let source_type = if select_output_is_unknown_literal(source, index) {
+                        None
+                    } else {
+                        result.column_types.get(index).and_then(Option::as_deref)
+                    };
+                    partial_xml_assignment(&target.value_type, source_type, value)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            projected.push(indirection.project(self, values)?);
+        }
+        self.records_from_insert_result(table, Some(schema), &indirection.columns, projected)
     }
 
     pub(crate) fn records_from_insert_source_with_ctes(
@@ -4657,7 +4781,19 @@ pub(super) fn implicit_insert_columns(
         .collect())
 }
 
-fn insert_width_error(message: &str) -> SqlError {
+fn partial_xml_assignment(
+    column: &ColumnSchema,
+    source: Option<&str>,
+    value: SqlValue,
+) -> Result<SqlValue> {
+    if column.pg_type == "xml" && crate::xml::xml_input_is_document() {
+        crate::xml::xml_assignment_value(column, source, value)
+    } else {
+        Ok(value)
+    }
+}
+
+pub(super) fn insert_width_error(message: &str) -> SqlError {
     SqlError::RaisedException {
         sqlstate: "42601".to_string(),
         message: message.to_string(),

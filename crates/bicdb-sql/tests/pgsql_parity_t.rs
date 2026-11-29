@@ -1727,3 +1727,119 @@ fn aliased_conflict_targets_are_hidden_before_arbitration() {
                  ON CONFLICT(id) DO NOTHING RETURNING excluded.value";
     assert_eq!(sql.execute(query).unwrap_err().sqlstate(), "42P01");
 }
+
+#[test]
+fn insert_indirection_binds_select_and_cte_sources_once() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = open(root.path());
+    let mut session = SqlSession::new(&mut db);
+    exec(
+        &mut session,
+        "CREATE TYPE target_record AS (n int, words text[]);
+         CREATE TABLE targets (id int DEFAULT 20, a int[], r target_record, rs target_record[]);
+         CREATE SEQUENCE target_eval;
+         INSERT INTO targets (id, a[0], a[2]) SELECT 1, 7, 8;
+         INSERT INTO targets (id, r.words[1], r.words[2]) SELECT 2, 'bear', 'beer';
+         INSERT INTO targets (id, rs[1].words[1], rs[1].words[2]) SELECT 3, 'bear', 'beer';
+         INSERT INTO targets (id, rs[1].n, rs[1].words[2])
+         WITH src(id, n, word) AS (VALUES (4, 24, 'beer')) SELECT * FROM src;
+         WITH src(id, x) AS (VALUES (5, 8)) INSERT INTO targets (id, a[1]) SELECT * FROM src;
+         INSERT INTO targets (id, a[1], a[1]) VALUES (DEFAULT, 4, 5);
+         INSERT INTO targets (id, r.n, r.words[2])
+         SELECT g, nextval('target_eval'), nextval('target_eval')::text
+         FROM generate_series(10, 12) AS g;
+         CREATE TABLE quirky (\"with.dot\" target_record, \"with[bracket]\" int[]);
+         INSERT INTO quirky (\"with.dot\".n, \"with[bracket]\"[1]) SELECT 7, 8;",
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT id, a::text FROM targets WHERE a IS NOT NULL ORDER BY id"
+        ),
+        ["1|[0:2]={7,NULL,8}", "5|{8}", "20|{5}"],
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT (r).words[1], (r).words[2] FROM targets WHERE id = 2"
+        ),
+        ["bear|beer"],
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT (rs[1]).n, (rs[1]).words[2] FROM targets WHERE id IN (3,4) ORDER BY id"
+        ),
+        ["NULL|beer", "24|beer"],
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT id, (r).n, (r).words[2] FROM targets WHERE id BETWEEN 10 AND 12 ORDER BY id"
+        ),
+        ["10|1|2", "11|3|4", "12|5|6"],
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT (\"with.dot\").n, \"with[bracket]\"[1] FROM quirky"
+        ),
+        ["7|8"],
+    );
+    for (sql, expected) in [
+        ("INSERT INTO targets (a[1]) VALUES (DEFAULT)", "0A000"),
+        (
+            "INSERT INTO targets (a, a[1]) SELECT ARRAY[1,2], 3",
+            "42701",
+        ),
+        ("INSERT INTO targets (r.missing) SELECT 1", "42703"),
+        ("INSERT INTO targets (a[1], a[2]) SELECT 1", "42601"),
+        ("INSERT INTO targets (a[1]) SELECT 1, 2", "42601"),
+    ] {
+        assert_eq!(sqlstate(&mut session, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn insert_indirection_validates_root_and_nested_domains_at_their_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = open(root.path());
+    let mut session = SqlSession::new(&mut db);
+    exec(
+        &mut session,
+        "CREATE TYPE target_record AS (n int, words text[]);
+         CREATE DOMAIN positive_first AS int[] CHECK (VALUE[1] > 0);
+         CREATE DOMAIN first_word AS target_record CHECK ((VALUE).words[1] IS NOT NULL);
+         CREATE TABLE root_array (a positive_first);
+         CREATE TABLE root_record (r first_word);
+         CREATE TABLE nested_record (rs first_word[]);
+         INSERT INTO root_array (a[2], a[1]) SELECT 9, 7;
+         INSERT INTO root_record (r.n, r.words[2], r.words[1]) SELECT 11, 'bar', 'foo';
+         INSERT INTO nested_record (rs[1].words[1], rs[1].words[2]) SELECT 'foo', 'bar';",
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT a::text FROM root_array"),
+        ["{7,9}"]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT (r).n, (r).words[1], (r).words[2] FROM root_record"
+        ),
+        ["11|foo|bar"],
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT (rs[1]).words[1], (rs[1]).words[2] FROM nested_record"
+        ),
+        ["foo|bar"],
+    );
+    for sql in [
+        "INSERT INTO root_array (a[2], a[1]) SELECT 9, 0",
+        "INSERT INTO nested_record (rs[1].n, rs[1].words[1]) SELECT 11, 'foo'",
+        "INSERT INTO nested_record (rs[1].words[2], rs[1].words[1]) SELECT 'bar', 'foo'",
+    ] {
+        assert_eq!(sqlstate(&mut session, sql), "23514", "{sql}");
+    }
+}

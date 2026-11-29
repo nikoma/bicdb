@@ -2060,3 +2060,89 @@ fn insert_indirection_preserves_direct_shallow_values_for_rules_and_view_trigger
         ["2|{5,NULL,9}"],
     );
 }
+
+#[test]
+fn insert_array_slices_match_upstream_arrtest() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = open(root.path());
+    let mut session = SqlSession::new(&mut db);
+    exec(
+        &mut session,
+        "CREATE TABLE arrtest (
+           a int2[], b int4[][][], c name[], d text[][],
+           e float8[], f char(5)[], g varchar(5)[]
+         );
+         INSERT INTO arrtest (a[1:5], b[1:1][1:2][1:2], c, d, f, g)
+           VALUES ('{1,2,3,4,5}', '{{{0,0},{1,2}}}', '{}', '{}', '{}', '{}');
+         INSERT INTO arrtest (a, b[1:2][1:2], c, d, e, f, g)
+           VALUES ('{11,12,23}', '{{3,4},{4,5}}', '{\"foobar\"}',
+                   '{{\"elt1\", \"elt2\"}}', '{\"3.4\", \"6.7\"}',
+                   '{\"abc\",\"abcde\"}', '{\"abc\",\"abcde\"}');
+         INSERT INTO arrtest (a, b[1:2], c, d[1:2])
+           VALUES ('{}', '{3,4}', '{foo,bar}', '{bar,foo}');",
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT a::text, b::text, d::text, array_dims(b)
+             FROM arrtest ORDER BY array_ndims(b) DESC",
+        ),
+        [
+            "{1,2,3,4,5}|{{{0,0},{1,2}}}|{}|[1:1][1:2][1:2]",
+            "{11,12,23}|{{3,4},{4,5}}|{{elt1,elt2}}|[1:2][1:2]",
+            "{}|{3,4}|{bar,foo}|[1:2]",
+        ],
+    );
+    for (sql, target_type) in [
+        ("INSERT INTO arrtest (b[2]) VALUES(now())", "integer"),
+        ("INSERT INTO arrtest (b[1:2]) VALUES(now())", "integer[]"),
+    ] {
+        let error = session.execute(sql).unwrap_err();
+        assert_eq!(error.sqlstate(), "42804");
+        assert!(error.to_string().contains(&format!(
+            "subscripted assignment to \"b\" requires type {target_type} but expression is of type timestamp with time zone"
+        )));
+    }
+    assert_eq!(rows(&mut session, "SELECT count(*) FROM arrtest"), ["3"]);
+}
+
+#[test]
+fn insert_array_slices_preserve_bounds_and_distinguish_omitted_endpoints() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = open(root.path());
+    let mut session = SqlSession::new(&mut db);
+    exec(
+        &mut session,
+        "CREATE TABLE mixed_slice (id int, a int[]);
+         INSERT INTO mixed_slice (id, a[0:1][2]) VALUES (1, '{1,2,3,4,5}');
+         INSERT INTO mixed_slice (id, a[0:1]) VALUES (2, NULL);
+         INSERT INTO mixed_slice (id, a[3], a[:4]) VALUES (3, 0, '{7,8,9}');
+         INSERT INTO mixed_slice (id, a[1:2]) SELECT 4, ARRAY[4,5];",
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT id, a::text FROM mixed_slice ORDER BY id"
+        ),
+        [
+            "1|[0:1][1:2]={{1,2},{3,4}}",
+            "2|{}",
+            "3|[3:4]={7,8}",
+            "4|{4,5}"
+        ],
+    );
+    for (sql, expected) in [
+        ("INSERT INTO mixed_slice (a[:2]) VALUES ('{1,2}')", "2202E"),
+        (
+            "INSERT INTO mixed_slice (a[NULL:2]) VALUES ('{1,2}')",
+            "22004",
+        ),
+        ("INSERT INTO mixed_slice (a[1:2]) VALUES ('{1}')", "2202E"),
+        (
+            "INSERT INTO mixed_slice (a[2147483647:2147483647]) VALUES ('{1}')",
+            "54000",
+        ),
+    ] {
+        assert_eq!(sqlstate(&mut session, sql), expected, "{sql}");
+    }
+}

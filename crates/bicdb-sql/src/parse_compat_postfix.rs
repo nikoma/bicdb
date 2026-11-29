@@ -1506,7 +1506,10 @@ pub(crate) fn rewrite_insert_element_targets(sql: &str) -> Option<String> {
 pub(crate) enum InsertTargetPart {
     Field(String),
     Index(sqlparser::ast::Expr),
-    Slice,
+    Slice {
+        lower: Option<sqlparser::ast::Expr>,
+        upper: Option<sqlparser::ast::Expr>,
+    },
 }
 
 fn invalid_insert_target() -> crate::SqlError {
@@ -1564,7 +1567,7 @@ pub(crate) fn parse_insert_target(
             "[" => {
                 let start = tokens[order[i]].end;
                 let mut depth = 1;
-                let mut slice = false;
+                let mut separator = None;
                 i += 1;
                 let end = loop {
                     let token = &tokens[*order.get(i).ok_or_else(invalid)?];
@@ -1580,7 +1583,9 @@ pub(crate) fn parse_insert_target(
                                 .and_then(|at| target.as_bytes().get(at))
                                 != Some(&b':') =>
                         {
-                            slice = true;
+                            if separator.replace((token.start, token.end)).is_some() {
+                                return Err(invalid());
+                            }
                         }
                         _ => {}
                     }
@@ -1588,8 +1593,17 @@ pub(crate) fn parse_insert_target(
                         break token.start;
                     }
                 };
-                parts.push(if slice {
-                    InsertTargetPart::Slice
+                parts.push(if let Some((colon_start, colon_end)) = separator {
+                    let parse_bound = |bound: &str| {
+                        let bound = bound.trim();
+                        (!bound.is_empty())
+                            .then(|| crate::parse_routine_expr(bound))
+                            .transpose()
+                    };
+                    InsertTargetPart::Slice {
+                        lower: parse_bound(&target[start..colon_start])?,
+                        upper: parse_bound(&target[colon_end..end])?,
+                    }
                 } else {
                     InsertTargetPart::Index(crate::parse_routine_expr(target[start..end].trim())?)
                 });

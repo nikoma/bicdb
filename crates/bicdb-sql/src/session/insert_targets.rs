@@ -229,7 +229,7 @@ impl InsertTargets {
     }
 }
 
-fn structural_type(column: &ColumnSchema) -> ColumnSchema {
+pub(super) fn structural_type(column: &ColumnSchema) -> ColumnSchema {
     let mut result = column.clone();
     while let Some(UserTypeKind::Domain {
         base_type,

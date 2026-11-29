@@ -66,6 +66,7 @@ mod driver_metadata_tests;
 pub(crate) mod functions_insert;
 pub(crate) mod insert_targets;
 mod join_lookup_tests;
+pub(crate) mod legacy_insert_targets;
 mod operator_ddl;
 pub(crate) mod partition_admission;
 mod partition_exec;

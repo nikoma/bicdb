@@ -101,16 +101,24 @@ impl NativeInitialDataAdmission {
                 &|admission| {
                     self.publish_survivor_writer_policy(&owners, peer, request, admission, &token)
                 },
-                &|| {
-                    Ok(self
-                        .writer_data_domains
-                        .upgrade()
-                        .ok_or_else(|| {
-                            invalid("joint bridge step original DATA continuation ended")
-                        })?
+                &|retained| {
+                    let domains = self.writer_data_domains.upgrade().ok_or_else(|| {
+                        invalid("joint bridge step original DATA continuation ended")
+                    })?;
+                    let domains = domains
                         .try_lock()
-                        .ok_or_else(|| invalid("joint bridge step DATA continuation table busy"))?
-                        .serving_published(request.range_id))
+                        .ok_or_else(|| invalid("joint bridge step DATA continuation table busy"))?;
+                    if let Some((checksum_sha256, generation, activation, phase)) = retained {
+                        domains.require_retained_serving_current(
+                            request.range_id,
+                            checksum_sha256,
+                            generation,
+                            activation,
+                            phase,
+                        )?;
+                        return Ok(true);
+                    }
+                    Ok(domains.serving_published(request.range_id))
                 },
                 &token,
             )?,
@@ -211,7 +219,7 @@ impl NativeInitialDataAdmission {
         request: &NativeJointHandoffStepRequestV1,
         admission: &crate::distribution_range_handoff::NativeJointServingPolicyAdmission,
         token: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         // The decision this member itself protected, never request DATA.
         request.require_decision(admission.data())?;
         let domains = self
@@ -235,7 +243,7 @@ impl NativeInitialDataAdmission {
         let mut domains = domains
             .try_lock()
             .ok_or_else(|| invalid("joint bridge step DATA continuation table busy"))?;
-        domains.advance_serving(request.range_id, admission, &policy)
+        domains.advance_serving_with_first_window(request.range_id, admission, &policy)
         // No ordinary enrolled readQQ, recovered Ready or dispatcher/APP
         // publication occurs in this necessary policy-only transition.
     }

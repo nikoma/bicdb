@@ -1852,6 +1852,7 @@ fn exercise_release(
             .test_initial_bridge_writer_policy(selected)
             .unwrap();
         assert_eq!(state["policy_confirmed"], false, "{state}");
+        assert_eq!(state["policy_publication_retained"], false, "{state}");
     }
     // 6c. Every survivor publishes its own Serving policy. On the first one
     // the durable policy exists and its second window then reports a changed
@@ -1870,6 +1871,7 @@ fn exercise_release(
         .unwrap();
     assert_eq!(state["policy_pending"], true, "{state}");
     assert_eq!(state["policy_confirmed"], false, "{state}");
+    assert_eq!(state["policy_publication_retained"], true, "{state}");
     let writer_policy = |member: &ClusterNodeId, ledger: &mut Ledger<'_>| {
         for _ in 0..4 {
             let frame = policy(member, ledger);
@@ -1895,6 +1897,7 @@ fn exercise_release(
             .unwrap();
         assert_eq!(state["policy_pending"], false, "{state}");
         assert_eq!(state["policy_confirmed"], true, "{state}");
+        assert_eq!(state["policy_publication_retained"], false, "{state}");
         // An identical retry returns the SAME outcome and writes nothing.
         assert_eq!(writer_policy(member, ledger).outcome(), &outcome);
         // No survivor's policy installs a writer on the target.

@@ -32,6 +32,105 @@ impl NativeWriterServingDomainPublication {
     pub(crate) fn verified(&self) -> bool {
         matches!(&self.publication, Publication::Published(_))
     }
+    /// Only an unwritten attempt creates its durable policy from this admission's
+    /// first-window audit. A reconciled attempt can still own an earlier audit.
+    #[cfg(feature = "tls-replication")]
+    pub(crate) fn advance_with_first_window(
+        &mut self,
+        admission: &NativeJointServingPolicyAdmission,
+        policy: &NativeWriterDataDomainPolicy,
+    ) -> Result<Option<String>> {
+        let unwritten = matches!(&self.publication, Publication::Unwritten);
+        self.advance(admission, policy)?;
+        match &self.publication {
+            Publication::Published(actual) if unwritten => {
+                Ok(Some(actual.record.checksum_sha256.clone()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// A fresh second window has already checked the actual local release and
+    /// all peers. Reread this attempt's exact publication under its own local
+    /// admission before reporting completion of a retained window.
+    #[cfg(feature = "tls-replication")]
+    pub(crate) fn require_retained_publication_current(
+        &self,
+        checksum_sha256: &str,
+        generation: Uuid,
+        activation: &crate::distribution_range_consensus::NativeJointCatalogueActivationFact,
+        token: &crate::CancellationToken,
+    ) -> Result<()> {
+        token.check()?;
+        self.closed.require_lifetime()?;
+        let Publication::Published(actual) = &self.publication else {
+            return Err(invalid(
+                "Serving writer has no retained verified publication",
+            ));
+        };
+        let writer = &self.closed.writer;
+        let record = &actual.record;
+        if record.checksum_sha256 != checksum_sha256
+            || record.released_generation != generation
+            || record.catalogue_activation_sha256 != activation.activation_sha256()?
+            || record.native_bridge_sha256 != activation.native().checksum_sha256()
+        {
+            return Err(invalid(
+                "Serving writer retained policy or armed generation changed",
+            ));
+        }
+        let service = self
+            .closed
+            .service
+            .upgrade()
+            .ok_or_else(|| invalid("Serving original service ended before confirmation"))?;
+        let service = service
+            .try_lock()
+            .ok_or_else(|| invalid("Serving original service busy before confirmation"))?;
+        let database = service.database();
+        let db = database
+            .try_read()
+            .ok_or_else(|| invalid("Serving original DB busy before confirmation"))?;
+        let _admission = db
+            .serializable_commit_admission
+            .try_write()
+            .ok_or_else(|| invalid("Serving confirmation admission busy"))?;
+        let hook = db
+            .commit_admission
+            .try_read()
+            .ok_or_else(|| invalid("Serving original hook busy before confirmation"))?;
+        writer.require_borrowed_original_hook(&db, &hook)?;
+        service.with_writer_data_domain_store(&db, |store| {
+            if store.native_writer_store_open_id() != record.original.store_open_id
+                || !Arc::ptr_eq(writer, &store.native_writer_host_state()?)
+            {
+                return Err(invalid(
+                    "Serving writer confirmation changed actual Store/State",
+                ));
+            }
+            let _journal = db.try_native_image_journal()?;
+            require_serving_record_current(&db, writer, record)?;
+            let domains = writer
+                .data_domains
+                .try_read()
+                .ok_or_else(|| invalid("Serving actual range policy slots busy"))?;
+            if domains.pending.contains(&record.range.id)
+                || !domains
+                    .serving
+                    .get(&record.range.id)
+                    .is_some_and(|current| Arc::ptr_eq(current, actual))
+            {
+                return Err(invalid("Serving writer verified publication changed"));
+            }
+            store.require_native_joint_open_continuity(activation, &actual.continuity)?;
+            if actual.continuity.released_generation()? != generation {
+                return Err(invalid("Serving writer actual armed generation changed"));
+            }
+            self.closed.require_lifetime()?;
+            token.check()
+        })
+    }
+
     pub(crate) fn advance(
         &mut self,
         admission: &NativeJointServingPolicyAdmission,

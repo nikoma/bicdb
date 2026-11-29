@@ -15,6 +15,7 @@ use super::super::super::remote_publication::{
     REMOTE_PHASE_BUDGET,
 };
 use super::*;
+use crate::distribution_range_consensus::NativeJointCatalogueActivationFact;
 use crate::distribution_range_handoff::NativeJointBridgePhaseKindV1;
 use crate::distribution_transport::TcpClusterRelocationTransport;
 mod remote_policy;
@@ -713,6 +714,29 @@ impl NativeJointMemberRelease {
         metadata_leader: &ClusterNodeId,
         parent: &crate::CancellationToken,
     ) -> Result<Uuid> {
+        self.confirm_remote_release_second_window_with_local_check(
+            released,
+            client,
+            metadata_leader,
+            parent,
+            None,
+        )
+    }
+
+    pub(crate) fn confirm_remote_release_second_window_with_local_check(
+        self: &Arc<Self>,
+        released: &NativeRemoteBridgeReleased,
+        client: &TcpClusterRelocationTransport,
+        metadata_leader: &ClusterNodeId,
+        parent: &crate::CancellationToken,
+        local_check: Option<
+            &dyn Fn(
+                Uuid,
+                &NativeJointCatalogueActivationFact,
+                &crate::CancellationToken,
+            ) -> Result<()>,
+        >,
+    ) -> Result<Uuid> {
         let request = self.bound(parent);
         request.check()?;
         self.require_actor(client)?;
@@ -805,6 +829,12 @@ impl NativeJointMemberRelease {
             .facts_of(&after)?
             .released_generation
             .ok_or_else(|| invalid("remote release second window: own owner is not released"))?;
+        if let Some(local_check) = local_check {
+            // A resumed writer policy must prove its durable local record
+            // while these fresh observations are still live.
+            local_check(generation, after.activation(), &phase)?;
+            after.require_live()?;
+        }
         window.require_live()?;
         after.require_live()?;
         own.require_live_request(business)?;

@@ -8,12 +8,14 @@ use super::*;
 use crate::distribution_consensus::MetadataReadParticipant;
 use crate::distribution_data::NativeJointServingLease;
 use crate::distribution_metadata_read_provider::MetadataReadProvider;
+use crate::distribution_range_consensus::NativeJointCatalogueActivationFact;
 use crate::distribution_range_handoff::{
     NativeJointBridgePhaseKindV1, NativeJointHandoffRuntime, NativeJointHandoffStepOutcomeV1,
     NativeJointHandoffStepReplyV1, NativeJointHandoffStepRequestV1,
     NativeJointHandoffStepStageV1 as Stage, NativeJointMemberRelease,
     NativeJointMemberReleaseOwner, NativeJointPreparationCustody, NativeJointPreparationPhaseFacts,
     NativeJointPreparationRetainedFacts, NativeJointRemoteOldRetirementProof,
+    NativeRemoteBridgeReleased,
 };
 use std::time::Duration;
 
@@ -189,6 +191,14 @@ struct NativeBridgeWriterPolicyState {
     /// second observation window confirmed it.
     pending: bool,
     confirmed: bool,
+    publication: Option<Arc<NativeBridgeWriterPolicyPublication>>,
+}
+
+/// Historical DATA from the same attempt that published this exact policy.
+/// It carries no live metadata evidence and never permits a native write.
+struct NativeBridgeWriterPolicyPublication {
+    first: Arc<NativeRemoteBridgeReleased>,
+    checksum_sha256: String,
 }
 #[derive(Default)]
 pub(super) struct NativeBridgeMemberSteps {
@@ -276,7 +286,8 @@ impl NativeBridgeMemberSteps {
     pub(super) fn test_writer_policy_evidence(&self, range: crate::RangeId) -> serde_json::Value {
         match self.writer_policies.lock().get(&range) {
             Some(state) => serde_json::json!({"decision_sha256":state.decision_sha256,
-                "policy_pending":state.pending,"policy_confirmed":state.confirmed}),
+                "policy_pending":state.pending,"policy_confirmed":state.confirmed,
+                "policy_publication_retained":state.publication.is_some()}),
             None => serde_json::Value::Null,
         }
     }
@@ -1646,8 +1657,9 @@ pub(super) fn policy_outcome(
 /// unchanged local policy publication, which reconciles an existing exact
 /// record instead of rewriting it), and a second window that must report
 /// every other member unchanged and this member still released before the
-/// reply reports anything. `published` re-reads this member's own retained
-/// publication for an identical retry.
+/// reply reports anything. A retry after verified publication retains the
+/// exact first-window DATA while obtaining a fresh second window and checking
+/// the actual durable policy in that window.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn publish_member_writer_policy(
     steps: &NativeBridgeMemberSteps,
@@ -1657,15 +1669,22 @@ pub(super) fn publish_member_writer_policy(
     fresh: BridgeStepOwn,
     publish: &dyn Fn(
         &crate::distribution_range_handoff::NativeJointServingPolicyAdmission,
-    ) -> Result<()>,
-    published: &dyn Fn() -> Result<bool>,
+    ) -> Result<Option<String>>,
+    published: &dyn Fn(
+        Option<(
+            &str,
+            Uuid,
+            &NativeJointCatalogueActivationFact,
+            &CancellationToken,
+        )>,
+    ) -> Result<bool>,
     token: &CancellationToken,
 ) -> Result<(NativeJointHandoffStepOutcomeV1, (u64, u64, Uuid))> {
     let binding = request.binding()?;
     let anchor = fresh.anchor;
     let (release, generation) = released_member_of(steps, request)?;
     let decision = release.data().checksum_sha256().to_owned();
-    let (confirmed, claim) = {
+    let (confirmed, claim, retained) = {
         let held = steps.hold()?;
         let step = held
             .get(&request.range_id)
@@ -1680,14 +1699,15 @@ pub(super) fn publish_member_writer_policy(
                     relocation_id: request.relocation_id,
                     pending: false,
                     confirmed: false,
+                    publication: None,
                 });
-        if state.decision_sha256 != decision {
+        if state.decision_sha256 != decision || state.relocation_id != request.relocation_id {
             return Err(invalid(
                 "joint bridge writer policy retains another exact decision",
             ));
         }
         if state.confirmed && !state.pending {
-            (true, None)
+            (true, None, None)
         } else {
             if step.publishing.swap(true, Ordering::AcqRel) {
                 return Err(invalid(
@@ -1696,7 +1716,11 @@ pub(super) fn publish_member_writer_policy(
             }
             // Uncertain from here until a second window confirms.
             state.pending = true;
-            (false, Some(PublishingClaim(step.publishing.clone())))
+            (
+                false,
+                Some(PublishingClaim(step.publishing.clone())),
+                state.publication.clone(),
+            )
         }
     };
     let BridgeStepOwn { own, business, .. } = fresh;
@@ -1704,7 +1728,7 @@ pub(super) fn publish_member_writer_policy(
         // An identical retry: this member's actual armed generation and its
         // retained verified publication, re-read under its own locks.
         let facts = release.observe_fresh_release_phase(own, business, token)?;
-        if facts.released_generation != Some(generation) || !published()? {
+        if facts.released_generation != Some(generation) || !published(None)? {
             return Err(invalid(
                 "joint bridge writer policy retained publication is absent or changed",
             ));
@@ -1716,10 +1740,38 @@ pub(super) fn publish_member_writer_policy(
     let leader = provider
         .current_metadata_leader_hint(token)?
         .ok_or_else(|| invalid("joint bridge step current metadata leader unavailable"))?;
-    let (admission, observed) =
-        release.acquire_remote_writer_policy(transport, &leader, &own, business, token)?;
-    publish(&admission)?;
-    drop(admission);
+    let observed = if let Some(retained) = &retained {
+        crate::distribution_native_host::range_move_trace(Instant::now(), || {
+            "member step WRITER_POLICY resuming retained publication confirmation".into()
+        });
+        retained.first.clone()
+    } else {
+        let (admission, observed) =
+            release.acquire_remote_writer_policy(transport, &leader, &own, business, token)?;
+        let publication = publish(&admission);
+        crate::distribution_native_host::range_move_trace(Instant::now(), || match &publication {
+            Ok(receipt) => format!(
+                "member step WRITER_POLICY publication verified before confirmation: retained={}",
+                receipt.is_some()
+            ),
+            Err(_) => "member step WRITER_POLICY publication did not verify".into(),
+        });
+        let checksum_sha256 = publication?;
+        drop(admission);
+        let first = Arc::new(observed);
+        if let Some(checksum_sha256) = checksum_sha256 {
+            let mut policies = steps.writer_policies.lock();
+            let state = policies
+                .get_mut(&request.range_id)
+                .filter(|state| state.decision_sha256 == decision)
+                .ok_or_else(|| invalid("joint bridge writer policy member custody ended"))?;
+            state.publication = Some(Arc::new(NativeBridgeWriterPolicyPublication {
+                first: first.clone(),
+                checksum_sha256,
+            }));
+        }
+        first
+    };
     let incomplete = || {
         NativeJointHandoffStepOutcomeV1::bridge_progress(
             binding.clone(),
@@ -1733,8 +1785,33 @@ pub(super) fn publish_member_writer_policy(
     // The second window compares every other member's identity, durable
     // activation and armed generation with the first window and re-observes
     // this member's own armed generation under its own lock.
-    match release.confirm_remote_release_second_window(&observed, transport, &leader, token) {
-        Ok(after) if after == generation && published()? => {}
+    let second_window = if let Some(retained) = &retained {
+        release.confirm_remote_release_second_window_with_local_check(
+            &observed,
+            transport,
+            &leader,
+            token,
+            Some(&|after, activation, phase| {
+                if after != generation
+                    || !published(Some((
+                        &retained.checksum_sha256,
+                        generation,
+                        activation,
+                        phase,
+                    )))?
+                {
+                    return Err(invalid(
+                        "joint bridge writer policy retained publication changed",
+                    ));
+                }
+                Ok(())
+            }),
+        )
+    } else {
+        release.confirm_remote_release_second_window(&observed, transport, &leader, token)
+    };
+    match second_window {
+        Ok(after) if after == generation && (retained.is_some() || published(None)?) => {}
         _result => {
             // Fail closed: the durable policy exists but is not reported.
             crate::distribution_native_host::range_move_trace(Instant::now(), || {
@@ -1760,6 +1837,7 @@ pub(super) fn publish_member_writer_policy(
             .ok_or_else(|| invalid("joint bridge writer policy member custody ended"))?;
         state.confirmed = true;
         state.pending = false;
+        state.publication = None;
     }
     token.check()?;
     Ok((policy_outcome(binding, &release, generation, None), anchor))
@@ -2078,6 +2156,7 @@ mod step_table_tests {
                 relocation_id: RelocationId::new(2).unwrap(),
                 pending: false,
                 confirmed: true,
+                publication: None,
             },
         );
         // Nothing is finished in own metadata: nothing is released.

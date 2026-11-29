@@ -162,7 +162,7 @@ mod tests {
         };
         let server_request: ClusterDataRequest =
             serde_json::from_value(serde_json::to_value(request).unwrap()).unwrap();
-        let wire_budget = served_budget(&server_request).unwrap();
+        let wire_budget = served_budget(&server_request, false).unwrap();
         assert_eq!(wire_budget, Duration::from_secs(4));
         assert_eq!(post_started + wire_budget - SERVED_REPLY_MARGIN, deadline);
 

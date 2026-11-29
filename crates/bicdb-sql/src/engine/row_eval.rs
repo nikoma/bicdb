@@ -4147,7 +4147,25 @@ impl<'db> SqlEngine<'db> {
             }
             return Ok(Some(SqlValue::Int(i64::from(runtime.backend_pid()))));
         }
-        runtime.execute_advisory_lock(bare_name, args, &self.cancellation)
+        let outcome = runtime.execute_advisory_lock(bare_name, args, &self.cancellation)?;
+        if let Some(notice) = outcome.as_ref().and_then(|outcome| {
+            crate::runtime::postgres_advisory_unlock_warning(
+                bare_name,
+                outcome,
+                self.session_gucs
+                    .get("client_min_messages")
+                    .map(String::as_str),
+            )
+        }) {
+            let postgres = match self.session_gucs.get("bicdb.sql_profile") {
+                Some(profile) => !crate::oracle::is_oracle_profile(profile),
+                None => matches!(crate::oracle::is_oracle_database(self.db_ref()), Ok(false)),
+            };
+            if postgres {
+                let _ = crate::statement_context::note_notice(notice);
+            }
+        }
+        Ok(outcome)
     }
 
     fn terminate_backend_value(&self, args: &[SqlValue]) -> Result<SqlValue> {

@@ -253,6 +253,7 @@ pub(crate) fn execute_server_virtual_query_cancellable(
             begin_buffered_transaction(server, state)?;
         }
         let result = (|| {
+            let mut argument_notices = Vec::new();
             let values = if arguments.is_empty() {
                 Vec::new()
             } else {
@@ -265,13 +266,14 @@ pub(crate) fn execute_server_virtual_query_cancellable(
                         .join(", ")
                 );
                 let normalized = normalize_executable_sql(&query);
-                let result = execute_server_transaction_sql(
+                let mut result = execute_server_transaction_sql(
                     server,
                     state,
                     &query,
                     &normalized,
                     cancellation,
                 )?;
+                argument_notices.append(&mut result.notices);
                 let [row] = result.rows.as_slice() else {
                     return Err(
                         SqlError::InvalidSql("advisory lock keys must be scalar".into()).into(),
@@ -288,7 +290,12 @@ pub(crate) fn execute_server_virtual_query_cancellable(
                 }
             })?
             .expect("same parsed advisory statement");
-            execute_advisory_lock_call(server, state, call, cancellation)
+            let mut result = execute_advisory_lock_call(server, state, call, cancellation)?;
+            if !argument_notices.is_empty() {
+                argument_notices.append(&mut result.notices);
+                result.notices = argument_notices;
+            }
+            Ok(result)
         })();
         if owns_transaction {
             match result {
@@ -416,8 +423,21 @@ pub(crate) fn execute_advisory_lock_call(
             SqlValue::Bool(server.advisory_locks.unlock(state.connection_id, key, mode))
         }
     };
-    Ok(
-        SqlResult::new(vec![call.result_name.to_string()], vec![vec![value]])
-            .with_column_types(vec![Some(call.result_type().to_string())]),
-    )
+    let notice = if bicdb_sql::oracle::is_oracle_profile(&server.config.sql_profile) {
+        None
+    } else {
+        bicdb_sql::postgres_advisory_unlock_warning(
+            call.result_name,
+            &value,
+            state
+                .session_state
+                .session_gucs()
+                .get("client_min_messages")
+                .map(String::as_str),
+        )
+    };
+    let mut result = SqlResult::new(vec![call.result_name.to_string()], vec![vec![value]])
+        .with_column_types(vec![Some(call.result_type().to_string())]);
+    result.notices.extend(notice);
+    Ok(result)
 }

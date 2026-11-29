@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 
 use bicdb_core::CancellationToken;
 
-use crate::{Result, SqlValue};
+use crate::{Result, SqlErrorField, SqlNotice, SqlValue};
 
 pub(crate) const LISTENING_CHANNELS: &str = "pg_listening_channels";
 
@@ -13,6 +13,35 @@ pub(crate) fn is_listening_channels_function(name: &str) -> bool {
         name,
         LISTENING_CHANNELS | "pg_catalog.pg_listening_channels"
     )
+}
+
+/// Diagnostic for a completed session unlock that released no owned lock.
+#[doc(hidden)]
+pub fn postgres_advisory_unlock_warning(
+    name: &str,
+    outcome: &SqlValue,
+    client_min_messages: Option<&str>,
+) -> Option<SqlNotice> {
+    if !matches!(outcome, SqlValue::Bool(false)) {
+        return None;
+    }
+    let mode = match name {
+        "pg_advisory_unlock" => "ExclusiveLock",
+        "pg_advisory_unlock_shared" => "ShareLock",
+        _ => return None,
+    };
+    if client_min_messages.is_some_and(|level| {
+        ["error", "fatal", "panic"]
+            .iter()
+            .any(|threshold| level.eq_ignore_ascii_case(threshold))
+    }) {
+        return None;
+    }
+    Some(SqlNotice {
+        sqlstate: "01000".into(),
+        message: format!("you don't own a lock of type {mode}"),
+        fields: vec![SqlErrorField::Severity("WARNING".into())],
+    })
 }
 
 /// One authenticated server session observable through PostgreSQL statistics.

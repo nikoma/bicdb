@@ -11748,6 +11748,128 @@ async fn tokio_postgres_preserves_quoted_relation_owner_identity() {
     server_thread.join().unwrap().unwrap();
 }
 
+#[test]
+fn postgres_advisory_unlock_warns_only_when_no_session_lock_is_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = PgWireServer::open(dir.path(), PgWireConfig::default()).unwrap();
+    let serving = Arc::clone(&server);
+    let task = thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let open = || {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        startup(&mut stream);
+        read_until_ready(&mut stream);
+        stream
+    };
+    let mut first = open();
+    let mut second = open();
+    let query = |stream: &mut TcpStream, sql: &str| {
+        send_query(stream, sql);
+        let mut rows = Vec::new();
+        let mut warnings = Vec::new();
+        loop {
+            let (tag, payload) = read_message(stream);
+            match tag {
+                b'D' => rows.push(parse_data_row(&payload)),
+                b'N' => {
+                    let diagnostic = String::from_utf8(payload).unwrap();
+                    let fields = diagnostic.split('\0').collect::<Vec<_>>();
+                    assert!(fields.contains(&"SWARNING"), "{sql}: {fields:?}");
+                    assert!(fields.contains(&"VWARNING"), "{sql}: {fields:?}");
+                    assert!(fields.contains(&"C01000"), "{sql}: {fields:?}");
+                    warnings.push(
+                        fields
+                            .iter()
+                            .find_map(|field| field.strip_prefix('M'))
+                            .unwrap()
+                            .to_owned(),
+                    );
+                }
+                b'E' => panic!("{sql}: {}", String::from_utf8_lossy(&payload)),
+                b'Z' => return (rows, warnings),
+                _ => {}
+            }
+        }
+    };
+    let exclusive = "you don't own a lock of type ExclusiveLock";
+    let shared = "you don't own a lock of type ShareLock";
+    let one = |cell: &str| vec![vec![cell.to_string()]];
+
+    assert!(query(
+        &mut first,
+        "SELECT pg_advisory_lock(1), pg_advisory_lock_shared(2, 2)"
+    )
+    .1
+    .is_empty());
+    assert_eq!(
+        query(&mut second, "SELECT pg_advisory_unlock(1)"),
+        (one("f"), vec![exclusive.to_string()])
+    );
+    assert_eq!(
+        query(&mut first, "SELECT pg_advisory_unlock_shared(1)"),
+        (one("f"), vec![shared.to_string()])
+    );
+    assert_eq!(
+        query(&mut second, "SELECT pg_try_advisory_lock(1)"),
+        (one("f"), vec![])
+    );
+    assert_eq!(
+        query(&mut second, "SELECT pg_advisory_unlock(NULL::bigint)"),
+        (one(""), vec![])
+    );
+
+    // Stock advisory_lock tests both modes and warning order within one SELECT.
+    let (rows, warnings) = query(
+        &mut first,
+        "SELECT pg_advisory_unlock(1), pg_advisory_unlock(1),
+                pg_advisory_unlock_shared(2, 2), pg_advisory_unlock_shared(2, 2)",
+    );
+    assert_eq!(rows, vec![vec!["t", "f", "t", "f"]]);
+    assert_eq!(warnings, vec![exclusive, shared]);
+
+    assert_eq!(
+        query(
+            &mut second,
+            "SELECT pg_advisory_unlock(CASE WHEN pg_advisory_unlock_shared(2, 2) THEN 4 ELSE 5 END)",
+        ),
+        (one("f"), vec![shared.to_string(), exclusive.to_string()])
+    );
+    assert!(query(&mut first, "BEGIN").1.is_empty());
+    assert!(query(&mut first, "SELECT pg_advisory_xact_lock(1)")
+        .1
+        .is_empty());
+    assert_eq!(
+        query(&mut first, "SELECT pg_advisory_unlock(1)"),
+        (one("f"), vec![exclusive.to_string()])
+    );
+    assert!(query(&mut first, "ROLLBACK").1.is_empty());
+
+    assert!(query(&mut first, "SET client_min_messages = error")
+        .1
+        .is_empty());
+    assert_eq!(
+        query(
+            &mut first,
+            "SELECT pg_advisory_unlock(1), pg_advisory_unlock_shared(2, 2)"
+        ),
+        (vec![vec!["f".to_string(), "f".to_string()]], vec![])
+    );
+    assert_eq!(
+        query(&mut first, "SELECT pg_advisory_unlock(1)"),
+        (one("f"), vec![])
+    );
+
+    for stream in [&mut first, &mut second] {
+        stream.write_all(b"X\0\0\0\x04").unwrap();
+    }
+    server.request_shutdown();
+    task.join().unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn tokio_postgres_advisory_locks_match_postgres_connection_semantics() {
     let dir = tempfile::tempdir().unwrap();

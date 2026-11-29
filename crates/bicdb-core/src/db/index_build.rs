@@ -81,6 +81,8 @@ impl BicDb {
         physical: &str,
         expected: Option<&str>,
     ) -> Result<Option<String>> {
+        self.require_unreserved_paged_index_name(logical)?;
+        self.require_unreserved_paged_index_name(physical)?;
         if self.btree_bindings.lock().contains_key(logical) {
             return Err(BicDbError::Index(
                 "cannot retarget an authoritative B-tree binding through the legacy alias file"
@@ -147,6 +149,15 @@ impl BicDb {
     }
 
     pub(crate) fn remove_physical_index_entries(
+        &self,
+        paged: &Arc<crate::paged_collection::PagedRecords>,
+        physical: &str,
+    ) -> Result<()> {
+        self.require_unreserved_paged_index_name(physical)?;
+        self.remove_unbound_physical_index_entries(paged, physical)
+    }
+
+    pub(super) fn remove_unbound_physical_index_entries(
         &self,
         paged: &Arc<crate::paged_collection::PagedRecords>,
         physical: &str,
@@ -845,6 +856,7 @@ impl BicDb {
             ));
         }
         let name = spatial_index_name(collection, field);
+        self.require_unreserved_paged_index_name(&name)?;
         let definition = IndexDefinition {
             nulls_not_distinct: false,
             name: name.clone(),
@@ -906,6 +918,7 @@ impl BicDb {
 
     pub fn drop_index(&mut self, name: &str) -> Result<bool> {
         self.ensure_writable("drop index")?;
+        self.require_unreserved_paged_index_name(name)?;
         // The packed spatial META dies FIRST, in its own committed
         // transaction, before the index leaves the durable catalog. The
         // reverse order has a resurrection window: crash after the catalog
@@ -955,6 +968,8 @@ impl BicDb {
 
     pub fn rename_index(&mut self, old_name: &str, new_name: &str) -> Result<bool> {
         self.ensure_writable("rename index")?;
+        self.require_unreserved_paged_index_name(old_name)?;
+        self.require_unreserved_paged_index_name(new_name)?;
         let Some(existing_name) = self
             .indexes
             .keys()
@@ -1088,6 +1103,7 @@ impl BicDb {
 
     pub fn rebuild_index(&mut self, name: &str) -> Result<IndexVerifyReport> {
         self.ensure_writable("rebuild index")?;
+        self.require_unreserved_paged_index_name(name)?;
         let definition = self
             .indexes
             .get(name)
@@ -1127,6 +1143,7 @@ impl BicDb {
 
     pub fn rebuild_index_online(&mut self, name: &str) -> Result<IndexMaintenanceReport> {
         self.ensure_writable("rebuild index online")?;
+        self.require_unreserved_paged_index_name(name)?;
         let interrupted_previous = self.index_maintenance_interrupted(name)?;
         let definition = self
             .indexes
@@ -1168,6 +1185,7 @@ impl BicDb {
         operation: &str,
         interrupted_previous: bool,
     ) -> Result<IndexMaintenanceReport> {
+        self.require_unreserved_paged_index_name(&definition.name)?;
         self.enable_index_format_capabilities(&definition)?;
         let start = Instant::now();
         let scan_start = Instant::now();

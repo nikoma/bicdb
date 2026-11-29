@@ -17,9 +17,13 @@ pub(crate) use event_triggers::{
     event_trigger_function_error, pg_event_trigger_rows, EVENT_TRIGGER_COLLECTION,
     PG_EVENT_TRIGGER_COLUMNS,
 };
+mod concurrent_index_create;
+mod concurrent_index_drop;
 pub(crate) mod extension_objects;
 mod flashback;
 mod foreign_data_ddl;
+#[doc(hidden)]
+pub use concurrent_index_drop::PreparedConcurrentIndexDrop;
 mod index_drop;
 mod inheritance_dml;
 pub(crate) mod insert_overriding;
@@ -5851,6 +5855,7 @@ impl<'db> SqlSession<'db> {
         new_name: &str,
         table: &str,
     ) -> Result<bool> {
+        self.require_table_ownership(table, "rename an index on it")?;
         let schema = load_schema(self.db_ref(), table)?
             .ok_or_else(|| SqlError::InvalidCollection(table.into()))?;
         let old_storage = sql_index_storage_name(&schema.schema_name, old_name);
@@ -5869,6 +5874,7 @@ impl<'db> SqlSession<'db> {
         if definition.name.eq_ignore_ascii_case(&new_storage) {
             return Ok(true);
         }
+        self.require_index_target_namespace(&schema.schema_name, new_name, false)?;
         let renamed = self
             .db_mut()?
             .rename_index(&definition.name, &new_storage)?;

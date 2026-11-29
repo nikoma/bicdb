@@ -7544,11 +7544,177 @@ pub(crate) fn reserve_relation_type_oids(
     Ok((allocated[0], allocated[1]))
 }
 
+/// SQL relation names share one namespace even when their durable storage
+/// uses separate catalogs. Index candidates carry their ordinary DDL key and
+/// owning table; a concurrent owner carries its exact durable run instead.
+pub(crate) enum RelationNamespaceOccupant {
+    OtherRelation,
+    Indexes(BTreeSet<(String, String)>),
+    ConcurrentIndex(bicdb_core::PagedConcurrentSqlIndex),
+}
+
+pub(crate) fn relation_namespace_occupant(
+    db: &BicDb,
+    namespace: &str,
+    logical: &str,
+) -> Result<Option<RelationNamespaceOccupant>> {
+    let temp_namespace = (namespace == "pg_temp")
+        .then(crate::search_path::active_temp_schema)
+        .flatten();
+    let namespace = temp_namespace.as_deref().unwrap_or(match namespace {
+        "" => "public",
+        "pg_temp" => "pg_temp_",
+        namespace => namespace,
+    });
+    let physical = relation_name_from_parts(&[namespace.into(), logical.into()])?;
+    let ordinary_relation = load_schema(db, &physical)?.is_some()
+        || load_view(db, &physical)?.is_some()
+        || load_sequence(db, &physical)?.is_some()
+        || (!is_internal_sql_collection(&physical) && db.has_collection(&physical));
+    if let Some(index) = resolve_concurrent_sql_index(db, namespace, logical)? {
+        if ordinary_relation {
+            return Err(SqlError::InvalidSql(format!(
+                "relation identity is ambiguous for \"{namespace}.{logical}\""
+            )));
+        }
+        return Ok(Some(RelationNamespaceOccupant::ConcurrentIndex(index)));
+    }
+    // A relation in an earlier schema shadows every object of the same name
+    // further down the path, even when that relation has a different kind.
+    if ordinary_relation {
+        return Ok(Some(RelationNamespaceOccupant::OtherRelation));
+    }
+    Ok(
+        ordinary_index_names_in_namespace(db, namespace, logical, physical)?
+            .map(RelationNamespaceOccupant::Indexes),
+    )
+}
+
+pub(crate) fn ordinary_index_names_in_namespace(
+    db: &BicDb,
+    namespace: &str,
+    logical: &str,
+    physical: String,
+) -> Result<Option<BTreeSet<(String, String)>>> {
+    let schemas = list_schemas(db)?;
+    let views = list_views(db)?;
+    let definitions = db.index_definitions();
+    // CREATE INDEX may store a qualified index under the encoded
+    // relation identity. Keep that exact identity for the later
+    // removal; comparing only the visible last identifier misses it.
+    let identities = BTreeSet::from([logical.to_string(), physical]);
+    let mut candidates = BTreeSet::new();
+    for schema in &schemas {
+        let schema_namespace = if schema.schema_name.is_empty() {
+            "public"
+        } else {
+            &schema.schema_name
+        };
+        if schema_namespace != namespace {
+            continue;
+        }
+        for identity in &identities {
+            let storage = sql_index_storage_name(namespace, identity);
+            if (!primary_key_columns_for_schema(schema).is_empty()
+                && schema.primary_key_constraint_name() == *identity)
+                || schema.constraints.iter().any(|constraint| matches!(constraint,
+                    ConstraintSchema::Unique { name, .. } | ConstraintSchema::UniqueWithNullPolicy { name, .. } | ConstraintSchema::Exclusion { name, .. } if name == identity))
+                || schema.indexes.iter().any(|index| &index.name == identity)
+                || definitions.iter().any(|index| index.name == storage && index.collection == schema.name)
+            { candidates.insert((identity.clone(), schema.name.clone())); }
+        }
+    }
+    for view in &views {
+        if relation_catalog_namespace(db, &view.name)? == namespace {
+            for identity in &identities {
+                let storage = sql_index_storage_name(namespace, identity);
+                if view.indexes.iter().any(|index| &index.name == identity)
+                    || definitions
+                        .iter()
+                        .any(|index| index.name == storage && index.collection == view.name)
+                {
+                    candidates.insert((identity.clone(), view.name.clone()));
+                }
+            }
+        }
+    }
+    // Native-only collections retain their existing public-namespace
+    // SQL exposure. A namespace-qualified SQL relation must match its
+    // actual schema/view above, never another namespace's index name.
+    if namespace == "public" {
+        for index in &definitions {
+            if index.name == sql_index_storage_name(namespace, logical)
+                && !schemas.iter().any(|schema| schema.name == index.collection)
+                && !views.iter().any(|view| view.name == index.collection)
+            {
+                candidates.insert((logical.to_string(), index.collection.clone()));
+            }
+        }
+    }
+    Ok((!candidates.is_empty()).then_some(candidates))
+}
+
+pub(crate) fn relation_namespace_occupied(
+    db: &BicDb,
+    namespace: &str,
+    physical_or_logical_name: &str,
+) -> Result<bool> {
+    let logical = logical_relation_name(physical_or_logical_name)
+        .unwrap_or_else(|| physical_or_logical_name.to_owned());
+    Ok(relation_namespace_occupant(db, namespace, &logical)?.is_some())
+}
+
+/// Resolve the SQL owner of a concurrent generation only when its descriptor
+/// agrees with the current table OID, namespace, and Core storage identity.
+pub(crate) fn resolve_concurrent_sql_index(
+    db: &BicDb,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<bicdb_core::PagedConcurrentSqlIndex>> {
+    let Some(index) = db.resolve_paged_concurrent_sql_index(namespace, name)? else {
+        return Ok(None);
+    };
+    let schema = load_schema(db, &index.definition.collection)?;
+    validate_concurrent_sql_index_identity(&index, schema.as_ref())?;
+    Ok(Some(index))
+}
+
+pub(crate) fn validate_concurrent_sql_index_identity(
+    index: &bicdb_core::PagedConcurrentSqlIndex,
+    schema: Option<&TableSchema>,
+) -> Result<()> {
+    let namespace = &index.identity.schema_name;
+    let name = &index.identity.index_name;
+    if i64::from(index.identity.index_oid) != secondary_index_oid(namespace, name)
+        || index.definition.name != sql_index_storage_name(namespace, name)
+        || !schema.is_some_and(|schema| {
+            let schema_name = if schema.schema_name.is_empty() {
+                "public"
+            } else {
+                &schema.schema_name
+            };
+            schema.name == index.definition.collection
+                && schema_name == namespace
+                && table_relation_oid(schema) == i64::from(index.identity.table_oid)
+        })
+    {
+        return Err(SqlError::InvalidSql(
+            "concurrent index no longer matches its bound SQL relation identity".into(),
+        ));
+    }
+    Ok(())
+}
+
 // Metadata only: allocating an identifier must not scan user table contents.
 pub(crate) fn catalog_relation_oid_set(db: &BicDb) -> Result<BTreeSet<i64>> {
     let schemas = relation_schemas(db)?;
     let table_oids = table_oids(db);
     let mut occupied = table_oids.values().copied().collect::<BTreeSet<_>>();
+    occupied.extend(
+        db.paged_concurrent_sql_index_oids()?
+            .into_iter()
+            .map(i64::from),
+    );
     for schema in &schemas {
         if !primary_key_columns_for_schema(schema).is_empty() {
             if let Some(oid) = table_oids.get(&schema.name) {

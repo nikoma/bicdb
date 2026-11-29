@@ -350,8 +350,17 @@ impl NativeMetadataControlHost {
             self.serve_registered_joint_target(&command, &token)
                 .map(Some)
         } else {
-            self.install_registered_joint_writer_policy(&command, &token)
-                .map(|()| None)
+            let started = Instant::now();
+            let result = self.install_registered_joint_writer_policy(&command, &token);
+            crate::distribution_native_host::range_move_trace(started, || {
+                format!(
+                    "target writer policy host attempt: {}",
+                    result
+                        .as_ref()
+                        .map_or_else(|error| error.to_string(), |_| "complete".into())
+                )
+            });
+            result.map(|()| None)
         }
         .map_err(|error| error.to_string());
         // Retained BEFORE anything else can fail.
@@ -395,7 +404,11 @@ impl NativeMetadataControlHost {
         )?;
         let (admission, observed) =
             release.acquire_remote_writer_policy(&transport, &leader, &own, business, token)?;
+        let started = Instant::now();
         self.install_registered_serving_data_policy(range, Arc::new(admission), token)?;
+        crate::distribution_native_host::range_move_trace(started, || {
+            "target writer policy installed under the registered owner".into()
+        });
         // The same rule a surviving member applies before it reports its
         // policy: the generation this member's own post-policy observation
         // sees armed is the one its confirmed release retained. Otherwise

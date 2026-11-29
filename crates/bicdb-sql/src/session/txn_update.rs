@@ -818,6 +818,9 @@ impl<'db> SqlSession<'db> {
         match_policy: UpdateMatchPolicy,
         mut merge: Option<&mut super::merge::MergeActionRows>,
     ) -> Result<SqlResult> {
+        if crate::citext::reads_heap(self.db_ref(), update)? {
+            return Err(crate::citext::unsupported_heap_use());
+        }
         if merge.is_none() {
             if let Some(result) = self.execute_inherited_update(update, &ctes, match_policy)? {
                 return Ok(result);
@@ -2302,6 +2305,9 @@ impl<'db> SqlSession<'db> {
         ctes: BTreeMap<String, CteResult>,
         mut merge: Option<&mut super::merge::MergeActionRows>,
     ) -> Result<SqlResult> {
+        if crate::citext::reads_heap(self.db_ref(), delete)? {
+            return Err(crate::citext::unsupported_heap_use());
+        }
         if merge.is_none() {
             if let Some(result) = self.execute_inherited_delete(delete, &ctes)? {
                 return Ok(result);
@@ -3425,9 +3431,13 @@ impl<'db> SqlSession<'db> {
         if let Some(value) = eval_session_function_value(&name, &args, &self.session_gucs)? {
             return Ok(value);
         }
-        if let Some(value) =
-            eval_privilege_function_value(self.db_ref(), &name, &args, &self.session_gucs)?
-        {
+        if let Some(value) = eval_privilege_function_value(
+            self.db_ref(),
+            self.read_tx(),
+            &name,
+            &args,
+            &self.session_gucs,
+        )? {
             return Ok(value);
         }
         if let Some(value) = eval_db_catalog_function_value_with_engine(
@@ -4235,7 +4245,10 @@ impl<'db> SqlSession<'db> {
             session.apply_setting_value(setting.clone(), SqlValue::String(value.clone()))
         })?;
         // PostgreSQL returns the setting's normalised value (`65536` -> `64MB`).
-        if crate::session::planner_gucs::is_planner_guc(&setting) || setting == "xmloption" {
+        if crate::session::planner_gucs::is_planner_guc(&setting)
+            || crate::timeout_guc::is_timeout(&setting)
+            || setting == "xmloption"
+        {
             if let Some(normalized) = self.session_gucs.get(&setting) {
                 return Ok(SqlValue::String(normalized.clone()));
             }
@@ -6619,7 +6632,9 @@ impl<'db> SqlSession<'db> {
             )
         });
         let _sql_diagnostics = (!call).then(|| oracle::errors::DiagnosticScope::new(None));
-        let result = if self.event_trigger_ddl_depth == 0
+        let result = if matches!(statement, Statement::CreateIndex(index) if index.concurrently) {
+            Err(concurrent_index_creation_error(self.tx.is_some()))
+        } else if self.event_trigger_ddl_depth == 0
             && !crate::session::event_triggers::list_event_triggers(self.db_ref())?.is_empty()
         {
             let tag =

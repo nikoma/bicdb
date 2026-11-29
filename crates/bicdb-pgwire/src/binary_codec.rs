@@ -1130,6 +1130,8 @@ pub(crate) fn sql_literal_for_text_parameter(value: &str, oid: i32) -> Result<St
     }
 
     match oid {
+        // A bytea spelling made of digits is still a sequence of bytes.
+        17 => Ok(quote_sql_string(value)),
         16 => sql_bool_parameter_literal(value),
         20 | 21 | 23 => sql_integer_parameter_literal(value, oid),
         700 | 701 => Ok(sql_float_parameter_literal(value, oid)),

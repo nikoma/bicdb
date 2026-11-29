@@ -1116,7 +1116,7 @@ impl<'db> SqlEngine<'db> {
             });
         }
 
-        if is_virtual_table(&table) {
+        if is_bound_virtual_table(self.db_ref(), &table) {
             let source_rows =
                 self.session_virtual_rows_with_selection(&table, &alias_name, selection)?;
             let mut source_columns = virtual_table_columns(&table).unwrap_or_else(|| {
@@ -2964,6 +2964,31 @@ impl<'db> SqlEngine<'db> {
         true
     }
 
+    fn citext_index_record_ids(
+        &self,
+        table: &str,
+        schema: &TableSchema,
+        selection: &Expr,
+    ) -> Result<Option<Vec<String>>> {
+        let Some((index, key)) = crate::citext::index_probe(self.db_ref(), schema, selection)?
+        else {
+            return Ok(None);
+        };
+        let ids = self.lookup_index_cached(&index, &[key])?;
+        let ids = self.record_ids_with_pending_candidates(table, ids);
+        crate::plan_diagnostics::record_route_decision(
+            table,
+            crate::plan_diagnostics::PlanSignature {
+                kind: "IndexLookup",
+                index: Some(index),
+                prefix_len: 1,
+            },
+            Vec::new(),
+            ids.len(),
+        );
+        Ok(Some(ids.to_vec()))
+    }
+
     pub(crate) fn indexed_record_locators_for_table_selection(
         &self,
         table: &str,
@@ -2977,6 +3002,11 @@ impl<'db> SqlEngine<'db> {
         let Some(selection) = selection else {
             return Ok(None);
         };
+        if let Some(schema) = schema {
+            if let Some(ids) = self.citext_index_record_ids(table, schema, selection)? {
+                return Ok(Some(RecordLocators::Pks(ids)));
+            }
+        }
         if self.selection_contradiction_proven(table, alias, schema, selection) {
             return Ok(Some(RecordLocators::Rowids(Vec::new())));
         }
@@ -3192,6 +3222,11 @@ impl<'db> SqlEngine<'db> {
         let Some(selection) = selection else {
             return Ok(None);
         };
+        if let Some(schema) = schema {
+            if let Some(ids) = self.citext_index_record_ids(table, schema, selection)? {
+                return Ok(Some(ids));
+            }
+        }
         #[cfg(test)]
         SQL_INDEXED_SELECTION_PLAN_CALLS.with(|calls| *calls.borrow_mut() += 1);
         if self.selection_contradiction_proven(table, alias, schema, selection)
@@ -6000,7 +6035,7 @@ impl<'db> SqlEngine<'db> {
                 &current_user_from_gucs(&self.session_gucs),
             )?
         } else {
-            self.filter_virtual_rows_for_role(table, virtual_rows(self.db_ref(), table)?)?
+            self.filter_virtual_rows_for_role(table, virtual_rows(self.db_ref(), self.tx, table)?)?
         };
         let mut source_columns = virtual_table_columns(table).unwrap_or_else(|| {
             source_rows
@@ -7957,7 +7992,7 @@ impl<'db> SqlEngine<'db> {
             return Ok(Some(aliased_row_output_columns(&alias_name, &columns)));
         }
 
-        if is_virtual_table(&table) {
+        if is_bound_virtual_table(self.db_ref(), &table) {
             let Some(source_columns) = virtual_table_columns_for_empty_join(&table) else {
                 return Ok(None);
             };

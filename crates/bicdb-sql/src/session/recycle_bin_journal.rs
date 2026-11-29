@@ -80,7 +80,8 @@ pub(super) fn create_replacement_collection(
 ) -> Result<bool> {
     if session.tx.is_none()
         || !session.ddl_undo.iter().any(|undo| match undo {
-            DdlUndo::RestoreFromRecycleBin { target, .. } => target == name,
+            DdlUndo::RestoreFromRecycleBin { target, .. }
+            | DdlUndo::RestoreScopedRecycleMove { target, .. } => target == name,
             DdlUndo::RestoreRenameJournal { old_table, .. } => old_table == name,
             _ => false,
         })
@@ -110,6 +111,7 @@ pub(super) fn create_replacement_collection(
         creation_receipt: None,
     });
     stage("recreate_intent");
+    let access = replacement_scope(session, name, &storage)?;
     let owner = session.tx.take().expect("explicit replacement transaction");
     let created = session
         .db_mut()
@@ -126,6 +128,7 @@ pub(super) fn create_replacement_collection(
     stage("recreate_backing");
     session.db_mut()?.rename_collection(&storage, name)?;
     stage("recreate_name");
+    drop(access);
     session
         .tx
         .as_mut()
@@ -133,6 +136,40 @@ pub(super) fn create_replacement_collection(
         .delete_many_with_statement_snapshots(CREATIONS, [(&storage, sequence)])?;
     stage("recreate_decision");
     Ok(true)
+}
+
+fn replacement_scope(
+    session: &SqlSession<'_>,
+    name: &str,
+    storage: &str,
+) -> Result<Option<bicdb_core::CatalogScopeAccess>> {
+    let id = session.ddl_undo.iter().rev().find_map(|undo| match undo {
+        DdlUndo::RestoreScopedRecycleMove { bin_name, target } if target == name => {
+            Some(bin_name.as_str())
+        }
+        _ => None,
+    });
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let db = session.db_ref();
+    let scope = db
+        .catalog_scope_for_context(id)?
+        .ok_or_else(|| SqlError::InvalidSql("replacement lost its scoped recycle move".into()))?;
+    if !has_undecided_scoped_move(db, id)? {
+        return Err(SqlError::InvalidSql(
+            "replacement requires an undecided recycle move".into(),
+        ));
+    }
+    session
+        .tx
+        .as_ref()
+        .expect("transactional replacement")
+        .check_catalog_scope_owner(&scope)?;
+    Ok(Some(db.enter_catalog_scope_with_publication_resources(
+        &scope,
+        &[storage.to_string()],
+    )?))
 }
 
 fn validate_creation(intent: &CreationIntent, id: &str) -> Result<()> {
@@ -250,6 +287,17 @@ fn rollback_creation_with_owner(
                 delete_sequence(db, &sequence.name)?;
             }
         }
+        let _access = if contexts.iter().any(|id| is_recycle_bin_name(id)) {
+            super::rename_journal::record_mutation_access(
+                db,
+                owner.as_deref(),
+                contexts,
+                SCHEMA_COLLECTION,
+                &intent.table,
+            )?
+        } else {
+            None
+        };
         match (owner.as_deref_mut(), receipt) {
             (Some(owner), Some(receipt)) => db.undo_created_collection(owner, receipt)?,
             _ => {
@@ -295,6 +343,15 @@ struct MoveIntent {
     order: u64,
     #[serde(default)]
     restore: Option<RestorePlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backing: Option<ScopedMoveBacking>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ScopedMoveBacking {
+    storage: String,
+    namespace_id: uuid::Uuid,
+    records: Vec<(String, String)>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct RestorePlan {
@@ -307,7 +364,7 @@ pub(super) struct RestorePlan {
 pub(super) fn prepare(db: &mut BicDb, entry: &RecycleBinEntry) -> Result<u64> {
     db.enable_sql_catalog_intents()?;
     db.create_collection(INTENTS)?;
-    prepare_inner(db, entry, None)
+    prepare_inner(db, entry, None, None)
 }
 pub(super) fn prepare_restore(
     db: &mut BicDb,
@@ -316,12 +373,13 @@ pub(super) fn prepare_restore(
 ) -> Result<u64> {
     db.enable_sql_catalog_intents()?;
     db.create_collection(INTENTS)?;
-    prepare_inner(db, entry, Some(plan))
+    prepare_inner(db, entry, Some(plan), None)
 }
 fn prepare_inner(
     db: &mut BicDb,
     entry: &RecycleBinEntry,
     restore: Option<RestorePlan>,
+    backing: Option<ScopedMoveBacking>,
 ) -> Result<u64> {
     let source = if restore.is_some() {
         &entry.bin_name
@@ -339,6 +397,7 @@ fn prepare_inner(
         definitions,
         order: tx.id().0,
         restore,
+        backing,
     };
     let id = intent
         .restore
@@ -350,6 +409,213 @@ fn prepare_inner(
         Record::new(id).with_metadata(serde_json::to_value(&intent)?),
     )?;
     Ok(tx.commit_with_sequence()?)
+}
+
+fn load_scoped_move(db: &BicDb, id: &str) -> Result<Option<MoveIntent>> {
+    let Some(record) = db.get(INTENTS, id)? else {
+        return Ok(None);
+    };
+    let intent: MoveIntent = serde_json::from_value(record.metadata.clone())?;
+    if intent.entry.bin_name != id || intent.restore.is_some() || intent.backing.is_none() {
+        return Err(SqlError::InvalidSql(
+            "invalid scoped recycle move intent identity".into(),
+        ));
+    }
+    validate_scoped_drop(db, &intent)?;
+    Ok(Some(intent))
+}
+
+fn validate_scoped_drop(db: &BicDb, intent: &MoveIntent) -> Result<()> {
+    db.require_sql_scoped_recycle_move_v1()?;
+    let entry = &intent.entry;
+    require_user_relation_name(&entry.table)?;
+    if !entry
+        .bin_name
+        .strip_prefix("__bicdb_bin_")
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+        || entry.schema.name != entry.table
+        || !intent.definitions.is_empty()
+        || !entry.indexes.is_empty()
+        || !entry.schema.indexes.is_empty()
+        || intent.restore.is_some()
+    {
+        return Err(SqlError::InvalidSql(
+            "scoped recycle move changed source or destination identity".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn has_undecided_scoped_move(db: &BicDb, id: &str) -> Result<bool> {
+    Ok(load_scoped_move(db, id)?.is_some())
+}
+
+pub(super) fn finish_scoped_move(db: &BicDb, id: &str) -> Result<()> {
+    if has_undecided_scoped_move(db, id)? {
+        return Err(SqlError::InvalidSql(
+            "cannot release an undecided recycle move scope".into(),
+        ));
+    }
+    if let Some(scope) = db.catalog_scope_for_context(id)? {
+        db.finish_catalog_scope(&scope)?;
+    }
+    Ok(())
+}
+
+fn scoped_move_resources(
+    db: &BicDb,
+    entry: &RecycleBinEntry,
+) -> Result<(Vec<String>, Vec<(String, String)>)> {
+    let mut names = vec![entry.table.clone(), entry.bin_name.clone()];
+    names.extend(
+        db.catalog_operation_scope_collections()
+            .iter()
+            .map(|name| (*name).into()),
+    );
+    let mut records = vec![
+        (SCHEMA_COLLECTION.into(), entry.table.clone()),
+        (INTENTS.into(), entry.bin_name.clone()),
+        (PURGES.into(), entry.bin_name.clone()),
+        (RECYCLE_BIN_COLLECTION.into(), entry.bin_name.clone()),
+    ];
+    for grant in &entry.grants {
+        records.push((PRIVILEGE_COLLECTION.into(), privilege_key(grant)));
+    }
+    for trigger in &entry.triggers {
+        records.push((
+            TRIGGER_COLLECTION.into(),
+            trigger_key(&entry.table, &trigger.name),
+        ));
+    }
+    for sequence in &entry.sequences {
+        records.push((SEQUENCE_COLLECTION.into(), sequence.name.clone()));
+    }
+    // A replacement created under the retained logical name can emit default
+    // ACLs that were not on the dropped table.
+    for default in list_default_privileges(db)?.into_iter().filter(|default| {
+        default.object_type == PrivilegeObjectType::Table
+            && default.grantor.eq_ignore_ascii_case(&entry.owner)
+            && (default.schema_name == "*"
+                || default
+                    .schema_name
+                    .eq_ignore_ascii_case(&entry.schema.schema_name))
+    }) {
+        let grant = PrivilegeGrant {
+            column: None,
+            object_type: PrivilegeObjectType::Table,
+            object_name: entry.table.clone(),
+            grantee: default.grantee,
+            privilege: default.privilege,
+        };
+        records.push((PRIVILEGE_COLLECTION.into(), privilege_key(&grant)));
+    }
+    Ok((names, records))
+}
+
+pub(super) fn prepare_scoped_move(
+    session: &mut SqlSession<'_>,
+    entry: &RecycleBinEntry,
+) -> Result<(u64, bicdb_core::CatalogScopeAccess)> {
+    let (names, records) = scoped_move_resources(session.db_ref(), entry)?;
+    let namespace_id = session
+        .db_ref()
+        .local_namespace_identity(&entry.table)?
+        .ok_or_else(|| {
+            SqlError::InvalidSql("recycle move lacks an exact namespace identity".into())
+        })?;
+    let storage = session
+        .db_ref()
+        .collections()
+        .into_iter()
+        .find(|meta| meta.name == entry.table)
+        .map(|meta| meta.storage().to_string())
+        .ok_or_else(|| SqlError::InvalidSql("recycle move source does not exist".into()))?;
+    {
+        let db = session.db_mut()?;
+        db.enable_sql_catalog_intents()?;
+        // Reserve record identities only after the catalog backings exist.
+        for collection in [
+            INTENTS,
+            PURGES,
+            RECYCLE_BIN_COLLECTION,
+            PRIVILEGE_COLLECTION,
+        ] {
+            db.create_collection(collection)?;
+        }
+    }
+    let owner = session.tx.as_ref().expect("transactional recycle move");
+    if session
+        .db_ref()
+        .collection_row_lock_holders(&entry.table)
+        .iter()
+        .any(|id| *id != owner.id())
+    {
+        return Err(BicDbError::TransactionConflict(
+            "cannot drop table while another transaction holds its row locks".into(),
+        )
+        .into());
+    }
+    let scope = owner.reserve_catalog_resources(&names, &records)?;
+    let mut scope_releasable = true;
+    let prepared = (|| -> Result<_> {
+        let access = session.db_ref().enter_catalog_scope(&scope)?;
+        session.db_ref().enable_sql_scoped_recycle_move_v1()?;
+        // Keep admission if journal publication or its cleanup has an
+        // uncertain outcome. No backing mutation is allowed in that case.
+        scope_releasable = false;
+        let sequence = prepare_inner(
+            session.db_mut()?,
+            entry,
+            None,
+            Some(ScopedMoveBacking {
+                storage,
+                namespace_id,
+                records,
+            }),
+        )?;
+        let owner = session.tx.as_ref().expect("transactional recycle move");
+        if let Err(error) = owner.retain_catalog_scope(&scope, &entry.bin_name) {
+            clear(session.db_mut()?, &entry.bin_name)?;
+            scope_releasable = true;
+            return Err(error.into());
+        }
+        Ok((sequence, access))
+    })();
+    if prepared.is_err() && scope_releasable {
+        let owner = session.tx.as_ref().expect("transactional recycle move");
+        let _ = owner.release_catalog_scope(&scope);
+    }
+    prepared
+}
+
+pub(super) fn undo_scoped_move(session: &mut SqlSession<'_>, id: &str) -> Result<()> {
+    let db = session.db_ref();
+    let Some(intent) = load_scoped_move(db, id)? else {
+        return finish_scoped_move(db, id);
+    };
+    let scope = db
+        .catalog_scope_for_context(id)?
+        .ok_or_else(|| SqlError::InvalidSql("missing live recycle move scope".into()))?;
+    match session.tx.as_ref() {
+        Some(owner) => owner.check_catalog_scope_owner(&scope)?,
+        None => db.resume_catalog_scope_for_recovery(&scope)?,
+    }
+    let entry = &intent.entry;
+    let backing = intent.backing.as_ref().expect("validated scoped move");
+    db.check_catalog_scope_resources(
+        &scope,
+        &[entry.table.clone(), entry.bin_name.clone()],
+        &backing.records,
+    )?;
+    let access = db.enter_catalog_scope(&scope)?;
+    let mut owner = session.tx.take();
+    let result = session
+        .db_mut()
+        .and_then(|db| rollback_drop_move(db, &intent, owner.as_mut()));
+    session.tx = owner;
+    drop(access);
+    result?;
+    finish_scoped_move(session.db_ref(), id)
 }
 pub(super) fn decide(session: &mut SqlSession<'_>, bin: &str, sequence: u64) -> Result<()> {
     match session.tx.as_mut() {
@@ -472,6 +738,9 @@ pub(super) fn recover(db: &mut BicDb) -> Result<usize> {
                     "recycle intent identity mismatch".into(),
                 ));
             }
+            if intent.backing.is_some() {
+                validate_scoped_drop(db, &intent)?;
+            }
             Ok(intent)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -526,83 +795,7 @@ pub(super) fn recover(db: &mut BicDb) -> Result<usize> {
             repaired += 1;
             continue;
         }
-        let entry = &intent.entry;
-        let collections = db.collections();
-        let original = collections.iter().any(|c| c.name == entry.table);
-        let bin = collections.iter().any(|c| c.name == entry.bin_name);
-        if original == bin {
-            return Err(SqlError::InvalidSql(format!(
-                "ambiguous pending recycle intent {}: expected exactly one backing collection",
-                entry.bin_name
-            )));
-        }
-        // Validate all index identities before changing names. An original
-        // namespace reused by another object must survive for diagnosis.
-        let indexes = db.index_definitions();
-        let mut renames = Vec::new();
-        for definition in &intent.definitions {
-            let scoped = entry
-                .indexes
-                .iter()
-                .find(|(_, name)| name == &definition.name)
-                .map(|(name, _)| name)
-                .ok_or_else(|| {
-                    SqlError::InvalidSql("recycle intent missing index mapping".into())
-                })?;
-            let matches = indexes
-                .iter()
-                .filter(|index| index.name == definition.name || index.name == *scoped)
-                .collect::<Vec<_>>();
-            let [current] = matches.as_slice() else {
-                return Err(SqlError::InvalidSql(format!(
-                    "ambiguous pending recycle index {}",
-                    definition.name
-                )));
-            };
-            let mut expected = definition.clone();
-            expected.name = current.name.clone();
-            expected.collection = if bin {
-                entry.bin_name.clone()
-            } else {
-                entry.table.clone()
-            };
-            if **current != expected {
-                return Err(SqlError::InvalidSql(format!(
-                    "pending recycle index {} has conflicting definition",
-                    current.name
-                )));
-            }
-            if current.name != definition.name {
-                renames.push((current.name.clone(), definition.name.clone()));
-            }
-        }
-        if bin {
-            db.rename_collection(&entry.bin_name, &entry.table)?;
-        }
-        for (from, to) in renames {
-            if !db.rename_index(&from, &to)? {
-                return Err(SqlError::InvalidSql(format!(
-                    "pending recycle index {from} disappeared"
-                )));
-            }
-        }
-        save_schema(db, &entry.schema)?;
-        for grant in &entry.grants {
-            save_privilege(db, grant)?;
-        }
-        for trigger in &entry.triggers {
-            save_trigger(db, trigger)?;
-        }
-        for sequence in &entry.sequences {
-            save_sequence(db, sequence)?;
-        }
-        if list_recycle_bin(db)?
-            .iter()
-            .any(|e| e.bin_name == entry.bin_name)
-        {
-            delete_recycle_bin_entry(db, &entry.bin_name)?;
-        }
-        clear(db, &entry.bin_name)?;
+        rollback_drop_move(db, &intent, None)?;
         repaired += 1;
     }
     super::rename_journal::collect_orphans(db)?;
@@ -702,6 +895,126 @@ pub(super) fn undo_restore(session: &mut SqlSession<'_>, id: &str) -> Result<()>
         session.rename_recycle_collection(&plan.target, &intent.entry.bin_name)?;
     }
     rollback_restore(session.db_mut()?, &intent)
+}
+
+fn rollback_drop_move(
+    db: &mut BicDb,
+    intent: &MoveIntent,
+    owner: Option<&mut Transaction>,
+) -> Result<()> {
+    let entry = &intent.entry;
+    let collections = db.collections();
+    let original = collections.iter().any(|c| c.name == entry.table);
+    let bin = collections.iter().any(|c| c.name == entry.bin_name);
+    if let Some(backing) = &intent.backing {
+        validate_scoped_drop(db, intent)?;
+        let expected_name = if bin { &entry.bin_name } else { &entry.table };
+        let (storage, namespace) = db
+            .resolve_native_backing(&backing.storage, backing.namespace_id)?
+            .ok_or_else(|| {
+                SqlError::InvalidSql("scoped recycle move lost its original backing".into())
+            })?;
+        if !collections.iter().any(|meta| {
+            &meta.name == expected_name
+                && meta.storage() == storage
+                && meta.local_namespace_id == Some(namespace)
+        }) {
+            return Err(SqlError::InvalidSql(
+                "scoped recycle move found a different actual backing".into(),
+            ));
+        }
+        if db
+            .index_definitions()
+            .iter()
+            .any(|definition| &definition.collection == expected_name)
+            || db.has_vector_index(expected_name)
+            || db.flashback_config(expected_name)?.is_some()
+        {
+            return Err(SqlError::InvalidSql(
+                "scoped recycle move found unreserved backing dependencies".into(),
+            ));
+        }
+    }
+    if original == bin {
+        return Err(SqlError::InvalidSql(format!(
+            "ambiguous pending recycle intent {}: expected exactly one backing collection",
+            entry.bin_name
+        )));
+    }
+    // Validate all index identities before changing names. An original
+    // namespace reused by another object must survive for diagnosis.
+    let indexes = db.index_definitions();
+    let mut renames = Vec::new();
+    for definition in &intent.definitions {
+        let scoped = entry
+            .indexes
+            .iter()
+            .find(|(_, name)| name == &definition.name)
+            .map(|(name, _)| name)
+            .ok_or_else(|| SqlError::InvalidSql("recycle intent missing index mapping".into()))?;
+        let matches = indexes
+            .iter()
+            .filter(|index| index.name == definition.name || index.name == *scoped)
+            .collect::<Vec<_>>();
+        let [current] = matches.as_slice() else {
+            return Err(SqlError::InvalidSql(format!(
+                "ambiguous pending recycle index {}",
+                definition.name
+            )));
+        };
+        let mut expected = definition.clone();
+        expected.name = current.name.clone();
+        expected.collection = if bin {
+            entry.bin_name.clone()
+        } else {
+            entry.table.clone()
+        };
+        if **current != expected {
+            return Err(SqlError::InvalidSql(format!(
+                "pending recycle index {} has conflicting definition",
+                current.name
+            )));
+        }
+        if current.name != definition.name {
+            renames.push((current.name.clone(), definition.name.clone()));
+        }
+    }
+    if bin {
+        if let Some(owner) = owner {
+            db.rename_collection_preserving_pending_writes(owner, &entry.bin_name, &entry.table)?;
+        } else {
+            db.rename_collection(&entry.bin_name, &entry.table)?;
+        }
+    }
+    for (from, to) in renames {
+        if !db.rename_index(&from, &to)? {
+            return Err(SqlError::InvalidSql(format!(
+                "pending recycle index {from} disappeared"
+            )));
+        }
+    }
+    save_schema(db, &entry.schema)?;
+    for grant in &entry.grants {
+        save_privilege(db, grant)?;
+    }
+    for trigger in &entry.triggers {
+        save_trigger(db, trigger)?;
+    }
+    for sequence in &entry.sequences {
+        save_sequence(db, sequence)?;
+    }
+    let has_entry = if intent.backing.is_some() {
+        db.get(RECYCLE_BIN_COLLECTION, &entry.bin_name)?.is_some()
+    } else {
+        list_recycle_bin(db)?
+            .iter()
+            .any(|e| e.bin_name == entry.bin_name)
+    };
+    if has_entry {
+        delete_recycle_bin_entry(db, &entry.bin_name)?;
+    }
+    clear(db, &entry.bin_name)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -765,6 +765,14 @@ pub(crate) fn result_column_types_inner(
                     return Ok(oid);
                 }
             }
+            // A session-resolved citext declaration already carries its
+            // exact schema. The generic source-SQL fallback has no session
+            // path and can resolve the same spelling to a different type.
+            if let (Some(db), Some(Some(type_name))) = (db, result.column_types.get(idx)) {
+                if let Some(oid) = bicdb_sql::pg_citext_type_oid_by_name(db, type_name)? {
+                    return Ok(oid);
+                }
+            }
             if let Some(Some(type_name)) = query_inferred.get(idx) {
                 return match db {
                     Some(db) => require_type_oid_with_db(db, type_name),

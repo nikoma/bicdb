@@ -90,6 +90,307 @@ fn server_paged_identity_trigger_and_row_lock_survive_cold_reopen() {
 }
 
 #[test]
+fn pg_stat_activity_catalog_uses_the_live_view_definition() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute("CREATE SCHEMA activity_catalog_control")
+        .unwrap();
+    session
+        .execute("CREATE TABLE activity_catalog_control.pg_stat_activity (local_id int4)")
+        .unwrap();
+
+    let relation = session
+        .execute(
+            "SELECT oid, relname, relnamespace, reltype, relkind, relnatts, relowner, relfilenode \
+             FROM pg_catalog.pg_class WHERE oid = to_regclass('pg_catalog.pg_stat_activity')",
+        )
+        .unwrap();
+    assert_eq!(
+        relation.rows,
+        vec![vec![
+            SqlValue::Int(12226),
+            SqlValue::String("pg_stat_activity".into()),
+            SqlValue::Int(11),
+            SqlValue::Int(12228),
+            SqlValue::String("v".into()),
+            SqlValue::Int(22),
+            SqlValue::Int(10),
+            SqlValue::Int(0),
+        ]]
+    );
+
+    let joined = session
+        .execute(
+            "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid \
+             WHERE c.relkind = 'v' AND c.relname = 'pg_stat_activity' AND n.nspname = 'pg_catalog'",
+        )
+        .unwrap();
+    assert_eq!(
+        joined.rows,
+        vec![vec![SqlValue::String("pg_stat_activity".into())]]
+    );
+    let joined_oid = session
+        .execute(
+            "SELECT c.oid, n.nspname FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid \
+             WHERE c.relkind = 'v' AND c.relname = 'pg_stat_activity' AND n.nspname = 'pg_catalog'",
+        )
+        .unwrap();
+    assert_eq!(
+        joined_oid.rows,
+        vec![vec![
+            SqlValue::Int(12226),
+            SqlValue::String("pg_catalog".into())
+        ]]
+    );
+
+    let attributes = session
+        .execute(
+            "SELECT attnum, attname, atttypid FROM pg_attribute \
+             WHERE attrelid = 'pg_stat_activity'::regclass ORDER BY attnum",
+        )
+        .unwrap();
+    let expected_attributes = crate::stat_activity::COLUMNS
+        .iter()
+        .enumerate()
+        .map(|(index, &(name, pg_type))| {
+            vec![
+                SqlValue::Int((index + 1) as i64),
+                SqlValue::String(name.into()),
+                SqlValue::Int(pg_type_oid(pg_type)),
+            ]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(attributes.rows, expected_attributes);
+
+    let view = session
+        .execute("SELECT * FROM pg_catalog.pg_stat_activity LIMIT 0")
+        .unwrap();
+    assert!(view.rows.is_empty());
+    assert_eq!(
+        view.columns,
+        crate::stat_activity::COLUMNS
+            .iter()
+            .map(|&(name, _)| name.to_string())
+            .collect::<Vec<_>>(),
+    );
+
+    let types = session
+        .execute(
+            "SELECT oid, typname, typrelid, typelem, typarray, typtype FROM pg_type \
+             WHERE oid IN (12227, 12228) ORDER BY oid",
+        )
+        .unwrap();
+    assert_eq!(
+        types.rows,
+        vec![
+            vec![
+                SqlValue::Int(12227),
+                SqlValue::String("_pg_stat_activity".into()),
+                SqlValue::Int(0),
+                SqlValue::Int(12228),
+                SqlValue::Int(0),
+                SqlValue::String("b".into()),
+            ],
+            vec![
+                SqlValue::Int(12228),
+                SqlValue::String("pg_stat_activity".into()),
+                SqlValue::Int(12226),
+                SqlValue::Int(0),
+                SqlValue::Int(12227),
+                SqlValue::String("c".into()),
+            ],
+        ]
+    );
+    drop(session);
+
+    assert_eq!(
+        resolve_regclass_name(&db, 12226).unwrap().as_deref(),
+        Some("pg_stat_activity")
+    );
+    assert_eq!(
+        resolve_regclass_oid(&db, "public.pg_stat_activity").unwrap(),
+        None
+    );
+    let user_oid = resolve_regclass_oid(&db, "activity_catalog_control.pg_stat_activity")
+        .unwrap()
+        .unwrap();
+    assert_ne!(user_oid, 12226);
+    let user_attributes = pg_attribute_rows_for_attrelid(&db, user_oid).unwrap();
+    assert!(user_attributes
+        .iter()
+        .any(|row| row.get("attname") == Some(&SqlValue::String("local_id".into()))));
+    assert_eq!(
+        resolve_regtype_oid(&db, "pg_catalog.pg_stat_activity").unwrap(),
+        Some(12228)
+    );
+    assert_eq!(
+        resolve_regtype_oid(&db, "pg_stat_activity[]").unwrap(),
+        Some(12227)
+    );
+    assert_eq!(
+        resolve_regtype_oid(&db, "pg_catalog.\"PG_STAT_ACTIVITY\"").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn pg_stat_activity_catalog_preserves_stored_shadow_identities() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    {
+        let mut session = SqlSession::new(&mut db);
+        session
+            .execute("CREATE TABLE public.pg_stat_activity (local_id int4)")
+            .unwrap();
+        session
+            .execute("INSERT INTO public.pg_stat_activity VALUES (7)")
+            .unwrap();
+        assert_eq!(
+            session
+                .execute("SELECT local_id FROM public.pg_stat_activity")
+                .unwrap()
+                .rows,
+            vec![vec![SqlValue::Int(7)]]
+        );
+        assert_eq!(
+            session
+                .execute("SELECT pid FROM pg_catalog.pg_stat_activity LIMIT 0")
+                .unwrap()
+                .columns,
+            vec!["pid".to_string()]
+        );
+    }
+    let public_oid = resolve_regclass_oid(&db, "public.pg_stat_activity")
+        .unwrap()
+        .unwrap();
+    assert_ne!(public_oid, 12226);
+    assert_eq!(
+        resolve_regclass_oid(&db, "pg_stat_activity").unwrap(),
+        Some(12226)
+    );
+    assert_eq!(
+        resolve_regclass_name(&db, 12226).unwrap().as_deref(),
+        Some("pg_stat_activity")
+    );
+    {
+        let mut session = SqlSession::new(&mut db);
+        // BicDB historically allowed a superuser-owned stored view here.
+        session
+            .execute("CREATE VIEW pg_catalog.pg_stat_activity AS SELECT 23 AS legacy_column")
+            .unwrap();
+        assert_eq!(
+            session
+                .execute("SELECT legacy_column FROM pg_catalog.pg_stat_activity")
+                .unwrap()
+                .rows,
+            vec![vec![SqlValue::Int(23)]]
+        );
+        assert_eq!(
+            session
+                .execute("SELECT legacy_column FROM pg_stat_activity")
+                .unwrap()
+                .rows,
+            vec![vec![SqlValue::Int(23)]]
+        );
+    }
+    let legacy_oid = resolve_regclass_oid(&db, "pg_catalog.pg_stat_activity")
+        .unwrap()
+        .unwrap();
+    assert_ne!(legacy_oid, public_oid);
+    assert_ne!(legacy_oid, 12226);
+    assert_eq!(
+        resolve_regclass_oid(&db, "pg_stat_activity").unwrap(),
+        Some(legacy_oid)
+    );
+    assert_eq!(resolve_regclass_name(&db, 12226).unwrap(), None);
+    assert!(pg_attribute_rows_for_attrelid(&db, 12226)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        resolve_regclass_name(&db, legacy_oid).unwrap().as_deref(),
+        Some("pg_catalog.pg_stat_activity")
+    );
+}
+
+#[test]
+fn pg_stat_activity_uses_catalog_and_temp_search_path_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let mut sql = SqlSession::new(&mut db);
+    sql.execute("CREATE TABLE public.pg_stat_activity (marker int4)")
+        .unwrap();
+    sql.execute("INSERT INTO public.pg_stat_activity VALUES (7)")
+        .unwrap();
+
+    let catalog_ids =
+        "SELECT 'pg_stat_activity'::regclass::oid, +         'pg_stat_activity'::regtype::oid, 'pg_stat_activity[]'::regtype::oid";
+    assert_eq!(
+        sql.execute(catalog_ids).unwrap().rows,
+        vec![vec![
+            SqlValue::Int(12226),
+            SqlValue::Int(12228),
+            SqlValue::Int(12227)
+        ]]
+    );
+    assert_eq!(
+        sql.execute("SELECT pid FROM pg_stat_activity LIMIT 0")
+            .unwrap()
+            .columns,
+        vec!["pid".to_string()]
+    );
+    assert_eq!(
+        sql.execute(
+            "WITH pg_stat_activity AS (SELECT 5 AS marker) SELECT marker FROM pg_stat_activity"
+        )
+        .unwrap()
+        .rows,
+        vec![vec![SqlValue::Int(5)]]
+    );
+
+    sql.execute("SET search_path = public, pg_catalog").unwrap();
+    let public_ids = sql
+        .execute(
+            "SELECT 'public.pg_stat_activity'::regclass::oid, +             'public.pg_stat_activity'::regtype::oid, 'public.pg_stat_activity[]'::regtype::oid",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(sql.execute(catalog_ids).unwrap().rows, public_ids);
+    assert_eq!(
+        sql.execute("SELECT marker FROM pg_stat_activity")
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::Int(7)]]
+    );
+
+    sql.execute("RESET search_path").unwrap();
+    sql.execute("CREATE TEMP TABLE pg_stat_activity (marker int4)")
+        .unwrap();
+    sql.execute("INSERT INTO pg_temp.pg_stat_activity VALUES (19)")
+        .unwrap();
+    let temp = sql.temp_schema_name().unwrap();
+    let temp_ids = sql
+        .execute(&format!(
+            "SELECT 'pg_temp.pg_stat_activity'::regclass::oid, +             '{temp}.pg_stat_activity'::regtype::oid, '{temp}.pg_stat_activity[]'::regtype::oid"
+        ))
+        .unwrap()
+        .rows;
+    assert_ne!(temp_ids, public_ids);
+    assert_eq!(sql.execute(catalog_ids).unwrap().rows, temp_ids);
+    assert_eq!(
+        sql.execute("SELECT marker FROM pg_stat_activity")
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::Int(19)]]
+    );
+
+    sql.execute("SET search_path = public, pg_catalog, pg_temp")
+        .unwrap();
+    assert_eq!(sql.execute(catalog_ids).unwrap().rows, public_ids);
+}
+
+#[test]
 fn catalog_oid_null_prunes_correlated_catalogue_work() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = BicDb::open(dir.path()).unwrap();
@@ -5989,7 +6290,7 @@ fn pg_class_pushdown_follows_pg_index_join_to_filtered_table_indexes() {
                AND t.relname = 'catalog_target'
                AND n.nspname = 'public'",
     );
-    let rows = virtual_rows_with_selection(&db, "pg_class", "i", Some(&selection)).unwrap();
+    let rows = virtual_rows_with_selection(&db, None, "pg_class", "i", Some(&selection)).unwrap();
     let names = rows
         .iter()
         .map(|row| match virtual_cell(row, "relname") {
@@ -6065,7 +6366,8 @@ fn pg_constraint_pushdown_follows_pg_class_join_to_filtered_relation() {
                AND nsp.nspname = 'public'
                AND rel.relname = 'constraint_target'",
     );
-    let rows = virtual_rows_with_selection(&db, "pg_constraint", "con", Some(&selection)).unwrap();
+    let rows =
+        virtual_rows_with_selection(&db, None, "pg_constraint", "con", Some(&selection)).unwrap();
 
     assert_eq!(rows.len(), 1);
     assert_eq!(
@@ -6479,7 +6781,8 @@ fn pg_class_pushdown_follows_joined_relid_to_regclass_filter() {
                ON pg_stat_user_tables.relid = pg_class.oid
              WHERE pg_stat_user_tables.relid = to_regclass('stat_target')",
     );
-    let rows = virtual_rows_with_selection(&db, "pg_class", "pg_class", Some(&selection)).unwrap();
+    let rows =
+        virtual_rows_with_selection(&db, None, "pg_class", "pg_class", Some(&selection)).unwrap();
 
     assert_eq!(rows.len(), 1);
     assert_eq!(

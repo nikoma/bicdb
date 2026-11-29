@@ -1297,7 +1297,10 @@ pub(crate) fn eval_virtual_value(
             if let Some(value) = eval_fts_function_value(&name, &args, Some(&arg_types))? {
                 return Ok(value);
             }
-            if matches!(name.as_str(), "concat" | "pg_catalog.concat") {
+            if matches!(
+                name.as_str(),
+                "concat" | "pg_catalog.concat" | "pg_size_pretty" | "pg_catalog.pg_size_pretty"
+            ) {
                 if let Some(value) =
                     eval_compatibility_function_value(&name, &args, Some(&arg_types))?
                 {
@@ -1531,6 +1534,10 @@ pub(crate) fn execute_builtin_function_with_engine(
             | "pg_last_wal_replay_lsn"
             | "pg_wal_lsn_diff"
             | "pg_database_size"
+            | "pg_relation_size"
+            | "pg_table_size"
+            | "pg_total_relation_size"
+            | "pg_indexes_size"
     ) {
         let Some(db) = db else {
             return Err(SqlError::Unsupported(format!(
@@ -1539,37 +1546,51 @@ pub(crate) fn execute_builtin_function_with_engine(
         };
         let args = function_args(function)
             .iter()
-            .map(|arg| match arg {
-                Expr::Function(nested) => {
-                    let nested_name = object_name(&nested.name)?.to_ascii_lowercase();
-                    let nested_bare = nested_name
-                        .strip_prefix("pg_catalog.")
-                        .unwrap_or(&nested_name);
-                    if matches!(
-                        nested_bare,
-                        "pg_current_wal_lsn"
-                            | "pg_current_wal_insert_lsn"
-                            | "pg_current_wal_flush_lsn"
-                            | "pg_last_wal_receive_lsn"
-                            | "pg_last_wal_replay_lsn"
-                    ) {
-                        return eval_db_catalog_function_value_with_engine(
-                            db,
-                            nested_bare,
-                            &[],
-                            tx.map(Transaction::visibility_watermark),
-                            session_gucs,
-                            query_engine,
-                        )?
-                        .ok_or_else(|| {
-                            SqlError::Unsupported(format!(
-                                "function {nested_bare} is not supported"
-                            ))
-                        });
+            .map(|arg| {
+                if matches!(
+                    bare_name,
+                    "pg_relation_size"
+                        | "pg_table_size"
+                        | "pg_total_relation_size"
+                        | "pg_indexes_size"
+                        | "pg_database_size"
+                ) {
+                    if let Some(engine) = query_engine {
+                        return engine.eval_select_constant_expr(arg);
                     }
-                    eval_constant_expr(arg)
                 }
-                _ => eval_constant_expr(arg),
+                match arg {
+                    Expr::Function(nested) => {
+                        let nested_name = object_name(&nested.name)?.to_ascii_lowercase();
+                        let nested_bare = nested_name
+                            .strip_prefix("pg_catalog.")
+                            .unwrap_or(&nested_name);
+                        if matches!(
+                            nested_bare,
+                            "pg_current_wal_lsn"
+                                | "pg_current_wal_insert_lsn"
+                                | "pg_current_wal_flush_lsn"
+                                | "pg_last_wal_receive_lsn"
+                                | "pg_last_wal_replay_lsn"
+                        ) {
+                            return eval_db_catalog_function_value_with_engine(
+                                db,
+                                nested_bare,
+                                &[],
+                                tx.map(Transaction::visibility_watermark),
+                                session_gucs,
+                                query_engine,
+                            )?
+                            .ok_or_else(|| {
+                                SqlError::Unsupported(format!(
+                                    "function {nested_bare} is not supported"
+                                ))
+                            });
+                        }
+                        eval_constant_expr(arg)
+                    }
+                    _ => eval_constant_expr(arg),
+                }
             })
             .collect::<Result<Vec<_>>>()?;
         let value = eval_db_catalog_function_value_with_engine(
@@ -1878,8 +1899,17 @@ pub(crate) fn execute_builtin_function_with_engine(
             }
             // Scalar functions shared with the row evaluator (bytea overloads first, then
             // strpos/lpad/floor/...); CEIL/FLOOR syntax is normalized into these calls.
-            if let Some(value) = eval_compatibility_function_value(other, &args, Some(&arg_types))?
-            {
+            let compatibility = if matches!(other, "pg_size_pretty" | "pg_catalog.pg_size_pretty") {
+                Some(crate::pg_float_text_functions::pg_size_pretty(
+                    db,
+                    other,
+                    &args,
+                    Some(&arg_types),
+                )?)
+            } else {
+                eval_compatibility_function_value(other, &args, Some(&arg_types))?
+            };
+            if let Some(value) = compatibility {
                 return Ok(SqlResult::new(
                     vec![name.replace("pg_catalog.", "")],
                     vec![vec![value]],
@@ -4470,7 +4500,85 @@ pub(crate) struct RawCreateIndexSchema {
     pub(crate) if_not_exists: bool,
 }
 
-pub(crate) fn parse_raw_create_index_on_only(sql: &str) -> Result<Option<RawCreateIndexSchema>> {
+pub(crate) fn concurrent_index_creation_error(in_transaction: bool) -> SqlError {
+    if in_transaction {
+        return SqlError::data_exception_public(
+            "25001",
+            "CREATE INDEX CONCURRENTLY cannot run inside a transaction block",
+            None,
+        );
+    }
+    SqlError::Unsupported(
+        "CREATE INDEX CONCURRENTLY is not supported yet: BicDB index builds \
+         currently serialize writes for the build's duration. Run CREATE INDEX \
+         (blocking) in a maintenance window, or track \
+         docs/create-index-concurrently-design.md for the non-blocking design."
+            .to_string(),
+    )
+}
+
+/// sqlparser has no `ONLY` field on CREATE INDEX. Locate the actual keyword
+/// so ordinary relation builds can use the same parsed statement as CREATE
+/// INDEX without ONLY, including all names, options, and quoted expressions.
+pub(crate) fn create_index_without_only(sql: &str) -> Option<String> {
+    use sqlparser::keywords::Keyword;
+
+    if !leading_sql_keyword(sql)?.eq_ignore_ascii_case("create")
+        || !sql
+            .as_bytes()
+            .windows(4)
+            .any(|word| word.eq_ignore_ascii_case(b"only"))
+    {
+        return None;
+    }
+    let tokens = crate::eval::rewrite_helpers::tokens_with_source(&PostgreSqlDialect {}, sql)?;
+    let mut keywords = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(position, (token, _))| match token {
+            Token::Whitespace(_) => None,
+            Token::Word(word) if word.quote_style.is_none() => Some((position, word.keyword)),
+            _ => Some((position, Keyword::NoKeyword)),
+        });
+    if keywords.next()?.1 != Keyword::CREATE {
+        return None;
+    }
+    let index = keywords.next()?.1;
+    let index = if index == Keyword::UNIQUE {
+        keywords.next()?.1
+    } else {
+        index
+    };
+    if index != Keyword::INDEX {
+        return None;
+    }
+    let (on_position, _) = keywords.find(|(_, keyword)| *keyword == Keyword::ON)?;
+    if tokens[..on_position]
+        .iter()
+        .any(|(token, _)| matches!(token, Token::SemiColon))
+    {
+        return None;
+    }
+    let (only_position, only) = keywords.next()?;
+    if only != Keyword::ONLY {
+        return None;
+    }
+    Some(
+        tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(position, (_, source))| (position != only_position).then_some(*source))
+            .collect(),
+    )
+}
+
+pub(crate) fn parse_raw_create_index_on_only(
+    sql: &str,
+    in_transaction: bool,
+) -> Result<Option<RawCreateIndexSchema>> {
+    if crate::session::has_concurrent_index_creation_prefix(sql) {
+        return Err(concurrent_index_creation_error(in_transaction));
+    }
     let mut rest = trim_sql_statement(sql);
     let Some(after_create) = strip_prefix_ci(rest, "CREATE ") else {
         return Ok(None);
@@ -4486,17 +4594,6 @@ pub(crate) fn parse_raw_create_index_on_only(sql: &str) -> Result<Option<RawCrea
         return Ok(None);
     };
     rest = after_index.trim_start();
-    if strip_prefix_ci(rest, "CONCURRENTLY ").is_some() {
-        // Same refusal as the parsed path: a silently-blocking "concurrent"
-        // build is a lie to the client. docs/create-index-concurrently-design.md.
-        return Err(SqlError::Unsupported(
-            "CREATE INDEX CONCURRENTLY is not supported yet: BicDB index builds \
-             currently serialize writes for the build's duration. Run CREATE INDEX \
-             (blocking) in a maintenance window, or track \
-             docs/create-index-concurrently-design.md for the non-blocking design."
-                .to_string(),
-        ));
-    }
     let if_not_exists = if let Some(after_if_not_exists) = strip_prefix_ci(rest, "IF NOT EXISTS ") {
         rest = after_if_not_exists.trim_start();
         true

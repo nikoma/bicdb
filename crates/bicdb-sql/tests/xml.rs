@@ -219,6 +219,131 @@ fn xmltable_applies_declared_namespaces() {
 }
 
 #[test]
+fn xmltable_namespace_prefixes_follow_sql_identifier_case() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+    let query = |prefix, xpath_prefix| {
+        format!(
+            r#"SELECT * FROM XMLTABLE(XMLNAMESPACES('urn:x' AS {prefix}),
+                 '/{xpath_prefix}:r' PASSING '<r xmlns="urn:x"><a>1</a></r>'
+                 COLUMNS a int PATH '{xpath_prefix}:a')"#
+        )
+    };
+    for (prefix, xpath_prefix) in [("P", "p"), (r#""P""#, "P")] {
+        assert_eq!(
+            session.execute(&query(prefix, xpath_prefix)).unwrap().rows,
+            [[SqlValue::Int(1)]]
+        );
+    }
+    assert_eq!(
+        session
+            .execute(&query(r#""P""#, "p"))
+            .unwrap_err()
+            .sqlstate(),
+        "10608"
+    );
+}
+
+#[test]
+fn xmltable_validates_namespace_uris_in_declaration_order() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+    for (namespaces, row_filter, state, message) in [
+        (
+            "DEFAULT NULL",
+            "'/r'",
+            "22004",
+            "namespace URI must not be null",
+        ),
+        (
+            "NULL AS p",
+            "NULL",
+            "22004",
+            "namespace URI must not be null",
+        ),
+        (
+            "DEFAULT 'urn:x', NULL AS p",
+            "'/r'",
+            "0A000",
+            "DEFAULT namespace is not supported",
+        ),
+        (
+            "NULL AS p, DEFAULT 'urn:x'",
+            "'/r'",
+            "22004",
+            "namespace URI must not be null",
+        ),
+    ] {
+        let query = format!(
+            "SELECT * FROM XMLTABLE(XMLNAMESPACES({namespaces}), {row_filter}
+               PASSING '<r/>' COLUMNS a FOR ORDINALITY)"
+        );
+        let error = session.execute(&query).unwrap_err();
+        assert_eq!(error.sqlstate(), state, "{query}");
+        assert_eq!(error.to_string(), message, "{query}");
+    }
+    assert_eq!(
+        session
+            .execute(
+                "SELECT count(*) FROM XMLTABLE(XMLNAMESPACES(NULL AS p), NULL
+                   PASSING NULL COLUMNS a FOR ORDINALITY)"
+            )
+            .unwrap()
+            .rows,
+        [[SqlValue::Int(0)]]
+    );
+}
+
+#[test]
+fn xmltable_rejects_duplicate_prefixes_during_statement_analysis() {
+    let (_dir, mut db) = session_db();
+    for (declarations, alias, message) in [
+        (
+            "'urn:a' AS P, 'urn:b' AS p",
+            "",
+            r#"namespace name "p" is not unique"#,
+        ),
+        (
+            r#"'urn:a' AS "p", 'urn:b' AS P"#,
+            " AS x(b)",
+            r#"namespace name "p" is not unique"#,
+        ),
+        (
+            "DEFAULT NULL, DEFAULT 'urn:b'",
+            "",
+            "only one default namespace is allowed",
+        ),
+    ] {
+        // A NULL document produces no rows, so executor validation would miss this.
+        let sql = format!(
+            "SELECT * FROM XMLTABLE(XMLNAMESPACES({declarations}), '/r'
+               PASSING NULL COLUMNS a FOR ORDINALITY){alias}"
+        );
+        let inferred = bicdb_sql::infer_parameter_types(&db, &sql).unwrap_err();
+        let described = bicdb_sql::infer_query_result_columns_for_describe(&db, &sql).unwrap_err();
+        let executed = SqlSession::new(&mut db).execute(&sql).unwrap_err();
+        for error in [inferred, described, executed] {
+            assert_eq!(error.sqlstate(), "42601", "{sql}");
+            assert_eq!(error.to_string(), message, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn xmltable_duplicate_checks_respect_quoted_names_and_native_calls() {
+    let (_dir, mut db) = session_db();
+    let sql = r#"SELECT a FROM XMLTABLE(XMLNAMESPACES('urn:a' AS "P", 'urn:b' AS p),
+        '/P:r' PASSING '<r xmlns="urn:a"><a xmlns="urn:b">1</a></r>' COLUMNS a int PATH 'p:a')"#;
+    assert!(bicdb_sql::infer_parameter_types(&db, sql).is_ok());
+    let mut session = SqlSession::new(&mut db);
+    assert_eq!(session.execute(sql).unwrap().rows, [[SqlValue::Int(1)]]);
+    let native = "SELECT count(*) FROM jsonb_to_recordset(bicdb_xmltable_json(NULL, '/r',
+        '[]'::jsonb, jsonb_build_array(jsonb_build_array('p', 'urn:a'),
+                                        jsonb_build_array('p', 'urn:b')))) AS x(a int)";
+    assert_eq!(session.execute(native).unwrap().rows, [[SqlValue::Int(0)]]);
+}
+
+#[test]
 fn xmlagg_orders_filters_omits_nulls_and_reports_xml_type() {
     let (_dir, mut db) = session_db();
     let mut session = SqlSession::new(&mut db);

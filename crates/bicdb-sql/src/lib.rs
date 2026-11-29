@@ -248,6 +248,7 @@ pub mod datestyle_output;
 mod datetime_input;
 mod datetime_template;
 mod overlaps;
+mod stat_activity;
 pub use datestyle_output::TemporalOutput;
 mod json_table;
 mod lock_lists;
@@ -289,8 +290,11 @@ mod hstore;
 mod identifier_truncation;
 mod inheritance;
 mod max_stack_depth;
+mod timeout_guc;
+pub use timeout_guc::postgres_timeout_milliseconds;
 mod only_rewrite;
 mod persistence_ddl;
+mod pg_encoding;
 mod pg_float_text_functions;
 mod pg_functions_more;
 mod pg_number_input;
@@ -332,7 +336,9 @@ pub(crate) use select_exec::*;
 mod catalog_identifiers;
 pub use catalog_identifiers::verify_catalog_identifiers;
 mod catalog_rows;
+mod citext;
 pub(crate) use catalog_rows::*;
+pub use citext::pg_citext_type_oid_by_name;
 mod virtual_tables;
 pub(crate) use virtual_tables::*;
 mod broker_fns;
@@ -1537,6 +1543,12 @@ fn sql_index_definitions_for_collection(db: &BicDb, collection: &str) -> Vec<Ind
         .filter(|index| {
             index.collection == collection
                 && index.predicate.is_none()
+                // The CITEXT heap binder proves folded equality separately.
+                // Generic predicates, range bounds and index-only output must
+                // not treat the folding key as ordinary column storage.
+                && !schema.as_ref().is_some_and(|schema| {
+                    index.fields.iter().any(|field| crate::citext::index_column(schema, field).is_some())
+                })
                 // Core metadata B-tree keys preserve JSON object order and
                 // scalar representation. SQL JSONB equality and ordering do
                 // not: using those keys can omit equivalent objects, confuse
@@ -3731,6 +3743,9 @@ struct PartitionOfSchema {
     bound: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     execution_version: Option<u32>,
+    /// An explicit ATTACH PARTITION connected the constraint-owned indexes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    primary_index_attached: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -4298,6 +4313,11 @@ struct IndexSchema {
     access_method: String,
     #[serde(default)]
     metadata_only: bool,
+    /// A PostgreSQL ON ONLY parent has a catalog row and no physical index.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    partition_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    included_columns: Vec<String>,
     /// `CREATE INDEX ... WHERE predicate` text of a partial index (PostgreSQL rendering for the catalog).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     predicate: Option<String>,
@@ -4648,6 +4668,8 @@ struct ExtensionSchema {
     name: String,
     schema: String,
     version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    citext_type: Option<UserTypeSchema>,
 }
 
 const FIRST_USER_TYPE_OID: i64 = 800_000;
@@ -4690,10 +4712,35 @@ impl UserTypeColumnSchema {
 
     fn formatted_name(&self) -> String {
         let suffix = if self.array { "[]" } else { "" };
-        if self.schema_name == "public" {
-            format!("{}{suffix}", self.name)
+        // Preserve components of separator-bearing domain identities as
+        // they pass through expression type metadata.
+        fn render_domain_part(name: &str) -> Cow<'_, str> {
+            if name.contains(['.', '"', '[', ']']) {
+                Cow::Owned(pg_quote_ident(name))
+            } else {
+                Cow::Borrowed(name)
+            }
+        }
+        let (schema, name) = if matches!(self.kind, UserTypeKind::Domain { .. }) {
+            (
+                render_domain_part(&self.schema_name),
+                render_domain_part(&self.name),
+            )
+        } else if self.schema_name != "public" && crate::citext::is_member(&self.kind) {
+            (
+                Cow::Owned(pg_quote_ident(&self.schema_name)),
+                Cow::Borrowed(self.name.as_str()),
+            )
         } else {
-            format!("{}.{}{suffix}", self.schema_name, self.name)
+            (
+                Cow::Borrowed(self.schema_name.as_str()),
+                Cow::Borrowed(self.name.as_str()),
+            )
+        };
+        if self.schema_name == "public" {
+            format!("{name}{suffix}")
+        } else {
+            format!("{schema}.{name}{suffix}")
         }
     }
 

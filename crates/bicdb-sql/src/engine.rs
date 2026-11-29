@@ -92,6 +92,9 @@ fn parse_inference_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
     {
         return Ok(Vec::new());
     }
+    if crate::session::role_default_privileges::is_role_default_privileges(db, sql)? {
+        return Ok(Vec::new());
+    }
     if crate::recursive_search_cycle::lower(sql).is_some() {
         let statements = parse_profiled_statements(db, sql)?;
         oracle::lock_waits::validate(db, &statements)?;

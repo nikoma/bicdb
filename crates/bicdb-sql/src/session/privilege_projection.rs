@@ -56,17 +56,35 @@ impl<'db> SqlSession<'db> {
                 });
             }
         }
-        let grantor = current_user_from_gucs(&self.session_gucs);
-        for grantee in ddl.grantees {
-            for privilege in &ddl.privileges {
+        self.update_default_privileges(
+            &current_user_from_gucs(&self.session_gucs),
+            &ddl.schema_name,
+            ddl.object_type,
+            &ddl.grantees,
+            &ddl.privileges,
+            ddl.grant,
+        )
+    }
+
+    pub(super) fn update_default_privileges(
+        &mut self,
+        owner: &str,
+        schema: &str,
+        object_type: PrivilegeObjectType,
+        grantees: &[String],
+        privileges: &[String],
+        is_grant: bool,
+    ) -> Result<()> {
+        for grantee in grantees {
+            for privilege in privileges {
                 let grant = DefaultPrivilegeGrant {
-                    grantor: grantor.clone(),
-                    schema_name: ddl.schema_name.clone(),
-                    object_type: ddl.object_type,
+                    grantor: owner.to_string(),
+                    schema_name: schema.to_string(),
+                    object_type,
                     grantee: grantee.clone(),
                     privilege: privilege.clone(),
                 };
-                if ddl.grant {
+                if is_grant {
                     self.save_session_default_privilege(&grant)?;
                 } else {
                     self.delete_session_default_privilege(&grant)?;

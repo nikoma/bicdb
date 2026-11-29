@@ -17,18 +17,18 @@ enum OwnedDdl {
     Reassign { roles: Vec<String>, to: String },
 }
 
-fn keyword(token: Option<&&Token>, word: &str) -> bool {
+pub(super) fn keyword(token: Option<&&Token>, word: &str) -> bool {
     matches!(token, Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
 }
 
 /// A role specification: a name, or CURRENT_ROLE/CURRENT_USER/SESSION_USER.
-enum RoleSpec {
+pub(super) enum RoleSpec {
     Name(String),
     Current,
     Session,
 }
 
-fn role_spec(token: Option<&&Token>) -> Option<RoleSpec> {
+pub(super) fn role_spec(token: Option<&&Token>) -> Option<RoleSpec> {
     match token? {
         Token::Word(word) if word.quote_style == Some('"') => {
             Some(RoleSpec::Name(word.value.clone()))
@@ -110,29 +110,30 @@ fn relation_sql(namespace: &str, storage: &str) -> String {
 }
 
 impl<'a> SqlSession<'a> {
+    pub(super) fn resolve_role_spec(&self, spec: RoleSpec) -> Result<String> {
+        let role = match spec {
+            RoleSpec::Name(name) => normalize_role_name(&name),
+            RoleSpec::Current => current_user_from_gucs(&self.session_gucs),
+            RoleSpec::Session => session_user_from_gucs(&self.session_gucs),
+        };
+        if !role_exists(self.db_ref(), &role)? {
+            return Err(SqlError::UndefinedRole { name: role });
+        }
+        Ok(role)
+    }
+
     pub(crate) fn execute_raw_owned_objects(&mut self, sql: &str) -> Result<Option<SqlResult>> {
         let Some((specs, to, cascade, reassign)) = parse(sql) else {
             return Ok(None);
         };
-        let resolve = |session: &Self, spec: RoleSpec| -> Result<String> {
-            let role = match spec {
-                RoleSpec::Name(name) => normalize_role_name(&name),
-                RoleSpec::Current => current_user_from_gucs(&session.session_gucs),
-                RoleSpec::Session => session_user_from_gucs(&session.session_gucs),
-            };
-            if !role_exists(session.db_ref(), &role)? {
-                return Err(SqlError::UndefinedRole { name: role });
-            }
-            Ok(role)
-        };
         let mut roles = Vec::new();
         for spec in specs {
-            roles.push(resolve(self, spec)?);
+            roles.push(self.resolve_role_spec(spec)?);
         }
         let ddl = match to {
             Some(spec) => OwnedDdl::Reassign {
                 roles,
-                to: resolve(self, spec)?,
+                to: self.resolve_role_spec(spec)?,
             },
             None => OwnedDdl::Drop { roles, cascade },
         };

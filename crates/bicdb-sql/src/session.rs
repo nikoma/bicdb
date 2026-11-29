@@ -92,6 +92,7 @@ mod raw_ddl_analyze;
 mod raw_index_fts;
 pub(crate) use raw_index_fts::role_admin_of;
 mod read_only;
+pub(crate) mod role_default_privileges;
 mod row_assignments;
 mod row_triggers;
 mod sql_cursors;
@@ -4775,6 +4776,9 @@ impl<'db> SqlSession<'db> {
             return Ok(result);
         }
 
+        if let Some(result) = self.execute_role_default_privileges(sql)? {
+            return Ok(result);
+        }
         if let Some(ddl) = parse_raw_alter_default_privileges(sql)? {
             self.execute_raw_alter_default_privileges(ddl)?;
             return Ok(SqlResult::command("ALTER DEFAULT PRIVILEGES"));

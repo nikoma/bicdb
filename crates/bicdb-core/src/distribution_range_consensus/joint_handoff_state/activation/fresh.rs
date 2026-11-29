@@ -6,19 +6,36 @@ use super::*;
 mod test_cuts;
 
 impl NativeJointCatalogueActivationReceipt {
-    pub(crate) fn require_current_with_scope(
+    fn require_current_with_scope(
         &self,
         scope: &crate::db::NativeJointBridgeReadScope<'_>,
         store: &RangeWriteStore,
+        reuse_protected_closed_lineage: bool,
     ) -> Result<()> {
-        self.require_original_writer_current(scope.database(), store)?;
+        #[cfg(not(feature = "tls-replication"))]
+        let _ = reuse_protected_closed_lineage;
+        let require_writer = || {
+            #[cfg(feature = "tls-replication")]
+            if reuse_protected_closed_lineage
+                && matches!(
+                    &self.writer_domain,
+                    crate::db::NativeJointWriterDomain::Closed(_)
+                )
+            {
+                return self.require_original_writer_current_with(|domain| {
+                    domain.require_current_in_open_scope(scope, store, &self.activated.range)
+                });
+            }
+            self.require_original_writer_current(scope.database(), store)
+        };
+        require_writer()?;
         let fact = NativeJointCatalogueActivationFact {
             store_open_id: self.store_open_id,
             activated: self.activated.clone(),
             native: self.native.clone(),
         };
         fact.require_current_with_scope(scope, store)?;
-        self.require_original_writer_current(scope.database(), store)
+        require_writer()
     }
 }
 impl RangeWriteStore {
@@ -109,7 +126,7 @@ impl RangeWriteStore {
             // while the scope is still held.
             receipt.require_original_writer_current(database, self)?;
         } else {
-            receipt.require_current_with_scope(&scope, self)?;
+            receipt.require_current_with_scope(&scope, self, false)?;
         }
         traced("original writer rechecked");
         admission.require_live()?;
@@ -279,7 +296,13 @@ impl RangeWriteStore {
             writer_root,
             cancellation: admission.cancellation().clone(),
         };
-        receipt.require_current_with_scope(&scope, self)?;
+        // The journal and Store still bind the lineage used by the pre-write
+        // CLOSED check. Keep both writer checks around the durable fact.
+        receipt.require_current_with_scope(
+            &scope,
+            self,
+            admission.has_protected_remote_open_window(),
+        )?;
         admission.require_live()?;
         admission
             .committed()

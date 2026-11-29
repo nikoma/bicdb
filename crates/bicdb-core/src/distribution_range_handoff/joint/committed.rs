@@ -48,11 +48,17 @@ impl CommittedNativeJointDecisionObservation {
         }
         Ok(result)
     }
-    pub(super) fn require_metadata_current(&self) -> Result<()> {
+    /// Check the original request and its captured MStore point. This does
+    /// not validate the sealed decision against the committed topology.
+    pub(crate) fn require_metadata_request_and_point(&self) -> Result<()> {
         self.metadata.require_live_request(self.business)?;
         if let Some(point) = &self.metadata_point {
             point.require_request(&self.metadata, self.business)?;
         }
+        Ok(())
+    }
+    pub(super) fn require_metadata_current(&self) -> Result<()> {
+        self.require_metadata_request_and_point()?;
         let data = self.native.data();
         let topology = self.metadata.committed_topology(self.business)?;
         data.require_metadata_domain(topology, self.metadata.restore_activation(self.business)?)?;

@@ -3527,6 +3527,12 @@ pub(crate) fn describe_message(
     server: &Arc<PgWireServer>,
     state: &mut ConnectionState,
 ) -> Result<()> {
+    let describe_explain = |sql: &str| {
+        if bicdb_sql::oracle::is_oracle_profile(&server.config.sql_profile) {
+            return Ok(None);
+        }
+        bicdb_sql::describe_postgres_explain(sql)
+    };
     let _prepared_catalog = PreparedStatementCatalogScope::enter(&state.prepared_catalog);
     let mut catalog_owner = connection_catalog_read_access(server, state)?;
     let temp_schema =
@@ -3561,6 +3567,15 @@ pub(crate) fn describe_message(
                     &result,
                     &[],
                     None,
+                    Some(&mut state.catalog_cache),
+                )?;
+            } else if let Some(result) = describe_explain(&statement.sql)? {
+                describe_result(
+                    stream,
+                    server,
+                    &result,
+                    &[],
+                    Some(&statement.sql),
                     Some(&mut state.catalog_cache),
                 )?;
             } else if let Some(result) = returning_describe_result(
@@ -3660,6 +3675,7 @@ pub(crate) fn describe_message(
                     portal.result_formats.clone(),
                 )
             };
+            let normalized = normalize_executable_sql(&portal_sql);
             if let Some(query) =
                 live_queries::parse_subscribe(&portal_sql).map(|subscribe| subscribe.query)
             {
@@ -3682,13 +3698,24 @@ pub(crate) fn describe_message(
                 // running the mutation during Describe.
                 no_data(stream)?;
             } else if concurrent_index::is_concurrent_index_command(&portal_sql)
-                || is_reindex_sql(&normalize_executable_sql(&portal_sql))
+                || is_reindex_sql(&normalized)
+                || (!bicdb_sql::oracle::is_oracle_profile(&server.config.sql_profile)
+                    && postgres_portal_command_has_no_rows(&normalized))
                 || bicdb_sql::is_constraint_timing_command(&portal_sql)?
                 || bicdb_sql::is_postgres_rule_command(&portal_sql)?
                 || bicdb_sql::is_postgres_text_search_ddl(&portal_sql)
                 || is_mutation_without_returning(&portal_sql)
             {
                 no_data(stream)?;
+            } else if let Some(result) = describe_explain(&portal_sql)? {
+                describe_result(
+                    stream,
+                    server,
+                    &result,
+                    &portal_result_formats,
+                    Some(&portal_source_sql),
+                    Some(&mut state.catalog_cache),
+                )?;
             } else if let Some(result) = returning_describe_result(
                 server,
                 &portal_sql,
@@ -4025,6 +4052,49 @@ pub(crate) fn close_message_with_server(
         }
     }
     Ok(())
+}
+
+/// The result shape of these PostgreSQL utility commands is known without
+/// executing them. Commands that can produce rows (CALL, EXECUTE, EXPLAIN,
+/// FETCH) require their own metadata path.
+fn postgres_portal_command_has_no_rows(normalized: &str) -> bool {
+    matches!(
+        normalized.split_ascii_whitespace().next(),
+        None | Some(
+            "abort"
+                | "alter"
+                | "analyze"
+                | "begin"
+                | "checkpoint"
+                | "cluster"
+                | "comment"
+                | "commit"
+                | "create"
+                | "deallocate"
+                | "discard"
+                | "do"
+                | "drop"
+                | "end"
+                | "grant"
+                | "listen"
+                | "lock"
+                | "move"
+                | "notify"
+                | "prepare"
+                | "refresh"
+                | "release"
+                | "reset"
+                | "revoke"
+                | "rollback"
+                | "savepoint"
+                | "security"
+                | "set"
+                | "start"
+                | "truncate"
+                | "unlisten"
+                | "vacuum"
+        )
+    )
 }
 
 pub(crate) fn is_describable_query(sql: &str) -> bool {

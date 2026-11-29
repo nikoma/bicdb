@@ -242,142 +242,147 @@ impl NativeWriterServingDomainPublication {
                 .require_current_for_store(db, store, self.closed.range())?;
             admission.require_local_current(actual_service, service, db, &writer)?;
         }
-        let journal = db.try_native_image_journal()?;
-        let physical = if protected_remote {
-            let scope = admission
-                .native()
-                .historical_cut_scope_under_journal(db, &journal)?;
-            self.closed.require_current_for_store_with_scope(
-                db,
-                store,
-                self.closed.range(),
-                Some(ClosedWriterReadScope::Release(&scope)),
-            )?;
-            admission.require_local_with_store_scope(store, &scope)?;
-            Some(scope)
-        } else {
-            None
-        };
-        if matches!(&self.publication, Publication::Unwritten) {
-            let existing: Option<ServingDomainRecord> = db.read_native_range_image_record(
-                &serving_current(writer.record.generation, self.closed.range().id),
-            )?;
-            if existing.as_ref().is_some_and(|record| {
-                Some(&record.checksum_sha256) != self.closed.record.previous_serving_sha256.as_ref()
-            }) {
+        let record = {
+            let journal = db.try_native_image_journal()?;
+            let physical = if protected_remote {
+                let scope = admission
+                    .native()
+                    .historical_cut_scope_under_journal(db, &journal)?;
+                self.closed.require_current_for_store_with_scope(
+                    db,
+                    store,
+                    self.closed.range(),
+                    Some(ClosedWriterReadScope::Release(&scope)),
+                )?;
+                admission.require_local_with_store_scope(store, &scope)?;
+                Some(scope)
+            } else {
+                None
+            };
+            if matches!(&self.publication, Publication::Unwritten) {
+                let existing: Option<ServingDomainRecord> = db.read_native_range_image_record(
+                    &serving_current(writer.record.generation, self.closed.range().id),
+                )?;
+                if existing.as_ref().is_some_and(|record| {
+                    Some(&record.checksum_sha256)
+                        != self.closed.record.previous_serving_sha256.as_ref()
+                }) {
+                    return Err(invalid(
+                        "Serving writer cannot adopt a foreign or unretained native publication",
+                    ));
+                }
+                self.publication = Publication::Prepared(ServingDomainRecord {
+                    version: 1,
+                    sequence: next_sequence(db, &writer.record)?,
+                    original: OriginalWriterBinding::from_actual(&writer.record),
+                    closed_sha256: self.closed.record.checksum_sha256.clone(),
+                    decision_sha256: self.closed.data().checksum_sha256().into(),
+                    range: self.closed.range().clone(),
+                    local: self.closed.record.local.clone(),
+                    native_bridge_sha256: admission.native().checksum_sha256().into(),
+                    catalogue_activation_sha256: admission.activation().activation_sha256()?,
+                    released_generation: generation,
+                    open_quorum_audit: quorum,
+                    post_metadata_audit: post_metadata,
+                    native_page_xid: 0,
+                    checksum_sha256: String::new(),
+                });
+            }
+            let record = match &self.publication {
+                Publication::Prepared(r) | Publication::Uncertain(r) => r.clone(),
+                _ => return Err(invalid("Serving writer lost retained publication")),
+            };
+            if record.released_generation != generation
+                || record.native_bridge_sha256 != admission.native().checksum_sha256()
+                || record.catalogue_activation_sha256
+                    != admission.activation().activation_sha256()?
+            {
                 return Err(invalid(
-                    "Serving writer cannot adopt a foreign or unretained native publication",
+                    "Serving writer fresh reconciliation replaced original open/native activation",
                 ));
             }
-            self.publication = Publication::Prepared(ServingDomainRecord {
-                version: 1,
-                sequence: next_sequence(db, &writer.record)?,
-                original: OriginalWriterBinding::from_actual(&writer.record),
-                closed_sha256: self.closed.record.checksum_sha256.clone(),
-                decision_sha256: self.closed.data().checksum_sha256().into(),
-                range: self.closed.range().clone(),
-                local: self.closed.record.local.clone(),
-                native_bridge_sha256: admission.native().checksum_sha256().into(),
-                catalogue_activation_sha256: admission.activation().activation_sha256()?,
-                released_generation: generation,
-                open_quorum_audit: quorum,
-                post_metadata_audit: post_metadata,
-                native_page_xid: 0,
-                checksum_sha256: String::new(),
-            });
-        }
-        let record = match &self.publication {
-            Publication::Prepared(r) | Publication::Uncertain(r) => r.clone(),
-            _ => return Err(invalid("Serving writer lost retained publication")),
-        };
-        if record.released_generation != generation
-            || record.native_bridge_sha256 != admission.native().checksum_sha256()
-            || record.catalogue_activation_sha256 != admission.activation().activation_sha256()?
-        {
-            return Err(invalid(
-                "Serving writer fresh reconciliation replaced original open/native activation",
-            ));
-        }
-        writer
-            .data_domains
-            .write()
-            .pending
-            .insert(self.closed.range().id);
-        if matches!(&self.publication, Publication::Prepared(_)) {
-            let mut record = record;
-            record.sequence = next_sequence(db, &writer.record)?;
-            let hook = db
-                .commit_admission
-                .try_read()
-                .ok_or_else(|| invalid("Serving writer hook busy"))?;
-            writer.require_borrowed_original_hook(db, &hook)?;
-            db.in_paged_transaction(|paged, xid| {
-                policy.require_local(db, actual_service, self.closed.slot.id())?;
-                self.closed.require_lifetime()?;
-                admission.require_live()?;
+            writer
+                .data_domains
+                .write()
+                .pending
+                .insert(self.closed.range().id);
+            if matches!(&self.publication, Publication::Prepared(_)) {
+                let mut record = record;
+                record.sequence = next_sequence(db, &writer.record)?;
+                let hook = db
+                    .commit_admission
+                    .try_read()
+                    .ok_or_else(|| invalid("Serving writer hook busy"))?;
                 writer.require_borrowed_original_hook(db, &hook)?;
-                record.native_page_xid = xid;
-                record.checksum_sha256 = record.checksum()?;
-                record.validate(&writer.record)?;
-                let mut counter = AuditCounter {
-                    version: 1,
-                    original: record.original.clone(),
-                    sequence: record.sequence,
-                    checksum_sha256: String::new(),
-                };
-                counter.checksum_sha256 = counter.checksum()?;
-                for (key, bytes) in [
-                    (
-                        counter_key(writer.record.generation),
-                        bounded_json(&counter, 16 * 1024)?,
-                    ),
-                    (
-                        archive(writer.record.generation, record.sequence),
-                        bounded_json(&record, MAX_AUDIT_BYTES)?,
-                    ),
-                    (
-                        serving_current(writer.record.generation, self.closed.range().id),
-                        bounded_json(&record, MAX_AUDIT_BYTES)?,
-                    ),
-                ] {
-                    paged
-                        .store()
-                        .put(xid, &native_key(&key), &bytes)
-                        .map_err(|e| BicDbError::PagedStorage(e.to_string()))?;
-                }
-                policy.require_local(db, actual_service, self.closed.slot.id())?;
-                self.closed.require_lifetime()?;
-                admission.require_live()?;
-                // Uncertain only from here: an error returned above aborts
-                // this transaction, so nothing of it is durable and the
-                // attempt stays Prepared (the next one takes a fresh
-                // sequence). Marked uncertain earlier, an attempt refused by
-                // a postcheck kept a record whose sequence the durable
-                // accounting never reached, and every later attempt refused
-                // with "accounting regressed". From here only the commit can
-                // fail, and its outcome is unknown.
-                self.publication = Publication::Uncertain(record.clone());
-                Ok(())
-            })?
-            .ok_or_else(|| invalid("Serving writer lost actual native page store"))?;
-            drop(hook);
-        }
-        let record = match &self.publication {
-            Publication::Uncertain(r) => r.clone(),
-            _ => return Err(invalid("Serving writer attempted audit unavailable")),
+                db.in_paged_transaction(|paged, xid| {
+                    policy.require_local(db, actual_service, self.closed.slot.id())?;
+                    self.closed.require_lifetime()?;
+                    admission.require_live()?;
+                    writer.require_borrowed_original_hook(db, &hook)?;
+                    record.native_page_xid = xid;
+                    record.checksum_sha256 = record.checksum()?;
+                    record.validate(&writer.record)?;
+                    let mut counter = AuditCounter {
+                        version: 1,
+                        original: record.original.clone(),
+                        sequence: record.sequence,
+                        checksum_sha256: String::new(),
+                    };
+                    counter.checksum_sha256 = counter.checksum()?;
+                    for (key, bytes) in [
+                        (
+                            counter_key(writer.record.generation),
+                            bounded_json(&counter, 16 * 1024)?,
+                        ),
+                        (
+                            archive(writer.record.generation, record.sequence),
+                            bounded_json(&record, MAX_AUDIT_BYTES)?,
+                        ),
+                        (
+                            serving_current(writer.record.generation, self.closed.range().id),
+                            bounded_json(&record, MAX_AUDIT_BYTES)?,
+                        ),
+                    ] {
+                        paged
+                            .store()
+                            .put(xid, &native_key(&key), &bytes)
+                            .map_err(|e| BicDbError::PagedStorage(e.to_string()))?;
+                    }
+                    policy.require_local(db, actual_service, self.closed.slot.id())?;
+                    self.closed.require_lifetime()?;
+                    admission.require_live()?;
+                    // Uncertain only from here: an error returned above aborts
+                    // this transaction, so nothing of it is durable and the
+                    // attempt stays Prepared (the next one takes a fresh
+                    // sequence). Marked uncertain earlier, an attempt refused by
+                    // a postcheck kept a record whose sequence the durable
+                    // accounting never reached, and every later attempt refused
+                    // with "accounting regressed". From here only the commit can
+                    // fail, and its outcome is unknown.
+                    self.publication = Publication::Uncertain(record.clone());
+                    Ok(())
+                })?
+                .ok_or_else(|| invalid("Serving writer lost actual native page store"))?;
+                drop(hook);
+            }
+            let record = match &self.publication {
+                Publication::Uncertain(r) => r.clone(),
+                _ => return Err(invalid("Serving writer attempted audit unavailable")),
+            };
+            if let Some(scope) = physical {
+                // This page transaction writes only the writer audit records. The
+                // same journal and Store still protect the native historical cut
+                // and both observations. Read back the exact WAL result and
+                // re-prove both local observations against that still-held cut.
+                require_serving_record_current_in_release_scope(&scope, &writer, &record)?;
+                admission.require_local_with_store_scope(store, &scope)?;
+            } else {
+                require_serving_record_current(db, &writer, &record)?;
+            }
+            record
         };
-        if let Some(scope) = physical {
-            // This page transaction writes only the writer audit records. The
-            // same journal and Store still protect the native historical cut
-            // and both observations. Read back the exact WAL result and
-            // re-prove both local observations against that still-held cut.
-            require_serving_record_current_in_release_scope(&scope, &writer, &record)?;
-            admission.require_local_with_store_scope(store, &scope)?;
-            drop(scope);
-            drop(journal);
-        } else {
-            require_serving_record_current(db, &writer, &record)?;
-            drop(journal);
+        if !protected_remote {
+            // This path acquires its own journal after the audit guard ends.
             admission.require_local_current(actual_service, service, db, &writer)?;
         }
         policy.require_local(db, actual_service, self.closed.slot.id())?;

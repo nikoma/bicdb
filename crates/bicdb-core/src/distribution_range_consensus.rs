@@ -3690,7 +3690,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
                 intent,
             )?
         };
-        let native_plan = if let Some(database) = native_database {
+        let native_admission = if let Some(database) = native_database {
             let topology = self.topology.read_recursive();
             let bootstrap = topology.range_image_bootstrap_id.ok_or_else(|| {
                 range_write_error("native admission has no committed bootstrap domain")
@@ -3712,7 +3712,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
             plan.validate_native_base(&lineage)?;
             self.transport
                 .validate_native_origin_pre_admission(&voters, &command, &plan)?;
-            Some(plan)
+            Some((database, plan, lineage))
         } else {
             None
         };
@@ -3829,8 +3829,8 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         // its actual Prepare. Nothing is counted here.
         let contact = |voter: &ClusterNodeId| -> (Result<()>, Option<Result<RangeWriteAck>>) {
             let repair_started = Instant::now();
-            let repaired = if let Some(database) = native_database {
-                self.repair_native_voter(database, &range, voter, authority)
+            let repaired = if let Some((database, _, lineage)) = &native_admission {
+                self.repair_native_voter(database, &range, voter, authority, lineage)
             } else {
                 self.repair_voter(&range, voter)
             };
@@ -4132,7 +4132,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
             }
         }
         crate::distribution_events::append_trace::checkpoint("peer_certify");
-        let native = if let (Some(database), Some(plan)) = (native_database, native_plan) {
+        let native = if let Some((database, plan, _)) = native_admission {
             let certificate = plan.certify(&certified_nodes).ok();
             let pending = match database.prepare_native_range_command(
                 &plan,

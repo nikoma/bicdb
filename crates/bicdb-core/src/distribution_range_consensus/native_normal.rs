@@ -11,10 +11,13 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         range: &RangeDescriptor,
         voter: &ClusterNodeId,
         authority: &RangeMutationAuthority<'_>,
+        lineage: &crate::db::SourceRangeImageLineage,
     ) -> Result<()> {
         let budget = CancellationToken::uncancelable()
             .child_with_deadline(Instant::now() + Duration::from_millis(NATIVE_ORDINARY_BUDGET_MS));
-        let lineage = database.current_native_range_source_lineage(range.id)?;
+        // All voters start from the actual source point retained by this
+        // command under its range mutation. Each authenticated reply still
+        // requires current source lineage and its own compatible history.
         let request = NativeOriginStatusRequest {
             cluster_id: self.cluster_id.clone(),
             bootstrap_id: lineage.bootstrap_id(),
@@ -40,7 +43,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
             });
         }
         let mut remote = remote?;
-        database.require_native_replica_prefix_compatible(&lineage, remote.reply())?;
+        database.require_native_replica_prefix_compatible(lineage, remote.reply())?;
         let local = self.local_service.lock().range_write_progress(range.id);
         if remote.reply().progress.last_index > local.last_index
             || remote.reply().progress.resolved_through > local.resolved_through
@@ -84,14 +87,14 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
             if entry.state != RangeWriteState::Applied || command.range_epoch != range.epoch {
                 return Err(range_write_error("native catch-up requires same-epoch actual Applied source; abort/historical recovery is separate"));
             }
-            database.require_native_command_materialized(&lineage, command)?;
+            database.require_native_command_materialized(lineage, command)?;
             let plan = NativeRangeCommandIntent::plan_source(
                 command,
                 range,
                 &self.topology.read_recursive(),
-                &lineage,
+                lineage,
             )?;
-            plan.validate_native_configuration(&lineage)?;
+            plan.validate_native_configuration(lineage)?;
             self.transport
                 .validate_native_origin_pre_admission(&voters, command, &plan)?;
             // Local certification is re-read from the actual service, not a
@@ -162,7 +165,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
             let next = self
                 .transport
                 .apply_native_origin(voter, command, &certificate, &budget)?;
-            database.require_native_replica_prefix_compatible(&lineage, next.reply())?;
+            database.require_native_replica_prefix_compatible(lineage, next.reply())?;
             if next.reply().command_index != Some(command.index)
                 || next.reply().command_checksum_sha256.as_deref()
                     != Some(command.checksum_sha256.as_str())

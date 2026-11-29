@@ -889,7 +889,7 @@ pub struct RangeWriteStore {
     catalogue_loaded_at_open: bool,
     #[cfg(test)]
     test_native_commit_write_error_once: bool,
-    native_activated_opens: BTreeMap<RangeId, crate::db::NativeActivatedOpenGuard>,
+    native_activated_opens: BTreeMap<RangeId, Arc<crate::db::NativeActivatedOpenGuard>>,
     native_joint_activated_opens: BTreeMap<RangeId, Arc<crate::db::NativeJointActivatedOpenGuard>>,
     native_writer_host: Option<std::sync::Weak<crate::db::NativeWriterHostState>>,
     #[cfg(feature = "tls-replication")]

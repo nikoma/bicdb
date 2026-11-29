@@ -14,7 +14,7 @@ pub(super) const CURRENT_JOINT_CATALOG_FORMAT: u32 = 16;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CurrentJointRecoveryState {
-    binding: NativeCurrentJointBinding,
+    pub(super) binding: NativeCurrentJointBinding,
     scope: RecoveryFenceScope,
     original_handoff_promise: RangeHandoffPromise,
     archived: BTreeMap<Uuid, ArchivedJointRefusal>,

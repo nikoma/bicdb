@@ -36,6 +36,41 @@ impl NativeActivatedOpenGuard {
             .map_err(crate::error::durability_error)?;
         self.generation.require_current()
     }
+
+    #[cfg(feature = "tls-replication")]
+    pub(crate) fn require_current_joint_writer_binding(
+        &self,
+        store_open: Uuid,
+        range: &crate::RangeDescriptor,
+        decision_sha256: &str,
+    ) -> Result<()> {
+        if self.scope.range_id != range.id
+            || self.scope.range_epoch != range.epoch
+            || self.scope.initiator_node_id != range.leader
+            || !matches!(
+                &self.scope.purpose,
+                crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery {
+                    joint_decision_sha256
+                } if joint_decision_sha256 == decision_sha256
+            )
+        {
+            return Err(BicDbError::Cluster(
+                "recovered writer activation changed the protected joint decision/range".into(),
+            ));
+        }
+        self.require_current(store_open, &self.scope, &self.activation_sha256)
+    }
+
+    #[cfg(feature = "tls-replication")]
+    pub(crate) fn require_released_joint_writer_binding(
+        &self,
+        store_open: Uuid,
+        range: &crate::RangeDescriptor,
+        decision_sha256: &str,
+    ) -> Result<()> {
+        self.require_current_joint_writer_binding(store_open, range, decision_sha256)?;
+        self.generation.require_released()
+    }
 }
 impl BicDb {
     pub(crate) fn native_activated_open_guard_in_scope(

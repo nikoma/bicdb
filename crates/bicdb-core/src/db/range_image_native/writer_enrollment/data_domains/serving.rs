@@ -238,12 +238,13 @@ impl NativeWriterServingDomainPublication {
                 let old_domain = domains
                     .serving
                     .insert(self.closed.range().id, actual.clone());
+                let old_recovered = domains.recovered.remove(&self.closed.range().id);
                 domains.pending.remove(&self.closed.range().id);
                 let old_attempt = std::mem::replace(
                     &mut self.publication,
                     Publication::Published(actual.clone()),
                 );
-                retired = (old_domain, old_attempt);
+                retired = (old_domain, old_recovered, old_attempt);
             }
             drop(retired);
             Ok(())

@@ -458,9 +458,7 @@ impl RangeWriteStore {
     ) -> Result<()> {
         receipt.require_current(db, self, prepared, fresh)?;
         let guard = db.native_activated_open_guard(self, prepared, receipt, fresh, frozen)?;
-        self.native_activated_opens
-            .insert(receipt.scope.range_id, guard);
-        Ok(())
+        self.retain_native_activation_open(db, receipt, frozen, guard)
     }
     pub(crate) fn arm_native_activation_open_owned(
         &mut self,
@@ -483,8 +481,45 @@ impl RangeWriteStore {
         )?;
         // Guard cannot be installed before successful full scope exit. It is
         // the existing actual-open generation binding, never a scope token.
-        self.native_activated_opens
-            .insert(receipt.scope.range_id, guard);
+        self.retain_native_activation_open(db, receipt, frozen, guard)
+    }
+
+    fn retain_native_activation_open(
+        &mut self,
+        db: &crate::BicDb,
+        receipt: &NativeActivationReceipt,
+        frozen: &crate::distribution_range_mutation::FrozenRangeMutationPermit,
+        guard: crate::db::NativeActivatedOpenGuard,
+    ) -> Result<()> {
+        let range = receipt.scope.range_id;
+        let guard = Arc::new(guard);
+        #[cfg(feature = "tls-replication")]
+        if matches!(
+            receipt.scope.purpose,
+            crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            if self
+                .selected_current_joint_scope(range)?
+                .is_none_or(|scope| !scope.same_session(&receipt.scope))
+                || frozen.owner() != receipt.scope.freeze_owner()?
+            {
+                return Err(range_write_error(
+                    "recovered writer publication changed actual activation session or freeze",
+                ));
+            }
+            let state = &self.catalog.current_joint_recoveries.as_ref().unwrap()[&range];
+            self.native_writer_host_state()?
+                .bind_recovered_joint_writer_open(
+                    db,
+                    &state.binding,
+                    frozen,
+                    self.open_id,
+                    &guard,
+                )?;
+        }
+        #[cfg(not(feature = "tls-replication"))]
+        let _ = (db, frozen);
+        self.native_activated_opens.insert(range, guard);
         Ok(())
     }
     pub(super) fn native_activated_open_allowed(&self, range: RangeId) -> Result<()> {

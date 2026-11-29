@@ -130,6 +130,26 @@ impl RangeServingGeneration {
         }
         Ok(())
     }
+
+    #[cfg(any(feature = "tls-replication", test))]
+    pub(crate) fn require_released(&self) -> Result<()> {
+        let inner = self
+            .inner
+            .upgrade()
+            .ok_or_else(|| invalid("native serving gate was dropped"))?;
+        let ranges = inner
+            .ranges
+            .try_lock()
+            .ok_or_else(|| invalid("native recovered serving gate is busy"))?;
+        if ranges.get(&self.range_id).is_some_and(|state| {
+            state.frozen.is_some() || state.frozen_owner_dropped || state.poisoned
+        }) {
+            return Err(invalid("native recovered serving still owns a freeze"));
+        }
+        // Existing ordinary mutations may finish while a new freeze waits
+        // to drain. Acquiring that freeze invalidates this generation.
+        self.require_current()
+    }
 }
 
 /// Owned rather than a borrowed/non-Send lock guard: a leader keeps this token
@@ -1153,6 +1173,27 @@ mod tests {
         RangeId::new(id).unwrap()
     }
     fn assert_send_sync<T: Send + Sync>() {}
+    #[test]
+    fn recovered_serving_generation_requires_actual_freeze_release() {
+        let gate = RangeMutationGate::default();
+        let id = range(1);
+        let frozen = gate.try_freeze(id, Uuid::now_v7()).unwrap();
+        let opened = gate.bind_serving_generation(id, &frozen).unwrap();
+        opened.require_current().unwrap();
+        assert!(opened.require_released().is_err());
+
+        drop(frozen);
+        opened.require_released().unwrap();
+        let mutation = gate.try_enter(id).unwrap();
+        opened.require_released().unwrap();
+        drop(mutation);
+
+        let replacement = gate.try_freeze(id, Uuid::now_v7()).unwrap();
+        assert!(opened.require_current().is_err());
+        drop(replacement);
+        assert!(opened.require_released().is_err());
+    }
+
     #[test]
     fn frozen_publication_owner_guard_updates_only_original_after_checks() {
         let gate = RangeMutationGate::default();

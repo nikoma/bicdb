@@ -10,6 +10,7 @@ const MAX_AUDIT_BYTES: usize = 256 * 1024;
 pub(super) struct WriterDataDomains {
     serving: BTreeMap<RangeId, Arc<VerifiedServingDomain>>,
     pending: BTreeSet<RangeId>,
+    recovered: BTreeMap<RangeId, RecoveredServingDomain>,
 }
 impl WriterDataDomains {
     /// Necessary refusal for a new receive lane. No fields or permission are
@@ -159,6 +160,42 @@ struct ServingDomainRecord {
 struct VerifiedServingDomain {
     record: ServingDomainRecord,
     continuity: crate::db::NativeJointOpenContinuity,
+}
+
+/// Only the current Store's own post-recovery activation can replace the
+/// old live generation. The original audited policy remains immutable.
+#[derive(Debug)]
+struct RecoveredServingDomain {
+    original_audit_sha256: String,
+    store_open: Uuid,
+    activation: std::sync::Weak<crate::db::NativeActivatedOpenGuard>,
+}
+
+impl VerifiedServingDomain {
+    fn require_current_open(&self, recovered: Option<&RecoveredServingDomain>) -> Result<()> {
+        if let Some(recovered) = recovered {
+            if recovered.original_audit_sha256 != self.record.checksum_sha256 {
+                return Err(invalid(
+                    "recovered writer changed its original Serving audit",
+                ));
+            }
+            return recovered
+                .activation
+                .upgrade()
+                .ok_or_else(|| invalid("recovered writer actual activation ended"))?
+                .require_released_joint_writer_binding(
+                    recovered.store_open,
+                    &self.record.range,
+                    &self.record.decision_sha256,
+                );
+        }
+        if self.continuity.released_generation()? != self.record.released_generation {
+            return Err(invalid(
+                "writer Serving DATA policy actual open generation changed",
+            ));
+        }
+        Ok(())
+    }
 }
 fn closed_current(generation: Uuid, range: RangeId) -> String {
     format!("writer-data-domain/{generation}/{range}/closed/current")
@@ -660,6 +697,56 @@ fn require_serving_quorum_audit(
     Ok(())
 }
 impl NativeWriterHostState {
+    pub(crate) fn bind_recovered_joint_writer_open(
+        &self,
+        database: &BicDb,
+        binding: &crate::db::NativeCurrentJointBinding,
+        frozen: &crate::distribution_range_mutation::FrozenRangeMutationPermit,
+        store_open: Uuid,
+        guard: &Arc<crate::db::NativeActivatedOpenGuard>,
+    ) -> Result<()> {
+        self.require_store(database.data_path(), store_open)?;
+        self.require_fenced_joint_recovery_database(database, binding, frozen)?;
+        guard.require_current_joint_writer_binding(
+            store_open,
+            &binding.range,
+            &binding.joint_decision_sha256,
+        )?;
+        let mut domains = self
+            .data_domains
+            .try_write()
+            .ok_or_else(|| invalid("recovered writer DATA policy publication is busy"))?;
+        if domains.pending.contains(&binding.range.id) {
+            return Err(invalid(
+                "recovered writer DATA policy is CLOSED or unresolved",
+            ));
+        }
+        let Some(verified) = domains.serving.get(&binding.range.id) else {
+            // A target originally enrolled in this exact configuration has
+            // no separate prior handoff Serving audit to continue.
+            return self.record.facts.require_range(&binding.range);
+        };
+        if verified.record.range != binding.range
+            || verified.record.decision_sha256 != binding.joint_decision_sha256
+            || verified.record.native_bridge_sha256 != binding.native_bridge_sha256
+            || verified.record.catalogue_activation_sha256 != binding.activation_sha256
+        {
+            return Err(invalid(
+                "recovered writer DATA policy changed before activation",
+            ));
+        }
+        let previous = verified.record.checksum_sha256.clone();
+        domains.recovered.insert(
+            binding.range.id,
+            RecoveredServingDomain {
+                original_audit_sha256: previous,
+                store_open,
+                activation: Arc::downgrade(guard),
+            },
+        );
+        Ok(())
+    }
+
     pub(super) fn require_fenced_joint_recovery_policy(
         &self,
         db: &BicDb,
@@ -706,11 +793,7 @@ impl NativeWriterHostState {
             return Ok(None);
         };
         verified.record.validate(&self.record)?;
-        if verified.continuity.released_generation()? != verified.record.released_generation {
-            return Err(invalid(
-                "writer Serving DATA policy actual open generation changed",
-            ));
-        }
+        verified.require_current_open(domains.recovered.get(&range))?;
         Ok(Some(verified.record.range.clone()))
     }
     /// The ranges with a published or unresolved DATA-domain continuation.
@@ -736,7 +819,18 @@ impl NativeWriterHostState {
         let cached = self.data_domains.read().serving.get(&range).cloned();
         if let Some(verified) = cached {
             require_serving_record_current_applying(db, self, &verified.record, applying)?;
-            verified.continuity.released_generation()?;
+            let domains = self.data_domains.read();
+            if domains.pending.contains(&range)
+                || !domains
+                    .serving
+                    .get(&range)
+                    .is_some_and(|current| Arc::ptr_eq(current, &verified))
+            {
+                return Err(invalid(
+                    "writer Serving DATA audit changed during validation",
+                ));
+            }
+            verified.require_current_open(domains.recovered.get(&range))?;
         }
         Ok(())
     }

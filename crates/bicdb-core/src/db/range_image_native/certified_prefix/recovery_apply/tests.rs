@@ -274,6 +274,27 @@ fn actual_post_wal_unknown_checkpoint_reopen_uses_new_local_attempt_and_original
             Some(0)
         );
         assert!(db.get("items", "post-wal-adoption").unwrap().is_some());
+        {
+            let _journal = db.try_native_image_journal().unwrap();
+            let predecessor = db
+                .native_range_source_lineage_contract(command.range_id)
+                .unwrap();
+            db.require_unowned_pending_predecessor(&pending, &predecessor, &command)
+                .unwrap();
+            assert!(db
+                .current_native_range_source_lineage(command.range_id)
+                .is_err());
+            let mut substituted = command.clone();
+            substituted.command_id = Uuid::now_v7().to_string();
+            substituted.checksum_sha256 = substituted.calculate_checksum().unwrap();
+            substituted.validate().unwrap();
+            let refusal = db
+                .require_unowned_pending_predecessor(&pending, &predecessor, &substituted)
+                .unwrap_err();
+            assert!(refusal
+                .to_string()
+                .contains("contradicts actual selected command/prefix"));
+        }
         let before = std::fs::metadata(&db.tx_log.path).unwrap().len();
         assert!(before > 0);
         db.checkpoint_for_resume().unwrap();

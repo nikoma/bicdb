@@ -148,6 +148,9 @@ pub enum BicDbError {
     #[error("canceling statement due to query timeout")]
     QueryTimedOut,
 
+    #[error("canceling statement due to lock timeout")]
+    RowLockTimedOut,
+
     #[error("query memory limit exceeded: {0}")]
     QueryMemoryLimit(String),
 

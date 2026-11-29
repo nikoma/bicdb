@@ -897,6 +897,17 @@ impl<'db> SqlSession<'db> {
     }
 
     pub(crate) fn execute_query(&mut self, query: &Query) -> Result<SqlResult> {
+        // An export names the snapshot of its whole SQL statement. With no
+        // enclosing transaction, the exported snapshot expires at statement end.
+        if self.read_tx().is_none()
+            && !self.row_routine_call
+            && super::exported_snapshots::query_exports_snapshot(query)
+        {
+            return self.with_statement_transaction(|session| {
+                let _catalog_reads = session.enter_catalog_reads_requiring_snapshot(true)?;
+                session.execute_query(query)
+            });
+        }
         if self.app_exact_decimal_units == Some(false) {
             self.sql_engine().require_query_exact_decimal_units(query)?;
         }
@@ -1144,8 +1155,12 @@ impl<'db> SqlSession<'db> {
             if with.recursive {
                 return self.sql_engine().execute_query(query);
             }
+            let insert = set_expr_insert(query.body.as_ref());
+            if let Some(insert) = insert {
+                self.preflight_leading_cte_insert_indirection_width(insert)?;
+            }
             let ctes = self.materialize_ctes(with)?;
-            if let Some(insert) = set_expr_insert(query.body.as_ref()) {
+            if let Some(insert) = insert {
                 return self.execute_insert_with_ctes(insert, ctes);
             }
             if let Some(update) = set_expr_update(query.body.as_ref()) {
@@ -3174,6 +3189,16 @@ impl<'db> SqlSession<'db> {
                 .collect(),
         };
         let targets = grant_targets(self.db_ref(), objects)?;
+        for (kind, name) in &targets {
+            if *kind == PrivilegeObjectType::Table
+                && crate::foreign_data::foreign_table(self.db_ref(), self.read_tx(), name)?
+                    .is_some()
+            {
+                return Err(SqlError::Unsupported(
+                    "foreign table privileges require a foreign scan runtime".into(),
+                ));
+            }
+        }
         if targets
             .iter()
             .any(|(_, name)| oracle::storage_catalog::is_relation(name))

@@ -1151,10 +1151,8 @@ impl crate::SqlSession<'_> {
                     }
                     self.rebuild_sql_table_indexes(oid)?;
                 } else {
-                    if concurrently || in_block || tablespace {
-                        return Err(SqlError::Unsupported(
-                            "REINDEX INDEX supports standalone, blocking rebuilds in the existing tablespace".to_string(),
-                        ));
+                    if concurrently || tablespace || (in_block && !self.implicit_simple_batch) {
+                        return Err(crate::session::unsupported_reindex_index_scope());
                     }
                     let name = sqlparser::ast::ObjectName(
                         parts
@@ -1390,7 +1388,7 @@ pub(crate) const INSERT_TARGET_PREFIX: &str = "bicdb$insert$target:";
 
 /// `INSERT INTO t (a, f[1], c.r) ...`: the parser takes only plain names in
 /// the target list, so subscripted and field targets become quoted
-/// placeholder names that `bind_insert_element_targets` resolves.
+/// placeholder names that the typed INSERT target binder resolves.
 pub(crate) fn rewrite_insert_element_targets(sql: &str) -> Option<String> {
     let tokens = tokenize(sql)?;
     let order = significant(&tokens);
@@ -1399,7 +1397,25 @@ pub(crate) fn rewrite_insert_element_targets(sql: &str) -> Option<String> {
             .get(position)
             .is_some_and(|&index| is_word(sql, &tokens[index], value))
     };
-    if !(word(0, "insert") && word(1, "into")) {
+    let insert = if word(0, "insert") {
+        0
+    } else if word(0, "with") {
+        let mut depth = 0i32;
+        order.iter().enumerate().find_map(|(position, &index)| {
+            match text(sql, &tokens[index]) {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                _ if depth == 0 && word(position, "insert") && word(position + 1, "into") => {
+                    return Some(position)
+                }
+                _ => {}
+            }
+            None
+        })?
+    } else {
+        return None;
+    };
+    if !word(insert + 1, "into") {
         return None;
     }
     // The target list follows the (possibly qualified) table name and an
@@ -1409,7 +1425,7 @@ pub(crate) fn rewrite_insert_element_targets(sql: &str) -> Option<String> {
             .get(position)
             .is_some_and(|&index| matches!(tokens[index].kind, Kind::Word | Kind::QuotedIdent))
     };
-    let mut position = 2;
+    let mut position = insert + 2;
     if !is_name(position) {
         return None;
     }
@@ -1429,6 +1445,7 @@ pub(crate) fn rewrite_insert_element_targets(sql: &str) -> Option<String> {
         return None;
     }
     let mut depth = 0i32;
+    let mut brackets = 0i32;
     let mut item_start = tokens[open].end;
     let mut edits = Vec::new();
     let mut current_has_element = false;
@@ -1437,20 +1454,13 @@ pub(crate) fn rewrite_insert_element_targets(sql: &str) -> Option<String> {
         let value = text(sql, token);
         if token.kind == Kind::Punct {
             match value {
-                "(" => {
-                    // A target list holds no parenthesized expression.
-                    if depth >= 1 {
-                        return None;
-                    }
-                    depth += 1;
-                    continue;
-                }
-                ")" | "," if depth == 1 => {
+                "(" if depth == 0 || brackets > 0 => depth += 1,
+                ")" if brackets > 0 => depth -= 1,
+                ")" | "," if depth == 1 && brackets == 0 => {
                     if current_has_element {
                         let item = sql[item_start..token.start].trim();
-                        let start = item_start
-                            + (sql[item_start..token.start].len()
-                                - sql[item_start..token.start].trim_start().len());
+                        let start = item_start + sql[item_start..token.start].len()
+                            - sql[item_start..token.start].trim_start().len();
                         edits.push((
                             start,
                             start + item.len(),
@@ -1462,17 +1472,21 @@ pub(crate) fn rewrite_insert_element_targets(sql: &str) -> Option<String> {
                     if value == ")" {
                         break;
                     }
-                    continue;
                 }
-                "[" | "." => current_has_element = true,
-                "]" | ":" | "-" | "+" => {}
+                "[" => {
+                    brackets += 1;
+                    current_has_element = true;
+                }
+                "]" if brackets > 0 => brackets -= 1,
+                "." if brackets == 0 => current_has_element = true,
+                _ if brackets > 0 => {}
                 _ => return None,
             }
-        }
-        // A SELECT/VALUES/DEFAULT keyword means this was not a target list.
-        if depth == 1 && token.kind == Kind::Word {
-            let lower = value.to_ascii_lowercase();
-            if matches!(lower.as_str(), "select" | "values" | "with") {
+        } else if depth == 1 && brackets == 0 && token.kind == Kind::Word {
+            if matches!(
+                value.to_ascii_lowercase().as_str(),
+                "select" | "values" | "with"
+            ) {
                 return None;
             }
         }
@@ -1487,176 +1501,118 @@ pub(crate) fn rewrite_insert_element_targets(sql: &str) -> Option<String> {
     Some(output)
 }
 
-/// Resolve the placeholder targets of `rewrite_insert_element_targets`: each
-/// base column is inserted once, its value built from NULL by the element
-/// and field assignments in target order (as PostgreSQL builds it).
-pub(crate) fn bind_insert_element_targets(
-    db: &crate::BicDb,
-    statement: &sqlparser::ast::Statement,
-) -> crate::Result<Option<sqlparser::ast::Statement>> {
-    use sqlparser::ast::{Expr, Ident, ObjectName, SetExpr, Statement};
-    let Statement::Insert(insert) = statement else {
-        return Ok(None);
-    };
-    let has_placeholder = insert.columns.iter().any(|column| {
-        crate::object_name_parts(column)
-            .last()
-            .is_some_and(|name| name.starts_with(INSERT_TARGET_PREFIX))
-    });
-    if !has_placeholder {
-        return Ok(None);
+pub(crate) enum InsertTargetPart {
+    Field(String),
+    Index(sqlparser::ast::Expr),
+    Slice {
+        lower: Option<sqlparser::ast::Expr>,
+        upper: Option<sqlparser::ast::Expr>,
+    },
+}
+
+fn invalid_insert_target() -> crate::SqlError {
+    crate::SqlError::InvalidSql("invalid INSERT indirection target".into())
+}
+
+fn insert_target_ident(sql: &str, token: &Token) -> crate::Result<String> {
+    let name = text(sql, token);
+    match token.kind {
+        Kind::Word => Ok(name.to_ascii_lowercase()),
+        Kind::QuotedIdent => Ok(name[1..name.len() - 1].replace("\"\"", "\"")),
+        _ => Err(invalid_insert_target()),
     }
-    let unsupported = || {
-        crate::SqlError::Unsupported(
-            "INSERT into array elements or composite fields is supported with VALUES only".into(),
-        )
+}
+
+/// Keep the original suffix when an automatically updatable view remaps the base
+/// column to a differently named column. Quoted identifiers may contain dots
+/// and brackets that belong to the base name itself.
+pub(crate) fn split_insert_target(name: &str) -> crate::Result<Option<(String, &str)>> {
+    let Some(target) = name.strip_prefix(INSERT_TARGET_PREFIX) else {
+        return Ok(None);
     };
-    let Some(source) = insert.source.as_ref() else {
-        return Err(unsupported());
-    };
-    let SetExpr::Values(values) = source.body.as_ref() else {
-        return Err(unsupported());
-    };
-    let sqlparser::ast::TableObject::TableName(table_name) = &insert.table else {
-        return Err(unsupported());
-    };
-    let relation = crate::relation_name(table_name)?;
-    let table = crate::resolve_session_relation_name_if_exists(db, &relation);
-    let schema = crate::load_schema(db, &table)?;
-    // Per target: (base column, element suffix or None for a plain column).
-    let targets = insert
-        .columns
+    let tokens = tokenize(target).ok_or_else(invalid_insert_target)?;
+    let base = tokens
         .iter()
-        .map(|column| {
-            let name = crate::object_name_parts(column)
-                .last()
-                .cloned()
-                .unwrap_or_default();
-            match name.strip_prefix(INSERT_TARGET_PREFIX) {
-                Some(target) => {
-                    let split = target
-                        .find(|ch: char| ch == '[' || ch == '.')
-                        .unwrap_or(target.len());
-                    let base = crate::normalize_object_name(target[..split].trim());
-                    (base, Some(target[split..].trim().to_string()))
-                }
-                None => (name, None),
+        .find(|token| token.kind != Kind::Space)
+        .ok_or_else(invalid_insert_target)?;
+    Ok(Some((
+        insert_target_ident(target, base)?,
+        &target[base.end..],
+    )))
+}
+
+/// Decode the path of an INSERT target after resolving the base identifier.
+pub(crate) fn parse_insert_target(
+    name: &str,
+) -> crate::Result<Option<(String, Vec<InsertTargetPart>)>> {
+    let Some((base, target)) = split_insert_target(name)? else {
+        return Ok(None);
+    };
+    let invalid = invalid_insert_target;
+    let tokens = tokenize(target).ok_or_else(invalid)?;
+    let order = significant(&tokens);
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < order.len() {
+        match text(target, &tokens[order[i]]) {
+            "." => {
+                let field = tokens[*order.get(i + 1).ok_or_else(invalid)?];
+                parts.push(InsertTargetPart::Field(insert_target_ident(
+                    target, &field,
+                )?));
+                i += 2;
             }
-        })
-        .collect::<Vec<_>>();
-    let mut bases: Vec<String> = Vec::new();
-    for (base, _) in &targets {
-        if !bases.contains(base) {
-            bases.push(base.clone());
-        }
-    }
-    let mut rows = Vec::with_capacity(values.rows.len());
-    for parens in &values.rows {
-        let row = &parens.content;
-        if row.len() != targets.len() {
-            return Err(crate::SqlError::InvalidSql(format!(
-                "INSERT has {} target columns but {} values",
-                targets.len(),
-                row.len()
-            )));
-        }
-        let mut built: Vec<(String, String)> = Vec::new();
-        for ((base, suffix), value) in targets.iter().zip(row) {
-            let value_text = value.to_string();
-            let accumulator = built
-                .iter()
-                .find(|(name, _)| name == base)
-                .map(|(_, text)| text.clone());
-            let next = match suffix {
-                None => value_text,
-                Some(suffix) if suffix.starts_with('[') => {
-                    let column_type = schema
-                        .as_ref()
-                        .and_then(|schema| schema.column(base))
-                        .map(|column| column.pg_type.clone())
-                        .unwrap_or_else(|| "text[]".to_string());
-                    let start =
-                        accumulator.unwrap_or_else(|| format!("CAST(NULL AS {column_type})"));
-                    let update = crate::rewrite_update_array_assignments(&format!(
-                        "UPDATE bicdb_target SET \"{}\"{suffix} = ({value_text})",
-                        base.replace('"', "\"\"")
-                    ))
-                    .ok_or_else(unsupported)?;
-                    let marker = format!("bicdb_array_assign(\"{}\",", base.replace('"', "\"\""));
-                    let at = update.find(&marker).ok_or_else(unsupported)?;
-                    format!(
-                        "bicdb_array_assign({start},{}",
-                        &update[at + marker.len()..]
-                    )
-                }
-                Some(suffix) => {
-                    // `.field` of a composite column.
-                    let field = crate::normalize_object_name(suffix.trim_start_matches('.'));
-                    let user_type = schema
-                        .as_ref()
-                        .and_then(|schema| schema.column(base))
-                        .and_then(|column| column.user_type.clone())
-                        .ok_or_else(unsupported)?;
-                    let crate::UserTypeKind::Composite { attributes, .. } = &user_type.kind else {
-                        return Err(unsupported());
-                    };
-                    let items = attributes
-                        .iter()
-                        .filter(|attribute| !attribute.dropped)
-                        .map(|attribute| {
-                            if attribute.name == field {
-                                value_text.clone()
-                            } else {
-                                match &accumulator {
-                                    Some(previous) => format!(
-                                        "({previous}).\"{}\"",
-                                        attribute.name.replace('"', "\"\"")
-                                    ),
-                                    None => "NULL".to_string(),
-                                }
+            "[" => {
+                let start = tokens[order[i]].end;
+                let mut depth = 1;
+                let mut separator = None;
+                i += 1;
+                let end = loop {
+                    let token = &tokens[*order.get(i).ok_or_else(invalid)?];
+                    i += 1;
+                    match text(target, token) {
+                        "[" | "(" => depth += 1,
+                        "]" | ")" => depth -= 1,
+                        ":" if depth == 1
+                            && target.as_bytes().get(token.end) != Some(&b':')
+                            && token
+                                .start
+                                .checked_sub(1)
+                                .and_then(|at| target.as_bytes().get(at))
+                                != Some(&b':') =>
+                        {
+                            if separator.replace((token.start, token.end)).is_some() {
+                                return Err(invalid());
                             }
-                        })
-                        .collect::<Vec<_>>();
-                    format!(
-                        "CAST(ROW({}) AS {})",
-                        items.join(", "),
-                        user_type.formatted_name()
-                    )
-                }
-            };
-            match built.iter_mut().find(|(name, _)| name == base) {
-                Some(entry) => entry.1 = next,
-                None => built.push((base.clone(), next)),
+                        }
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break token.start;
+                    }
+                };
+                parts.push(if let Some((colon_start, colon_end)) = separator {
+                    let parse_bound = |bound: &str| {
+                        let bound = bound.trim();
+                        (!bound.is_empty())
+                            .then(|| crate::parse_routine_expr(bound))
+                            .transpose()
+                    };
+                    InsertTargetPart::Slice {
+                        lower: parse_bound(&target[start..colon_start])?,
+                        upper: parse_bound(&target[colon_end..end])?,
+                    }
+                } else {
+                    InsertTargetPart::Index(crate::parse_routine_expr(target[start..end].trim())?)
+                });
             }
+            _ => return Err(invalid()),
         }
-        let row = bases
-            .iter()
-            .map(|base| {
-                let text = &built
-                    .iter()
-                    .find(|(name, _)| name == base)
-                    .expect("built")
-                    .1;
-                crate::parse_routine_expr(text)
-            })
-            .collect::<crate::Result<Vec<Expr>>>()?;
-        rows.push(sqlparser::ast::Parens {
-            opening_token: parens.opening_token.clone(),
-            content: row,
-            closing_token: parens.closing_token.clone(),
-        });
     }
-    let mut bound = insert.clone();
-    bound.columns = bases
-        .iter()
-        .map(|base| ObjectName::from(vec![Ident::with_quote('"', base.clone())]))
-        .collect();
-    let mut source = (**insert.source.as_ref().expect("checked")).clone();
-    if let SetExpr::Values(values) = source.body.as_mut() {
-        values.rows = rows;
+    if parts.is_empty() {
+        return Err(invalid());
     }
-    bound.source = Some(Box::new(source));
-    Ok(Some(Statement::Insert(bound)))
+    Ok(Some((base, parts)))
 }
 
 /// `jsonb_path_*(target, path, vars => ..., silent => ...)`: the named
@@ -1810,15 +1766,11 @@ fn bind_named(
     Ok(())
 }
 
-/// Composite-field UPDATE targets and element/field INSERT targets bound to
-/// whole-column forms (boxed: the caller is the recursive statement path).
+/// Composite-field UPDATE targets bound to whole-column forms (boxed: the caller is the recursive statement path).
 #[inline(never)]
 pub(crate) fn bind_assignment_targets(
     db: &crate::BicDb,
     statement: &sqlparser::ast::Statement,
 ) -> crate::Result<Option<Box<sqlparser::ast::Statement>>> {
-    if let Some(bound) = bind_composite_field_assignments(db, statement)? {
-        return Ok(Some(Box::new(bound)));
-    }
-    Ok(bind_insert_element_targets(db, statement)?.map(Box::new))
+    Ok(bind_composite_field_assignments(db, statement)?.map(Box::new))
 }

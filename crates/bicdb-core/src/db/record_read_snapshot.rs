@@ -96,8 +96,60 @@ pub struct TransactionSnapshotExport {
     instance_id: u64,
     exporter: TransactionId,
     watermark: u64,
-    lifetime: std::sync::Weak<()>,
+    applied_snapshot: u64,
+    lifetime: std::sync::Weak<TransactionSnapshotExports>,
     page: Option<std::sync::Weak<bicdb_page::PinnedSnapshot>>,
+    pub(super) serializable: Option<SnapshotSerializable>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum SnapshotSerializable {
+    Tracked { read_only: bool },
+    SafeReadOnly,
+}
+
+/// The exporting transaction keeps each exported READ COMMITTED statement
+/// view until it ends. Refreshing its own view must not retire older exports.
+#[derive(Debug)]
+pub(super) struct TransactionSnapshotExports {
+    active_snapshots: Arc<ActiveSnapshots>,
+    retained: Mutex<Vec<RetainedStatementExport>>,
+}
+
+#[derive(Debug)]
+struct RetainedStatementExport {
+    watermark: u64,
+    page: Option<Arc<bicdb_page::PinnedSnapshot>>,
+}
+
+impl TransactionSnapshotExports {
+    fn retain_statement_view(&self, tx: &Transaction) {
+        let mut retained = self.retained.lock();
+        let watermark = tx.snapshot_tx.0;
+        if retained.last().is_some_and(|prior| {
+            prior.watermark == watermark
+                && match (&prior.page, &tx.paged_snapshot) {
+                    (Some(prior), Some(current)) => Arc::ptr_eq(prior, current),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }) {
+            return;
+        }
+        self.active_snapshots.incr(watermark);
+        retained.push(RetainedStatementExport {
+            watermark,
+            page: tx.paged_snapshot.clone(),
+        });
+    }
+}
+
+impl Drop for TransactionSnapshotExports {
+    fn drop(&mut self) {
+        for pin in self.retained.get_mut() {
+            self.active_snapshots.decr_remove(pin.watermark);
+        }
+    }
 }
 
 impl TransactionSnapshotExport {
@@ -128,19 +180,38 @@ impl Transaction {
         if self.state != TxState::Pending {
             return Err(BicDbError::TransactionNotPending);
         }
-        if self.isolation != TransactionIsolation::RepeatableRead {
+        if self.isolation == TransactionIsolation::Serializable {
             return Err(BicDbError::TransactionConflict(
-                "only a repeatable-read transaction can export a snapshot".into(),
+                "native serializable transactions cannot export a SQL snapshot".into(),
             ));
         }
         let db = self.db_ref();
         db.check_recovery_state()?;
+        let lifetime = self.snapshot_export_lifetime.get_or_init(|| {
+            Arc::new(TransactionSnapshotExports {
+                active_snapshots: self.active_snapshots.clone(),
+                retained: Mutex::new(Vec::new()),
+            })
+        });
+        if self.isolation == TransactionIsolation::ReadCommitted {
+            lifetime.retain_statement_view(self);
+        }
         Ok(TransactionSnapshotExport {
             instance_id: db.instance_id(),
             exporter: self.id,
             watermark: self.snapshot_tx.0,
-            lifetime: Arc::downgrade(self.snapshot_export_lifetime.get_or_init(|| Arc::new(()))),
+            applied_snapshot: self.applied_snapshot,
+            lifetime: Arc::downgrade(lifetime),
             page: self.paged_snapshot.as_ref().map(Arc::downgrade),
+            serializable: self.postgres_serializable.as_ref().map(|registration| {
+                if registration.is_active() {
+                    SnapshotSerializable::Tracked {
+                        read_only: registration.read_only,
+                    }
+                } else {
+                    SnapshotSerializable::SafeReadOnly
+                }
+            }),
         })
     }
 
@@ -221,7 +292,10 @@ impl Transaction {
         self.snapshot_tx = TransactionId(snapshot);
         self.snapshot_export_lifetime.take();
         self.paged_snapshot = page;
-        self.applied_snapshot = self.applied_snapshot.min(snapshot);
+        self.applied_snapshot = exported.map_or_else(
+            || self.applied_snapshot.min(snapshot),
+            |entry| entry.applied_snapshot,
+        );
         self.statement_snapshot_deferred = false;
         self.statement_snapshot_acquired = true;
         Ok(())
@@ -521,6 +595,43 @@ mod tests {
             drop(clone);
             assert_eq!(db.active_snapshots.len(), 0);
         }
+    }
+
+    #[test]
+    fn read_committed_exports_pin_each_statement_view_through_vacuum() {
+        let root = tempfile::tempdir().unwrap();
+        let mut db = open(root.path(), StorageMode::ServerPaged);
+        db.create_collection("pages").unwrap();
+        db.insert("pages", Record::new("obj/0").with_timestamp(1))
+            .unwrap();
+        db.checkpoint_for_resume().unwrap();
+        let mut exporter = db.begin_transaction().unwrap();
+        let first = exporter.export_read_snapshot().unwrap();
+        let first_cut = exporter.paged_read_snapshot().unwrap().clone();
+        assert!(db.delete("pages", "obj/0").unwrap());
+        exporter.refresh_read_committed_snapshot().unwrap();
+        let second = exporter.export_read_snapshot().unwrap();
+        assert!(second.watermark() > first.watermark());
+
+        let paged = db.paged_records.as_ref().unwrap().clone();
+        paged.store().vacuum(10_000).unwrap();
+        assert!(paged.get(&first_cut, "pages", "obj/0").unwrap().is_some());
+        let mut earlier = db.begin_transaction().unwrap();
+        earlier.set_snapshot_isolation(true, 0).unwrap();
+        earlier.adopt_read_snapshot(&first).unwrap();
+        let mut later = db.begin_transaction().unwrap();
+        later.set_snapshot_isolation(true, 0).unwrap();
+        later.adopt_read_snapshot(&second).unwrap();
+
+        exporter.abort_in_place().unwrap();
+        assert!(!first.is_live() && !second.is_live());
+        paged.store().vacuum(10_000).unwrap();
+        assert!(earlier.get("pages", "obj/0").unwrap().is_some());
+        assert!(later.get("pages", "obj/0").unwrap().is_none());
+        earlier.abort_in_place().unwrap();
+        later.abort_in_place().unwrap();
+        drop((exporter, earlier, later));
+        assert_eq!(db.active_snapshots.len(), 0);
     }
 
     #[test]

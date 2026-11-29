@@ -1645,7 +1645,10 @@ fn pg_relation_storage_size(
         if function == "pg_indexes_size" {
             return Ok(SqlValue::Int(0));
         }
-        if db.is_server_paged() {
+        if db.is_server_paged()
+            && (function == "pg_table_size"
+                || db.paged_collection_has_concurrent_index_reservation(&relation))
+        {
             return Err(unsupported());
         }
         // Attachments share a content-addressed store across collections.
@@ -1655,6 +1658,17 @@ fn pg_relation_storage_size(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(BicDbError::from(error).into()),
         }
+    }
+    if db.is_server_paged() {
+        if postgres_profile
+            && !is_internal_sql_collection(&relation)
+            && db.paged_collection_has_no_row_heads(&relation)?
+        {
+            // The relation owns no row storage. The shared page allocator and
+            // its WAL are not physical forks of the relation.
+            return Ok(SqlValue::Int(0));
+        }
+        return Err(unsupported());
     }
     let bytes = db
         .embedded_collection_size_bytes(&relation)?
@@ -4333,6 +4347,61 @@ pub(crate) fn eval_bytea_function_value(
     }
 }
 
+/// The integer overloads of pg_catalog.float8 use the same conversions as
+/// explicit casts. Leave resolution of a shadowing routine to the caller.
+pub(crate) fn integer_float8_call_argument<'a>(
+    function: &'a Function,
+    name: &str,
+) -> Option<&'a Expr> {
+    if !matches!(name, "float8" | "pg_catalog.float8") || oracle::simple_case::enabled() {
+        return None;
+    }
+    let path = object_name_parts(&function.name);
+    match path.as_slice() {
+        [name] if name == "float8" => {}
+        [namespace, name] if namespace == "pg_catalog" && name == "float8" => {}
+        _ => return None,
+    }
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    if function.uses_odbc_syntax
+        || !matches!(function.parameters, FunctionArguments::None)
+        || function.filter.is_some()
+        || function.over.is_some()
+        || function.null_treatment.is_some()
+        || !function.within_group.is_empty()
+        || list.duplicate_treatment.is_some()
+        || !list.clauses.is_empty()
+    {
+        return None;
+    }
+    match list.args.as_slice() {
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] => Some(arg),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_integer_float8_input(pg_type: &str) -> bool {
+    matches!(pg_type, "int2" | "int4" | "int8")
+}
+
+pub(crate) fn eval_integer_float8_call(
+    function: &Function,
+    name: &str,
+    args: &[SqlValue],
+    arg_types: &[Option<String>],
+) -> Result<Option<SqlValue>> {
+    if let ([value], [Some(pg_type)]) = (args, arg_types) {
+        if is_integer_float8_input(pg_type)
+            && integer_float8_call_argument(function, name).is_some()
+        {
+            return cast_value_to_pg_type(value.clone(), "float8").map(Some);
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn eval_compatibility_function_value_with_db(
     db: &BicDb,
     name: &str,
@@ -4566,16 +4635,24 @@ pub(crate) fn eval_compatibility_function_value(
             ));
         }
         let target = args[0].to_cell().to_ascii_lowercase();
-        if matches!(args.last(), Some(SqlValue::Null)) {
+        let argument = &args[args.len() - 1];
+        let argument_type = scalar_argument_type(arg_types, args.len() - 1);
+        if matches!(argument, SqlValue::Null) {
             return if matches!(target.as_str(), "format" | "pg_catalog.format") {
                 eval_pg_format(&args[1..args.len() - 1]).map(Some)
             } else {
                 Ok(Some(SqlValue::Null))
             };
         }
-        let (array, _) = array_json_parts(args.last().unwrap(), "VARIADIC")?.ok_or_else(|| {
-            SqlError::InvalidSql("VARIADIC argument must be an array".to_string())
-        })?;
+        let not_an_array =
+            || SqlError::data_exception("42804", "VARIADIC argument must be an array", None);
+        if matches!(argument_type, Some("json" | "jsonb"))
+            || !matches!(argument, SqlValue::Json(json)
+                if json.is_array() || json.get("$bicdb_array_input").is_some())
+        {
+            return Err(not_an_array());
+        }
+        let (array, _) = array_json_parts(argument, "VARIADIC")?.ok_or_else(not_an_array)?;
         let mut flattened = Vec::new();
         flatten_array_json(array, &mut flattened);
         let mut expanded = args[1..args.len() - 1].to_vec();
@@ -4584,8 +4661,7 @@ pub(crate) fn eval_compatibility_function_value(
             target.as_str(),
             "concat" | "pg_catalog.concat" | "concat_ws" | "pg_catalog.concat_ws"
         ) {
-            let element_type = scalar_argument_type(arg_types, args.len() - 1)
-                .and_then(|pg_type| pg_type.strip_suffix("[]"));
+            let element_type = argument_type.and_then(|pg_type| pg_type.strip_suffix("[]"));
             let mut expanded_types = (1..args.len() - 1)
                 .map(|index| scalar_argument_type(arg_types, index).map(str::to_owned))
                 .collect::<Vec<_>>();

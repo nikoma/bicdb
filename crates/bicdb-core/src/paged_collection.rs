@@ -325,6 +325,13 @@ impl PagedRecords {
         self.store.page_size()
     }
 
+    pub(crate) fn collection_has_row_heads(&self, collection: &str) -> Result<bool> {
+        let physical = self.physical_collection(collection);
+        self.store
+            .has_key_with_prefix(&collection_prefix(&physical))
+            .map_err(page_error)
+    }
+
     /// Replaces the logical -> physical collection name map.
     pub(crate) fn set_collection_aliases(&self, aliases: FxHashMap<String, String>) {
         let mut guard = self.collection_aliases.write();

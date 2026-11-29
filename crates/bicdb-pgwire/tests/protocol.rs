@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use bicdb_core::{BicDb, Record, SecurityContext};
-use bicdb_pgwire::{AuthMethod, PgWireCluster, PgWireConfig, PgWireServer, PgWireUserIdentity};
+use bicdb_pgwire::{
+    AuthMethod, PgWireCluster, PgWireConfig, PgWireServer, PgWireUserIdentity,
+    ServerDatabaseOptions,
+};
 use bicdb_sql::{PgDate, SqlSession, SqlValue, PG_TYPE_REGISTRY};
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
@@ -280,6 +283,79 @@ fn postgres_concurrent_index_commands_use_standalone_execution_and_safe_describe
 
     client.write_all(b"X\0\0\0\x04").unwrap();
     observer.write_all(b"X\0\0\0\x04").unwrap();
+    server.request_shutdown();
+    task.join().unwrap().unwrap();
+}
+
+#[test]
+fn fresh_index_reindex_runs_inside_a_managed_cluster_simple_query_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let cluster = PgWireCluster::open(dir.path(), "bicdb", PgWireConfig::default()).unwrap();
+    let server = cluster.default_server().unwrap();
+    let serving = server.clone();
+    let task = thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let mut client = TcpStream::connect(address).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    startup(&mut client);
+    read_until_ready(&mut client);
+
+    let run_batch = |client: &mut TcpStream, sql: &str| {
+        send_query(client, sql);
+        let mut commands = Vec::new();
+        loop {
+            let (tag, payload) = read_message(client);
+            match tag {
+                b'C' => commands.push(String::from_utf8(payload).unwrap()),
+                b'E' => panic!("{}", String::from_utf8_lossy(&payload)),
+                b'Z' => {
+                    assert_eq!(payload, [b'I']);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(commands, ["CREATE TABLE\0", "CREATE INDEX\0", "REINDEX\0"]);
+    };
+    run_batch(
+        &mut client,
+        "CREATE TABLE ri3(a int); CREATE INDEX ri3a ON ri3(a); REINDEX INDEX ri3a",
+    );
+
+    send_query(&mut client, "CREATE SCHEMA reindex_scope");
+    assert!(!read_tags_until_ready(&mut client).0.contains(&b'E'));
+    let qualified =
+        "CREATE TABLE reindex_scope.ri3(a int); CREATE INDEX ri3b ON reindex_scope.ri3(a); REINDEX INDEX reindex_scope.ri3b";
+    send_query(
+        &mut client,
+        &format!("{qualified}; SELECT * FROM missing_reindex_batch_relation"),
+    );
+    let (error, status) = read_error_response_with_status(&mut client);
+    assert!(error.contains("C42P01"), "{error}");
+    assert_eq!(status, b'I');
+    send_query(
+        &mut client,
+        "SELECT to_regclass('reindex_scope.ri3') IS NULL, to_regclass('reindex_scope.ri3b') IS NULL, \
+         to_regclass('public.ri3a') IS NOT NULL",
+    );
+    assert_eq!(read_query_rows(&mut client), vec![vec!["t", "t", "t"]]);
+    run_batch(&mut client, qualified);
+
+    send_query(&mut client, "SELECT 1; REINDEX INDEX public.ri3a");
+    let (error, status) = read_error_response_with_status(&mut client);
+    assert!(error.contains("C0A000"), "{error}");
+    assert_eq!(status, b'I');
+    send_query(&mut client, "BEGIN; REINDEX INDEX public.ri3a");
+    let (error, status) = read_error_response_with_status(&mut client);
+    assert!(error.contains("C0A000"), "{error}");
+    assert_eq!(status, b'E');
+    send_query(&mut client, "ROLLBACK");
+    read_until_ready(&mut client);
+
+    client.write_all(b"X\0\0\0\x04").unwrap();
     server.request_shutdown();
     task.join().unwrap().unwrap();
 }
@@ -1024,6 +1100,8 @@ fn plpgsql_notice_reaches_client_once_and_preserves_later_errors() {
 
     send_query(&mut client, "CREATE FUNCTION notice_value() RETURNS integer LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'row'; RETURN 7; END $$");
     assert!(!read_reply(&mut client).iter().any(|(tag, _)| *tag == b'E'));
+    send_query(&mut client, "BEGIN");
+    assert!(!read_reply(&mut client).iter().any(|(tag, _)| *tag == b'E'));
     send_parse(
         &mut client,
         "notice_stmt",
@@ -1050,6 +1128,8 @@ fn plpgsql_notice_reaches_client_once_and_preserves_later_errors() {
         assert!(!reply.iter().any(|(tag, _)| matches!(*tag, b'N' | b'E')));
         assert_eq!(reply.iter().filter(|(tag, _)| *tag == b'D').count(), 1);
     }
+    send_query(&mut client, "COMMIT");
+    assert!(!read_reply(&mut client).iter().any(|(tag, _)| *tag == b'E'));
     client.write_all(b"X\0\0\0\x04").unwrap();
     server.join().unwrap();
 }
@@ -2734,6 +2814,134 @@ fn simple_query_sql_prepare_execute_and_deallocate_are_supported() {
     let (error, status) = read_error_response_with_status(&mut client);
     assert_eq!(status, b'I');
     assert!(error.contains("prepared statement"));
+
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn simple_query_create_table_as_execute_has_typed_data_and_metadata_only_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let path = dir.path().to_path_buf();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        bicdb_pgwire::handle_client(stream, path).unwrap();
+    });
+
+    let mut client = TcpStream::connect(address).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    startup(&mut client);
+    read_until_ready(&mut client);
+    let query = |client: &mut TcpStream, sql: &str| {
+        send_query(client, sql);
+        read_query_rows(client)
+    };
+    for sql in [
+        "CREATE SCHEMA selinto_schema",
+        "PREPARE data_sel AS SELECT generate_series(1,3)",
+        "CREATE TABLE selinto_schema.tbl_withdata3 (a) AS EXECUTE data_sel WITH DATA",
+        "CREATE TABLE selinto_schema.tbl_nodata3 (a) AS EXECUTE data_sel WITH NO DATA",
+        "CREATE SEQUENCE selinto_schema.ctas_seq",
+        "PREPARE noeval AS SELECT nextval('selinto_schema.ctas_seq') AS step",
+        "CREATE TABLE selinto_schema.seq_nodata AS EXECUTE noeval WITH NO DATA",
+        "PREPARE echo_int(int) AS SELECT $1 AS value",
+        "CREATE TABLE selinto_schema.typed_arg AS EXECUTE echo_int(17)",
+        "PREPARE update_source AS INSERT INTO selinto_schema.tbl_withdata3 VALUES (8)",
+        "PREPARE from_source AS SELECT a FROM selinto_schema.tbl_withdata3",
+    ] {
+        assert!(query(&mut client, sql).is_empty(), "{sql}");
+    }
+    assert_eq!(
+        query(
+            &mut client,
+            "SELECT a FROM selinto_schema.tbl_withdata3 ORDER BY a"
+        ),
+        vec![vec!["1"], vec!["2"], vec!["3"]]
+    );
+    send_query(&mut client, "SELECT a FROM selinto_schema.tbl_nodata3");
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert!(rows.is_empty());
+    assert_eq!(oids, vec![23]);
+    send_query(&mut client, "SELECT step FROM selinto_schema.seq_nodata");
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert!(rows.is_empty());
+    assert_eq!(oids, vec![20]);
+    assert_eq!(
+        query(&mut client, "SELECT nextval('selinto_schema.ctas_seq')"),
+        vec![vec!["1"]]
+    );
+    assert_eq!(
+        query(&mut client, "SELECT value FROM selinto_schema.typed_arg"),
+        vec![vec!["17"]]
+    );
+
+    for (sql, diagnostic) in [
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE not_prepared",
+            "C26000",
+        ),
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE echo_int",
+            "expects 1 parameters, got 0",
+        ),
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE echo_int('bad')",
+            "invalid input syntax",
+        ),
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE echo_int(17) WITH NO DATA",
+            "C0A000",
+        ),
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE from_source WITH NO DATA",
+            "C0A000",
+        ),
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE update_source",
+            "C42809",
+        ),
+    ] {
+        send_query(&mut client, sql);
+        let (error, status) = read_error_response_with_status(&mut client);
+        assert_eq!(status, b'I');
+        assert!(error.contains(diagnostic), "{sql}: {error:?}");
+        assert_eq!(
+            query(&mut client, "SELECT to_regclass('ctas_rejected') IS NULL"),
+            vec![vec!["t"]]
+        );
+    }
+    assert_eq!(
+        query(
+            &mut client,
+            "SELECT count(*) FROM selinto_schema.tbl_withdata3"
+        ),
+        vec![vec!["3"]]
+    );
+
+    for sql in [
+        "CREATE USER ctas_prepared_restricted",
+        "GRANT USAGE, CREATE ON SCHEMA selinto_schema TO ctas_prepared_restricted",
+        "SET SESSION AUTHORIZATION ctas_prepared_restricted",
+    ] {
+        assert!(query(&mut client, sql).is_empty(), "{sql}");
+    }
+    send_query(
+        &mut client,
+        "CREATE TABLE selinto_schema.ctas_rejected AS EXECUTE from_source",
+    );
+    assert!(read_error_response(&mut client).contains("C42501"));
+    assert!(query(&mut client, "RESET SESSION AUTHORIZATION").is_empty());
+    assert_eq!(
+        query(
+            &mut client,
+            "SELECT to_regclass('selinto_schema.ctas_rejected') IS NULL"
+        ),
+        vec![vec!["t"]]
+    );
 
     client.write_all(b"X\0\0\0\x04").unwrap();
     server.join().unwrap();
@@ -5664,6 +5872,299 @@ fn dynamic_column_oid_is_value_independent() {
 }
 
 #[test]
+fn extended_parse_pins_repeatable_read_and_sync_closes_unexecuted_portals() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = PgWireServer::open(root.path(), PgWireConfig::default()).unwrap();
+    let serving = server.clone();
+    let serving_thread =
+        thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let connect = || {
+        let mut client = TcpStream::connect(address).unwrap();
+        startup(&mut client);
+        read_until_ready(&mut client);
+        client
+    };
+    let mut reader = connect();
+    let mut writer = connect();
+    let command = |client: &mut TcpStream, sql: &str| {
+        send_query(client, sql);
+        let (tags, _) = read_tags_until_ready(client);
+        assert!(
+            tags.contains(&b'C') && !tags.contains(&b'E'),
+            "{sql}: {tags:?}"
+        );
+    };
+    command(&mut writer, "CREATE TABLE parse_view(id int PRIMARY KEY)");
+    command(
+        &mut reader,
+        "SET default_transaction_isolation TO 'repeatable read'",
+    );
+    send_parse(
+        &mut reader,
+        "parse_view_statement",
+        "SELECT count(*) FROM parse_view",
+        &[],
+    );
+    send_message(&mut reader, b'H', &[]);
+    assert_eq!(read_message(&mut reader).0, b'1');
+    command(&mut writer, "INSERT INTO parse_view VALUES (1)");
+    send_bind(&mut reader, "bound_view", "parse_view_statement", &[]);
+    send_execute(&mut reader, "bound_view");
+    send_sync(&mut reader);
+    assert_eq!(
+        read_query_rows_with_status(&mut reader),
+        (vec![vec!["0".to_string()]], b'I')
+    );
+
+    send_bind(&mut reader, "bound_view", "parse_view_statement", &[]);
+    send_sync(&mut reader);
+    assert_eq!(read_tags_until_ready(&mut reader), (vec![b'2'], b'I'));
+    send_execute(&mut reader, "bound_view");
+    send_sync(&mut reader);
+    let (error, status) = read_error_response_with_status(&mut reader);
+    assert!(
+        error.contains("C34000") && error.contains("bound_view"),
+        "{error}"
+    );
+    assert_eq!(status, b'I');
+
+    send_bind(&mut reader, "bound_view", "parse_view_statement", &[]);
+    send_execute(&mut reader, "bound_view");
+    send_sync(&mut reader);
+    assert_eq!(
+        read_query_rows_with_status(&mut reader),
+        (vec![vec!["1".to_string()]], b'I')
+    );
+
+    send_bind(&mut reader, "bound_view", "parse_view_statement", &[]);
+    send_message(&mut reader, b'H', &[]);
+    assert_eq!(read_message(&mut reader).0, b'2');
+    command(&mut writer, "INSERT INTO parse_view VALUES (2)");
+    send_execute(&mut reader, "bound_view");
+    send_sync(&mut reader);
+    assert_eq!(
+        read_query_rows_with_status(&mut reader),
+        (vec![vec!["1".to_string()]], b'I')
+    );
+
+    let execute = |client: &mut TcpStream, sql: &str| {
+        send_parse(client, "", sql, &[]);
+        send_bind(client, "", "", &[]);
+        send_execute(client, "");
+    };
+    execute(&mut reader, "VACUUM parse_view");
+    send_sync(&mut reader);
+    let (tags, status) = read_tags_until_ready(&mut reader);
+    assert!(tags.contains(&b'C') && !tags.contains(&b'E'), "{tags:?}");
+    assert_eq!(status, b'I');
+
+    execute(&mut reader, "SELECT 1");
+    assert_eq!(read_execute_rows(&mut reader).0, vec![vec!["1"]]);
+    execute(&mut reader, "VACUUM parse_view");
+    send_sync(&mut reader);
+    let (error, status) = read_error_response_with_status(&mut reader);
+    assert!(
+        error.contains("C25001") && error.contains("VACUUM"),
+        "{error}"
+    );
+    assert_eq!(status, b'I');
+
+    for client in [&mut reader, &mut writer] {
+        client.write_all(b"X\0\0\0\x04").unwrap();
+    }
+    server.request_shutdown();
+    serving_thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn extended_execute_writes_and_exports_share_the_transaction_until_sync() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = PgWireServer::open(root.path(), PgWireConfig::default()).unwrap();
+    let serving = server.clone();
+    let thread = thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let connect = || {
+        let mut client = TcpStream::connect(address).unwrap();
+        startup(&mut client);
+        read_until_ready(&mut client);
+        client
+    };
+    let mut writer = connect();
+    let mut observer = connect();
+    let mut importer = connect();
+    let command = |client: &mut TcpStream, sql: &str| {
+        send_query(client, sql);
+        let (tags, _) = read_tags_until_ready(client);
+        assert!(
+            tags.contains(&b'C') && !tags.contains(&b'E'),
+            "{sql}: {tags:?}"
+        );
+    };
+    let execute = |client: &mut TcpStream, sql: &str| {
+        send_parse(client, "", sql, &[]);
+        send_bind(client, "", "", &[]);
+        send_execute(client, "");
+        send_message(client, b'H', &[]);
+    };
+    let count = "SELECT count(*) FROM extended_unit_rows";
+    let expect_count = |client: &mut TcpStream, rows: &str| {
+        send_query(client, count);
+        assert_eq!(read_query_rows(client), vec![vec![rows]]);
+    };
+    command(
+        &mut observer,
+        "CREATE TABLE extended_unit_rows(id int PRIMARY KEY)",
+    );
+    execute(&mut writer, "INSERT INTO extended_unit_rows VALUES (1)");
+    assert!(read_execute_rows(&mut writer).0.is_empty());
+    expect_count(&mut observer, "0");
+
+    execute(&mut writer, count);
+    assert_eq!(read_execute_rows(&mut writer).0, vec![vec!["1"]]);
+    execute(&mut writer, "SELECT pg_export_snapshot()");
+    let rows = read_execute_rows(&mut writer).0;
+    let adopt = format!("SET TRANSACTION SNAPSHOT '{}'", rows[0][0]);
+    command(&mut importer, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    command(&mut importer, &adopt);
+    expect_count(&mut importer, "0");
+    command(&mut importer, "COMMIT");
+
+    execute(&mut writer, "INSERT INTO extended_unit_rows VALUES (1)");
+    loop {
+        let (tag, message) = read_message(&mut writer);
+        if tag == b'E' {
+            let message = String::from_utf8_lossy(&message);
+            assert!(message.contains("C23505"), "{message}");
+            break;
+        }
+        assert_ne!(tag, b'C', "expected the duplicate insert to fail");
+    }
+    command(&mut importer, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    send_query(&mut importer, &adopt);
+    assert!(read_error_response(&mut importer).contains("C42704"));
+    command(&mut importer, "ROLLBACK");
+    send_sync(&mut writer);
+    assert_eq!(read_tags_until_ready(&mut writer).1, b'I');
+    expect_count(&mut observer, "0");
+
+    execute(&mut writer, "INSERT INTO extended_unit_rows VALUES (2)");
+    assert!(read_execute_rows(&mut writer).0.is_empty());
+    expect_count(&mut observer, "0");
+    send_sync(&mut writer);
+    let (tags, status) = read_tags_until_ready(&mut writer);
+    assert!(!tags.contains(&b'E'), "{tags:?}");
+    assert_eq!(status, b'I');
+    expect_count(&mut observer, "1");
+
+    for client in [&mut writer, &mut observer, &mut importer] {
+        client.write_all(b"X\0\0\0\x04").unwrap();
+    }
+    server.request_shutdown();
+    thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn describing_postgres_command_portals_has_no_execution_side_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let path = dir.path().to_path_buf();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        bicdb_pgwire::handle_client(stream, path).unwrap();
+    });
+
+    let mut client = TcpStream::connect(address).unwrap();
+    startup(&mut client);
+    read_until_ready(&mut client);
+
+    let table_count = "SELECT count(*) FROM pg_class WHERE relname = 'portal_describe_rows'";
+    for (statement, probe, before, after, executed_status) in [
+        (
+            "CREATE TABLE portal_describe_rows(id int PRIMARY KEY)",
+            table_count,
+            "0",
+            "1",
+            b'I',
+        ),
+        (
+            "SET application_name = 'portal describe test'",
+            "SHOW application_name",
+            "",
+            "portal describe test",
+            b'I',
+        ),
+        ("BEGIN", "SELECT 1", "1", "1", b'T'),
+    ] {
+        send_parse(&mut client, "portal_command", statement, &[]);
+        send_bind(&mut client, "", "portal_command", &[]);
+        send_describe_portal(&mut client, "");
+        send_sync(&mut client);
+        let (tags, status) = read_tags_until_ready(&mut client);
+        assert_eq!(tags, [b'1', b'2', b'n'], "{statement}");
+        assert_eq!(status, b'I', "{statement}");
+        send_query(&mut client, probe);
+        assert_eq!(read_query_rows(&mut client), vec![vec![before]], "{probe}");
+
+        send_bind(&mut client, "", "portal_command", &[]);
+        send_describe_portal(&mut client, "");
+        send_execute(&mut client, "");
+        send_sync(&mut client);
+        let (tags, status) = read_tags_until_ready(&mut client);
+        assert!(
+            tags.contains(&b'n') && tags.contains(&b'C') && !tags.contains(&b'E'),
+            "{statement}: {tags:?}"
+        );
+        assert_eq!(status, executed_status, "{statement}");
+        send_query(&mut client, probe);
+        assert_eq!(read_query_rows(&mut client), vec![vec![after]], "{probe}");
+        send_close(&mut client, b'S', "portal_command");
+        send_sync(&mut client);
+        assert!(!read_tags_until_ready(&mut client).0.contains(&b'E'));
+    }
+    send_query(&mut client, "ROLLBACK");
+    assert_eq!(read_tags_until_ready(&mut client).1, b'I');
+    for (format, oid, id) in [("JSON", 114, 1), ("XML", 142, 2)] {
+        let sql = format!(
+            "EXPLAIN (ANALYZE, FORMAT {format}) INSERT INTO portal_describe_rows VALUES ({id})"
+        );
+        let probe = format!("SELECT count(*) FROM portal_describe_rows WHERE id = {id}");
+        send_parse(&mut client, "portal_explain", &sql, &[]);
+        send_describe_statement(&mut client, "portal_explain");
+        send_sync(&mut client);
+        let (rows, oids) = read_query_rows_and_oids(&mut client);
+        assert!(rows.is_empty());
+        assert_eq!(oids, vec![oid]);
+        send_query(&mut client, &probe);
+        assert_eq!(read_query_rows(&mut client), vec![vec!["0"]]);
+
+        send_bind(&mut client, "", "portal_explain", &[]);
+        send_describe_portal(&mut client, "");
+        send_sync(&mut client);
+        let (rows, oids) = read_query_rows_and_oids(&mut client);
+        assert!(rows.is_empty());
+        assert_eq!(oids, vec![oid]);
+        send_query(&mut client, &probe);
+        assert_eq!(read_query_rows(&mut client), vec![vec!["0"]]);
+
+        send_bind(&mut client, "", "portal_explain", &[]);
+        send_execute(&mut client, "");
+        send_sync(&mut client);
+        assert_eq!(read_query_rows(&mut client).len(), 1);
+        send_query(&mut client, &probe);
+        assert_eq!(read_query_rows(&mut client), vec![vec!["1"]]);
+        send_close(&mut client, b'S', "portal_explain");
+        send_sync(&mut client);
+        assert!(!read_tags_until_ready(&mut client).0.contains(&b'E'));
+    }
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn extended_query_with_select_describes_rows_before_execute() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5820,19 +6321,46 @@ fn extended_query_call_describes_out_params_before_data_rows() {
     startup(&mut client);
     read_until_ready(&mut client);
 
-    send_query(
-        &mut client,
-        "CREATE PROCEDURE call_probe(observed OUT INTEGER)
-         LANGUAGE plpgsql AS $$ BEGIN observed := 7; END $$;",
-    );
-    read_query_rows(&mut client);
+    for sql in [
+        "CREATE TABLE call_effects(id bigint PRIMARY KEY)",
+        "CREATE SEQUENCE call_effect_ids START WITH 7",
+        "CREATE PROCEDURE call_probe(IN supplied bigint, OUT observed bigint)
+         LANGUAGE plpgsql AS $$ BEGIN
+             INSERT INTO call_effects VALUES(supplied);
+             observed := supplied;
+         END $$",
+    ] {
+        send_query(&mut client, sql);
+        read_query_rows(&mut client);
+    }
+    let expect_pristine = |client: &mut TcpStream| {
+        send_query(client, "SELECT count(*) FROM call_effects");
+        assert_eq!(read_query_rows(client), vec![vec!["0"]]);
+        send_query(client, "SELECT is_called FROM call_effect_ids");
+        assert_eq!(read_query_rows(client), vec![vec!["f"]]);
+    };
 
     send_parse(
         &mut client,
         "call_probe_stmt",
-        "CALL call_probe(NULL);",
+        "CALL call_probe(nextval('call_effect_ids'), NULL);",
         &[],
     );
+    send_describe_statement(&mut client, "call_probe_stmt");
+    send_sync(&mut client);
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert!(rows.is_empty());
+    assert_eq!(oids, vec![20]);
+    expect_pristine(&mut client);
+
+    send_bind(&mut client, "", "call_probe_stmt", &[]);
+    send_describe_portal(&mut client, "");
+    send_sync(&mut client);
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert!(rows.is_empty());
+    assert_eq!(oids, vec![20]);
+    expect_pristine(&mut client);
+
     send_bind(&mut client, "", "call_probe_stmt", &[]);
     send_describe_portal(&mut client, "");
     send_execute(&mut client, "");
@@ -5850,8 +6378,13 @@ fn extended_query_call_describes_out_params_before_data_rows() {
         }
         tags.push(tag);
     }
-    assert_eq!(tags, vec![b'1', b'2', b'T', b'D', b'C']);
+    assert_eq!(tags, vec![b'2', b'T', b'D', b'C']);
     assert_eq!(rows, vec![vec!["7".to_string()]]);
+
+    send_query(&mut client, "SELECT id FROM call_effects");
+    assert_eq!(read_query_rows(&mut client), vec![vec!["7"]]);
+    send_query(&mut client, "SELECT last_value FROM call_effect_ids");
+    assert_eq!(read_query_rows(&mut client), vec![vec!["7"]]);
 
     client.write_all(b"X\0\0\0\x04").unwrap();
     server.join().unwrap();
@@ -8980,6 +9513,69 @@ fn extended_query_binary_time_applies_typmod_and_rejects_out_of_range_values() {
     send_sync(&mut client);
     assert!(read_error_response(&mut client).contains("08P01"));
 
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn update_returning_row_images_describe_is_read_only_and_preserves_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let path = dir.path().to_path_buf();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        bicdb_pgwire::handle_client(stream, path).unwrap();
+    });
+    let mut client = TcpStream::connect(address).unwrap();
+    startup(&mut client);
+    read_until_ready(&mut client);
+    send_query(
+        &mut client,
+        "CREATE TEMP TABLE row_image_wire (id integer PRIMARY KEY, note varchar(12));
+         INSERT INTO row_image_wire VALUES (1, 'before')",
+    );
+    read_query_rows(&mut client);
+    send_parse(
+        &mut client,
+        "row_image_update",
+        "UPDATE row_image_wire SET note = 'after' WHERE id=$1 RETURNING old.*, new.*",
+        &[23],
+    );
+    send_describe_statement(&mut client, "row_image_update");
+    send_sync(&mut client);
+    let mut fields = Vec::new();
+    loop {
+        let (tag, payload) = read_message(&mut client);
+        match tag {
+            b'T' => fields = parse_row_description_fields(&payload),
+            b'E' => panic!("server error: {}", String::from_utf8_lossy(&payload)),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert_eq!(fields.len(), 4);
+    let oid = fields[0].table_oid;
+    assert!(oid > 0);
+    assert_eq!(
+        fields,
+        [
+            RowDescriptionField::new("id", oid, 1, 23, 4, -1, 0),
+            RowDescriptionField::new("note", oid, 2, 1043, -1, 16, 0),
+            RowDescriptionField::new("id", oid, 1, 23, 4, -1, 0),
+            RowDescriptionField::new("note", oid, 2, 1043, -1, 16, 0),
+        ],
+    );
+    send_query(&mut client, "SELECT note FROM row_image_wire");
+    assert_eq!(read_query_rows(&mut client), [vec!["before"]]);
+
+    send_bind(&mut client, "", "row_image_update", &["1"]);
+    send_execute(&mut client, "");
+    send_sync(&mut client);
+    assert_eq!(
+        read_query_rows(&mut client),
+        [vec!["1", "before", "1", "after"]],
+    );
     client.write_all(b"X\0\0\0\x04").unwrap();
     server.join().unwrap();
 }
@@ -13683,6 +14279,15 @@ fn server_query_timeout_and_unsupported_sql_return_errors() {
     read_until_ready(&mut client);
     send_query(&mut client, "SELECT pg_sleep(0.05);");
     assert_eq!(read_query_rows(&mut client), vec![vec![String::new()]]);
+    send_query(&mut client, "SET statement_timeout = '100ms';");
+    assert!(read_query_rows(&mut client).is_empty());
+    send_query(&mut client, "SELECT pg_sleep(1);");
+    let (error, status) = read_error_response_with_status(&mut client);
+    assert!(error.contains("Mcanceling statement due to statement timeout\0"));
+    assert!(error.contains("C57014\0"));
+    assert_eq!(status, b'I');
+    send_query(&mut client, "RESET statement_timeout;");
+    assert!(read_query_rows(&mut client).is_empty());
     send_query(&mut client, "SELECT * FROM missing_table;");
     let error = read_error_response(&mut client);
     assert!(error.contains("relation \"missing_table\" does not exist"));
@@ -15911,9 +16516,257 @@ fn exported_snapshots_are_adopted_by_another_session() {
         "SET TRANSACTION SNAPSHOT '00000001-00000001-9';",
     );
     let error = read_error_response(&mut importer);
-    assert!(error.contains("22023"), "{error}");
+    assert!(error.contains("C42704"), "{error}");
     send_query(&mut importer, "ROLLBACK;");
     read_tags_until_ready(&mut importer);
+
+    let command = |client: &mut TcpStream, sql: &str| {
+        send_query(client, sql);
+        let (tags, _) = read_tags_until_ready(client);
+        assert!(
+            tags.contains(&b'C') && !tags.contains(&b'E'),
+            "{sql}: {tags:?}"
+        );
+    };
+    command(&mut exporter, "COMMIT");
+    for extended in [false, true] {
+        let sql = "SELECT pg_catalog.pg_export_snapshot() FROM (VALUES (1)) AS row_view(n)";
+        if extended {
+            send_parse(&mut exporter, "", sql, &[]);
+            send_bind(&mut exporter, "", "", &[]);
+            send_execute(&mut exporter, "");
+            send_sync(&mut exporter);
+        } else {
+            send_query(&mut exporter, sql);
+        }
+        let (rows, status) = read_query_rows_with_status(&mut exporter);
+        assert_eq!(status, b'I');
+        let id = &rows[0][0];
+        assert!(!id.is_empty());
+        command(&mut importer, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        send_query(&mut importer, &format!("SET TRANSACTION SNAPSHOT '{id}'"));
+        let error = read_error_response(&mut importer);
+        assert!(
+            error.contains("C42704") && error.contains("does not exist"),
+            "{error}"
+        );
+        command(&mut importer, "ROLLBACK");
+    }
+
+    command(&mut exporter, "BEGIN ISOLATION LEVEL READ COMMITTED");
+    send_query(&mut exporter, "SELECT pg_export_snapshot()");
+    let before_write = read_query_rows(&mut exporter)[0][0].clone();
+    command(&mut writer, "INSERT INTO snap_rows VALUES (3)");
+    send_query(&mut exporter, "SELECT pg_export_snapshot()");
+    let after_write = read_query_rows(&mut exporter)[0][0].clone();
+    assert_ne!(before_write, after_write);
+    for (id, count) in [(&before_write, "2"), (&after_write, "3")] {
+        command(&mut importer, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        command(&mut importer, &format!("SET TRANSACTION SNAPSHOT '{id}'"));
+        send_query(&mut importer, "SELECT count(*) FROM snap_rows");
+        assert_eq!(read_query_rows(&mut importer), vec![vec![count]]);
+        command(&mut importer, "COMMIT");
+    }
+    command(&mut importer, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    send_query(&mut importer, "SELECT 1");
+    assert_eq!(read_query_rows(&mut importer), vec![vec!["1"]]);
+    send_query(
+        &mut importer,
+        &format!("SET TRANSACTION SNAPSHOT '{before_write}'"),
+    );
+    let error = read_error_response(&mut importer);
+    assert!(
+        error.contains("C25001") && error.contains("before any query"),
+        "{error}"
+    );
+    command(&mut importer, "ROLLBACK");
+    command(&mut exporter, "COMMIT");
+
+    command(&mut importer, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    send_query(
+        &mut importer,
+        &format!("SET TRANSACTION SNAPSHOT '{before_write}'"),
+    );
+    let error = read_error_response(&mut importer);
+    assert!(
+        error.contains("C42704") && error.contains("does not exist"),
+        "{error}"
+    );
+    command(&mut importer, "ROLLBACK");
+
+    command(&mut importer, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    send_query(&mut importer, "SET TRANSACTION SNAPSHOT 'invalid-input'");
+    let error = read_error_response(&mut importer);
+    assert!(
+        error.contains("C22023") && error.contains("invalid snapshot identifier"),
+        "{error}"
+    );
+    command(&mut importer, "ROLLBACK");
+
+    command(&mut exporter, "BEGIN");
+    command(&mut exporter, "SAVEPOINT before_export");
+    send_query(
+        &mut exporter,
+        "SELECT pg_catalog.pg_export_snapshot() FROM snap_rows WHERE id = 1",
+    );
+    let error = read_error_response(&mut exporter);
+    assert!(
+        error.contains("C25001") && error.contains("subtransaction"),
+        "{error}"
+    );
+    command(&mut exporter, "ROLLBACK TO SAVEPOINT before_export");
+    send_query(&mut exporter, "SELECT pg_export_snapshot()");
+    let error = read_error_response(&mut exporter);
+    assert!(
+        error.contains("C25001") && error.contains("subtransaction"),
+        "{error}"
+    );
+    command(&mut exporter, "ROLLBACK TO SAVEPOINT before_export");
+    command(&mut exporter, "RELEASE SAVEPOINT before_export");
+    send_query(&mut exporter, "SELECT pg_export_snapshot()");
+    assert!(!read_query_rows(&mut exporter)[0][0].is_empty());
+    command(&mut exporter, "ROLLBACK");
+
+    for stream in [&mut exporter, &mut writer, &mut importer] {
+        stream.write_all(b"X\0\0\0\x04").unwrap();
+    }
+    server.request_shutdown();
+    server_thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn serializable_snapshot_import_uses_the_exporters_visibility_and_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = PgWireServer::open(
+        dir.path(),
+        PgWireConfig {
+            database_options: ServerDatabaseOptions {
+                max_prepared_transactions: Some(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let serving = server.clone();
+    let server_thread =
+        thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let connect = || {
+        let mut client = TcpStream::connect(address).unwrap();
+        startup(&mut client);
+        read_until_ready(&mut client);
+        client
+    };
+    let mut exporter = connect();
+    let mut importer = connect();
+    let mut writer = connect();
+    let command = |client: &mut TcpStream, sql: &str| {
+        send_query(client, sql);
+        let (tags, _) = read_tags_until_ready(client);
+        assert!(
+            tags.contains(&b'C') && !tags.contains(&b'E'),
+            "{sql}: {tags:?}"
+        );
+    };
+    let error = |client: &mut TcpStream, sql: &str, code: &str, message: &str| {
+        send_query(client, sql);
+        let error = read_error_response(client);
+        assert!(
+            error.contains(code) && error.contains(message),
+            "{sql}: {error}"
+        );
+    };
+    let export = |client: &mut TcpStream, mode: &str| {
+        command(client, &format!("BEGIN ISOLATION LEVEL {mode}"));
+        send_query(client, "SELECT pg_export_snapshot()");
+        let rows = read_query_rows(client);
+        format!("SET TRANSACTION SNAPSHOT '{}'", rows[0][0])
+    };
+
+    command(
+        &mut writer,
+        "CREATE TABLE serial_import_rows(id int PRIMARY KEY)",
+    );
+    command(&mut writer, "INSERT INTO serial_import_rows VALUES (1)");
+    let snapshot = export(&mut exporter, "SERIALIZABLE");
+    command(&mut writer, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    command(&mut writer, "INSERT INTO serial_import_rows VALUES (2)");
+    command(&mut writer, "COMMIT");
+    command(&mut importer, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    command(&mut importer, &snapshot);
+    command(&mut exporter, "COMMIT");
+    send_query(
+        &mut importer,
+        "SELECT id FROM serial_import_rows ORDER BY id",
+    );
+    assert_eq!(read_query_rows(&mut importer), vec![vec!["1"]]);
+    command(&mut importer, "COMMIT");
+    command(&mut importer, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    error(&mut importer, &snapshot, "C42704", "does not exist");
+    command(&mut importer, "ROLLBACK");
+
+    let snapshot = export(&mut exporter, "REPEATABLE READ");
+    error(
+        &mut importer,
+        &snapshot,
+        "C0A000",
+        "must have isolation level",
+    );
+    command(
+        &mut importer,
+        "SET default_transaction_isolation TO 'repeatable read'",
+    );
+    command(&mut importer, &snapshot);
+    command(&mut importer, "RESET default_transaction_isolation");
+    command(&mut importer, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    error(
+        &mut importer,
+        &snapshot,
+        "C0A000",
+        "non-serializable transaction",
+    );
+    command(&mut importer, "ROLLBACK");
+    error(
+        &mut exporter,
+        "PREPARE TRANSACTION 'exported_cannot_prepare'",
+        "C0A000",
+        "cannot PREPARE a transaction that has exported snapshots",
+    );
+
+    let snapshot = export(&mut exporter, "SERIALIZABLE READ ONLY DEFERRABLE");
+    command(&mut importer, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    error(
+        &mut importer,
+        &snapshot,
+        "C0A000",
+        "from a read-only transaction",
+    );
+    command(&mut importer, "ROLLBACK");
+    command(
+        &mut importer,
+        "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE",
+    );
+    error(
+        &mut importer,
+        &snapshot,
+        "C0A000",
+        "must not be READ ONLY DEFERRABLE",
+    );
+    command(&mut importer, "ROLLBACK");
+    command(
+        &mut importer,
+        "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY",
+    );
+    command(&mut importer, &snapshot);
+    command(&mut exporter, "COMMIT");
+    send_query(
+        &mut importer,
+        "SELECT id FROM serial_import_rows ORDER BY id",
+    );
+    assert_eq!(read_query_rows(&mut importer), vec![vec!["1"], vec!["2"]]);
+    command(&mut importer, "COMMIT");
 
     for stream in [&mut exporter, &mut writer, &mut importer] {
         stream.write_all(b"X\0\0\0\x04").unwrap();

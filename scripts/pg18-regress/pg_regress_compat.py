@@ -505,12 +505,12 @@ def witness_session_identity(target, log):
                          "is_superuser"), (*fields[:3], int(fields[3]), fields[4] == "t")))
     log.append({"stmt": SESSION_IDENTITY_SQL, "rc": result.returncode, "out": output,
                 "requested_user": target.user, "session_identity": role})
-    if target.args.stock_role:
+    if target.kind == "ref" or target.args.stock_role:
         major, minor = map(int, PG_VERSION.split("."))
         expected = {"session_user": "postgres", "current_user": "postgres", "database": "regression",
                     "server_version_num": major * 10000 + minor, "is_superuser": True}
         if role != expected:
-            raise SystemExit(f"stock-role session identity does not match PostgreSQL {PG_VERSION}: {role!r}")
+            raise SystemExit(f"session identity does not match stock PostgreSQL {PG_VERSION}: {role!r}")
 
 
 def candidate_expected(regress, test):
@@ -524,17 +524,22 @@ def candidate_expected(regress, test):
 
 
 def compare(regress, test, result, diffdir):
+    if not os.path.isfile(result):
+        return "no-result", None, 0, 0
     cands = candidate_expected(regress, test)
     if not cands:
         return "no-expected", None, 0, 0
     best = None
     for p in cands:
-        r = subprocess.run(["diff", "-q", p, result], capture_output=True)
+        r = subprocess.run(["diff", "-U3", p, result], capture_output=True, text=True,
+                           errors="replace")
         if r.returncode == 0:
             return "pass", os.path.basename(p), 0, 0
-        d = subprocess.run(["diff", "-U3", p, result], capture_output=True, text=True,
-                           errors="replace").stdout
-        nlines = sum(1 for l in d.splitlines() if l[:1] in "+-" and not l.startswith(("+++", "---")))
+        if r.returncode != 1:
+            raise RuntimeError(f"diff failed for {test} against {os.path.basename(p)}: {r.stderr.strip()}")
+        d = r.stdout
+        patch_lines = d.splitlines()
+        nlines = sum(line.startswith(("+", "-")) for line in patch_lines[2:])
         if best is None or nlines < best[1]:
             best = (p, nlines, d)
     p, nlines, d = best
@@ -692,6 +697,7 @@ def main():
     setup_log = []
     rows = []
     restarts = []
+    fixture_generation = 0
     started = time.time()
     try:
         create_database(t, setup_log)
@@ -704,9 +710,12 @@ def main():
                 rc, note, pairs = run_test_file(t, args, regress, builddir, test, res)
                 secs = time.time() - t0
                 crashed = False
+                test_fixture_generation = fixture_generation
                 hung = rc == 124 and args.target == "bicdb"
                 if hung or not t.alive():
                     crashed = True
+                    restart = {"after": test}
+                    restarts.append(restart)
                     if hung:
                         # A statement that outlives psql keeps running (and holding locks) on the
                         # server and would make the following tests time out too: restart it.
@@ -723,14 +732,20 @@ def main():
                         keep = f"{t.datadir}.unrecoverable-after-{test}"
                         sh(["systemctl", "stop", t.unit], check=False)
                         os.rename(t.datadir, keep)
+                        fixture_generation += 1
+                        restart.update(unrecoverable_store=keep, fixture_generation=fixture_generation)
                         t.initialize_bicdb_store()
                         t._start_bicdb()
                         t.wait_ready(120)
                         create_database(t, setup_log)
-                        run_test_file(t, args, regress, builddir, "test_setup",
-                                      os.path.join(builddir, f"test_setup.replay-after-{test}.out"))
+                        replay_result = f"results/test_setup.replay-after-{test}.out"
+                        replay_rc, replay_note, _ = run_test_file(
+                            t, args, regress, builddir, "test_setup", os.path.join(builddir, replay_result))
+                        restart.update(test_setup_rc=replay_rc, test_setup_note=replay_note,
+                                       test_setup_result=replay_result)
+                        if replay_rc:
+                            note += f"; replacement test_setup exited with status {replay_rc}"
                         note += f"; STORE COULD NOT BE REOPENED (kept at {keep}); continued on a fresh store with test_setup replayed"
-                        restarts.append({"after": test, "unrecoverable_store": keep})
                     else:
                         note += " (restart FAILED)"
                 output_status, matched, hunks, nlines = compare(
@@ -741,13 +756,12 @@ def main():
                              "output_status": output_status, "matched": matched,
                              "hunks": hunks, "diff_lines": nlines, "seconds": round(secs, 2),
                              "psql_rc": rc, "crashed": crashed, "note": note, "scope": sc,
+                             "fixture_generation": test_fixture_generation,
                              "scope_reason": why, "adapted_copy": len(pairs)})
                 print(f"{test:28s} {status:8s} hunks={hunks:4d} lines={nlines:5d} {secs:6.1f}s {note}",
                       flush=True)
                 if crashed and not t.alive():
                     raise SystemExit("server could not be restarted; stopping")
-                if crashed:
-                    restarts.append({"after": test})
     finally:
         total = time.time() - started
         setup_log.append({"restarts": restarts})
@@ -758,11 +772,18 @@ def main():
 
 
 def write_summary(args, builddir, rows, setup_log, total, scheduled, selected):
+    setup_commands = [entry for entry in setup_log if "stmt" in entry]
+    identities = [entry["session_identity"] for entry in setup_log if "session_identity" in entry]
+    setup_passed = bool(identities) and all(identities) and all(
+        entry["rc"] == 0 for entry in setup_commands)
+    has_replacement = any("unrecoverable_store" in restart for entry in setup_log
+                          for restart in entry.get("restarts", []))
+    completed = [row["test"] for row in rows]
     with open(os.path.join(builddir, "status.tsv"), "w") as f:
-        f.write("test\tstatus\tscope\thunks\tdiff_lines\tseconds\tmatched\tnote\n")
+        f.write("test\tstatus\tscope\thunks\tdiff_lines\tseconds\tmatched\tnote\tfixture_generation\n")
         for r in rows:
             f.write(f"{r['test']}\t{r['status']}\t{r['scope']}\t{r['hunks']}\t{r['diff_lines']}\t"
-                    f"{r['seconds']}\t{r['matched'] or ''}\t{r['note']}\n")
+                    f"{r['seconds']}\t{r['matched'] or ''}\t{r['note']}\t{r['fixture_generation']}\n")
     def count(sel):
         sub = [r for r in rows if sel(r)]
         return {"tests": len(sub), "pass": sum(r["status"] == "pass" for r in sub),
@@ -775,15 +796,16 @@ def write_summary(args, builddir, rows, setup_log, total, scheduled, selected):
         "managed_concurrent_indexes": args.managed_concurrent_indexes,
         "managed_cluster_setup": MANAGED_CLUSTER_SETUP if args.stock_role and args.managed_concurrent_indexes else None,
         "stock_role": args.stock_role,
-        "session_identities": [entry["session_identity"] for entry in setup_log
-                               if "session_identity" in entry],
+        "session_identities": identities,
+        "setup_status": "pass" if setup_passed else "fail",
         "psql_client": args.psql_client,
         "adaptations": (dict(ADAPTATIONS, **({"client_side_copy": CLIENT_SIDE_COPY}
                                              if args.adapt else {}))
                         if args.target == "bicdb" else {}),
         "setup": setup_log, "seconds": round(total, 1),
         "schedule": {"total": len(scheduled), "selected": selected,
-                     "complete": [row["test"] for row in rows] == selected},
+                     "complete": completed == selected, "full": completed == scheduled,
+                     "continuous_store": not has_replacement},
         "all": count(lambda r: True),
         "in_scope": count(lambda r: r["scope"] == "in"),
         "out_of_scope": count(lambda r: r["scope"] != "in"),
@@ -795,6 +817,9 @@ def write_summary(args, builddir, rows, setup_log, total, scheduled, selected):
         f.write(f"# PostgreSQL {PG_VERSION} regression suite against `{args.target}` {args.label}\n\n")
         f.write(f"Ran {len(rows)}/{len(selected)} selected tests from the "
                 f"{len(scheduled)}-test upstream schedule.\n\n")
+        f.write(f"- Setup: {summary['setup_status']}\n")
+        if has_replacement:
+            f.write("- The run replaced the store. Later results use a new fixture generation.\n")
         for k in ("all", "in_scope", "out_of_scope"):
             c = summary[k]
             f.write(f"- {k}: {c['pass']}/{c['tests']} pass, {c['hunks']} failing diff hunks\n")

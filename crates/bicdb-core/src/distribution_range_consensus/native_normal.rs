@@ -120,12 +120,12 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         let (budget, mut remote) = match prefetched {
             Some(NativeOriginStatus {
                 budget,
-                observation,
-            }) if observation.is_err() || budget.check().is_ok() => (budget, observation?),
+                observation: Ok(observation),
+            }) if budget.check().is_ok() => (budget, observation),
             _ => {
-                // A completed successful status can expire while the local
-                // start persists. Fall back to the original sequential
-                // attempt, with no concurrent request to the same voter.
+                // An early refusal or expired success does not replace the
+                // ordinary status check after local Prepare. The prefetch
+                // already drained, so no request to this voter overlaps it.
                 let budget = Self::native_origin_status_budget();
                 let observed = self.observe_native_origin_status(range, voter, lineage, &budget)?;
                 (budget, observed)

@@ -268,6 +268,21 @@ pub(crate) fn resolve_regclass_oid(db: &BicDb, name: &str) -> Result<Option<i64>
     let Ok(parts) = sql_identifier_parts(name) else {
         return Ok(None);
     };
+    if matches!(parts.as_slice(), [relation] if relation == crate::stat_activity::NAME) {
+        let path = crate::search_path::active_path();
+        let schema = crate::search_path::activity_reference_schema(db, path.as_deref());
+        return resolve_regclass_oid(
+            db,
+            &format!("{}.{}", pg_quote_ident(&schema), crate::stat_activity::NAME),
+        );
+    }
+    if matches!(
+        parts.as_slice(),
+        [schema, relation] if schema == "pg_catalog" && relation == crate::stat_activity::NAME
+    ) && crate::stat_activity::catalog_identity_available(db)?
+    {
+        return Ok(Some(crate::stat_activity::RELATION_OID));
+    }
     if parts.len() == 1 || parts.first().is_some_and(|schema| schema == "pg_catalog") {
         if let Some(oid) = parts
             .last()
@@ -348,6 +363,19 @@ fn resolve_regclass_physical_oid(
 }
 
 pub(crate) fn resolve_regclass_name(db: &BicDb, oid: i64) -> Result<Option<String>> {
+    if oid == crate::stat_activity::RELATION_OID {
+        if !crate::stat_activity::catalog_identity_available(db)? {
+            return Ok(None);
+        }
+        return Ok(Some(
+            if resolve_regclass_oid(db, crate::stat_activity::NAME)? == Some(oid) {
+                crate::stat_activity::NAME
+            } else {
+                crate::stat_activity::QUALIFIED_NAME
+            }
+            .into(),
+        ));
+    }
     if let Some(name) = virtual_catalog_name_for_oid(oid) {
         return Ok(Some(name.into()));
     }
@@ -361,6 +389,9 @@ pub(crate) fn resolve_regclass_name(db: &BicDb, oid: i64) -> Result<Option<Strin
         .iter()
         .find(|(_, candidate)| **candidate == oid)
     {
+        if name == crate::stat_activity::QUALIFIED_NAME {
+            return Ok(Some(name.clone()));
+        }
         let namespace = relation_catalog_namespace(db, name)?;
         let logical = pg_quote_ident(&catalog_display_name(name));
         return Ok(Some(if regclass_namespace_visible(&namespace) {

@@ -3929,6 +3929,7 @@ pub(crate) fn is_virtual_table(table: &str) -> bool {
             | "pg_catalog.pg_timezone_names"
             | "pg_catalog.pg_settings"
             | "pg_catalog.pg_stat_database"
+            | "pg_catalog.pg_stat_activity"
             | "pg_catalog.pg_stat_all_tables"
             | "pg_catalog.pg_stat_user_tables"
             | "pg_catalog.pg_stats"
@@ -4008,6 +4009,7 @@ pub(crate) fn is_virtual_table(table: &str) -> bool {
             | "pg_timezone_names"
             | "pg_settings"
             | "pg_stat_database"
+            | "pg_stat_activity"
             | "pg_stat_all_tables"
             | "pg_stat_user_tables"
             | "pg_stats"
@@ -4029,7 +4031,19 @@ pub(crate) fn is_virtual_table(table: &str) -> bool {
     )
 }
 
-pub(crate) fn virtual_rows(db: &BicDb, table: &str) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+pub(crate) fn is_bound_virtual_table(db: &BicDb, table: &str) -> bool {
+    is_virtual_table(table)
+        && (!matches!(
+            table,
+            crate::stat_activity::NAME | crate::stat_activity::QUALIFIED_NAME
+        ) || resolve_relation_name_memoized(db, table).is_none())
+}
+
+pub(crate) fn virtual_rows(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+    table: &str,
+) -> Result<Vec<BTreeMap<String, SqlValue>>> {
     if oracle::invalid_routines::is_relation(table) {
         return Err(SqlError::BicDb(BicDbError::Authorization(
             "routine dictionary requires a session identity".into(),
@@ -4046,7 +4060,7 @@ pub(crate) fn virtual_rows(db: &BicDb, table: &str) -> Result<Vec<BTreeMap<Strin
     if crate::foreign_data::is_catalog_relation(table) {
         // Without a session identity: as a role that holds nothing. Session
         // reads pass the reader (`session_virtual_rows_with_selection`).
-        let mut rows = crate::foreign_data::catalog_rows(db, table, None)?;
+        let mut rows = crate::foreign_data::catalog_rows(db, transaction, table, None)?;
         if let Some(tableoid) = virtual_catalog_table_oid(table) {
             for row in &mut rows {
                 row.entry("tableoid".to_string())
@@ -4168,7 +4182,9 @@ pub(crate) fn virtual_rows(db: &BicDb, table: &str) -> Result<Vec<BTreeMap<Strin
                     }
                 }
             }
-            for (objoid, classoid, description) in crate::foreign_data::description_rows(db)? {
+            for (objoid, classoid, description) in
+                crate::foreign_data::description_rows(db, transaction)?
+            {
                 rows.push(description_row(objoid, classoid, 0, description));
             }
             Ok(rows)
@@ -4218,6 +4234,7 @@ pub(crate) fn virtual_rows(db: &BicDb, table: &str) -> Result<Vec<BTreeMap<Strin
         "pg_statistic_ext" => crate::stats_ext::pg_statistic_ext_rows(db),
         "pg_settings" => Ok(pg_settings_rows()),
         "pg_stat_database" => pg_stat_database_rows(db),
+        "pg_stat_activity" => Ok(Vec::new()),
         "pg_stat_all_tables" | "pg_stat_user_tables" => pg_stat_table_rows(db, None),
         "pg_control_system" => Ok(vec![virtual_row([
             ("pg_control_version", SqlValue::Int(1_300)),
@@ -5328,6 +5345,12 @@ pub(crate) fn virtual_table_columns(table: &str) -> Option<Vec<String>> {
             .map(str::to_string)
             .collect(),
         ),
+        "pg_stat_activity" => Some(
+            crate::stat_activity::COLUMNS
+                .iter()
+                .map(|(name, _)| name.to_string())
+                .collect(),
+        ),
         "pg_stat_database" => Some(
             [
                 "datid",
@@ -6047,6 +6070,7 @@ pub(crate) fn virtual_table_column_types(table: &str) -> Option<Vec<(String, Opt
             ("owner", "name"),
             ("database", "name"),
         ],
+        "pg_stat_activity" => crate::stat_activity::COLUMNS,
         "pg_locks" => &[
             ("locktype", "text"),
             ("database", "oid"),
@@ -6131,6 +6155,7 @@ pub(crate) fn virtual_table_column_types(table: &str) -> Option<Vec<(String, Opt
 
 pub(crate) fn virtual_rows_with_selection(
     db: &BicDb,
+    transaction: Option<&Transaction>,
     table: &str,
     alias: &str,
     selection: Option<&Expr>,
@@ -6287,7 +6312,7 @@ pub(crate) fn virtual_rows_with_selection(
             return pg_stat_table_rows(db, Some(&relids));
         }
     }
-    virtual_rows(db, table)
+    virtual_rows(db, transaction, table)
 }
 
 pub(crate) fn relation_oid_filters_from_selection_and_pg_class_join(

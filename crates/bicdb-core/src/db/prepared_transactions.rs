@@ -612,6 +612,8 @@ impl BicDb {
         tx.writes.clear();
         tx.rebuild_write_index();
         tx.prepared_detached = true;
+        tx.snapshot_export_lifetime.take();
+        tx.paged_snapshot.take();
         tx.state = TxState::Committed;
         tx.committed_seq = Some(sequence);
         self.prepared_xacts

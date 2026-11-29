@@ -1,4 +1,4 @@
-use bicdb_core::BicDb;
+use bicdb_core::{BicDb, DbConfig};
 use bicdb_sql::{SqlSession, SqlValue};
 
 fn plan_lines(session: &mut SqlSession<'_>, sql: &str) -> Vec<String> {
@@ -17,6 +17,49 @@ fn int_rows(values: &[i64]) -> Vec<Vec<SqlValue>> {
         .copied()
         .map(|value| vec![SqlValue::Int(value)])
         .collect()
+}
+
+#[test]
+fn postgres_index_on_only_builds_and_enforces_an_ordinary_index() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut db =
+        BicDb::open_with_config(directory.path(), DbConfig::default().with_fsync(false)).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute(
+            r#"CREATE SCHEMA "Codex.Data";
+               CREATE TABLE "Codex.Data"."Key.Example" (id integer, "Display.Value" text)"#,
+        )
+        .unwrap();
+    session
+        .execute(
+            r#"CREATE UNIQUE INDEX "Codex.Key" ON /* comment */ ONLY
+               "Codex.Data"."Key.Example" ("Display.Value")"#,
+        )
+        .unwrap();
+    let catalog = session
+        .execute(
+            r#"SELECT indisvalid, indisready, indisunique, indkey::text
+               FROM pg_catalog.pg_index
+               WHERE indexrelid = '"Codex.Data"."Codex.Key"'::regclass"#,
+        )
+        .unwrap();
+    assert_eq!(
+        catalog.rows,
+        vec![vec![
+            SqlValue::Bool(true),
+            SqlValue::Bool(true),
+            SqlValue::Bool(true),
+            SqlValue::String("2".into()),
+        ]],
+    );
+    session
+        .execute(r#"INSERT INTO "Codex.Data"."Key.Example" VALUES (1, 'alice')"#)
+        .unwrap();
+    let error = session
+        .execute(r#"INSERT INTO "Codex.Data"."Key.Example" VALUES (2, 'alice')"#)
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "23505");
 }
 
 #[test]
@@ -506,6 +549,32 @@ fn create_index_concurrently_is_rejected_with_guidance() {
         error.contains("create-index-concurrently-design"),
         "rejection should cite the design doc: {error}"
     );
+    session
+        .execute(
+            "CREATE FUNCTION track_index() RETURNS event_trigger LANGUAGE plpgsql \
+             AS $$ BEGIN NULL; END $$; \
+             CREATE EVENT TRIGGER track_index ON ddl_command_end \
+             WHEN TAG IN ('CREATE INDEX') EXECUTE FUNCTION track_index()",
+        )
+        .unwrap();
+    let standalone = session
+        .execute("CREATE INDEX CONCURRENTLY t_name ON t (name)")
+        .unwrap_err();
+    assert_eq!(standalone.sqlstate(), "0A000");
+    for statement in [
+        "CREATE INDEX CONCURRENTLY t_name ON t (name)",
+        "CREATE INDEX CONCURRENTLY t_name ON ONLY t (name)",
+        "CREATE UNIQUE INDEX /* keep transaction context */ CONCURRENTLY\n t_name ON ONLY t (name)",
+    ] {
+        session.execute("BEGIN").unwrap();
+        let error = session.execute(statement).unwrap_err();
+        assert_eq!(error.sqlstate(), "25001");
+        assert_eq!(
+            error.to_string(),
+            "CREATE INDEX CONCURRENTLY cannot run inside a transaction block"
+        );
+        session.execute("ROLLBACK").unwrap();
+    }
     session.execute("CREATE INDEX t_name ON t (name)").unwrap();
     session.execute("DROP INDEX CONCURRENTLY t_name").unwrap();
 }

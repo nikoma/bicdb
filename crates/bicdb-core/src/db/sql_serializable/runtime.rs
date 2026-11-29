@@ -297,7 +297,7 @@ impl Transaction {
                 self.paged_snapshot = db
                     .paged_records
                     .as_ref()
-                    .map(|paged| paged.latest_snapshot());
+                    .map(|paged| paged.pin_transaction_snapshot());
                 let mut graph = registry.dependencies.lock();
                 if deferrable && read_only {
                     Some(graph.begin_safe_snapshot(self.id.0))
@@ -461,7 +461,7 @@ impl Transaction {
                     collection,
                     &id,
                     self.snapshot_tx,
-                    &self.paged_snapshot,
+                    self.paged_read_snapshot(),
                 )?;
             let visible = match record {
                 Some(record) if crate::db::record_matches_index_predicate(&record, &index)? => {

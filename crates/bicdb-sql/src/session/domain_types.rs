@@ -423,6 +423,9 @@ impl<'db> SqlSession<'db> {
         mut check_option: Option<super::updatable_views::CheckOption>,
         with_data: bool,
     ) -> Result<SqlResult> {
+        if crate::citext::reads_heap(self.db_ref(), create_view.query.as_ref())? {
+            return Err(crate::citext::unsupported_heap_use());
+        }
         if let Some(placed) = self.temporary_view_target(create_view)? {
             return self.execute_create_view_with_options(&placed, check_option, with_data);
         }
@@ -1154,8 +1157,11 @@ impl<'db> SqlSession<'db> {
                                 && !grant.role.eq_ignore_ascii_case(&role)
                                 && !grant.member.eq_ignore_ascii_case(&role)
                         });
-                    let foreign_data_dependency =
-                        crate::foreign_data::role_is_referenced(self.db_ref(), &role)?;
+                    let foreign_data_dependency = crate::foreign_data::role_is_referenced(
+                        self.db_ref(),
+                        self.read_tx(),
+                        &role,
+                    )?;
                     if table_dependency
                         || foreign_data_dependency
                         || owns_type
@@ -1420,6 +1426,16 @@ impl<'db> SqlSession<'db> {
                 &format!("schema {schema}"),
                 "drop it",
             )?;
+            if cascade
+                && load_extension_schema(self.db_ref(), crate::citext::NAME)?.is_some_and(
+                    |extension| extension.schema == schema && extension.citext_type.is_some(),
+                )
+            {
+                return Err(SqlError::Unsupported(
+                    "DROP SCHEMA CASCADE with an installed citext extension is not supported"
+                        .into(),
+                ));
+            }
             let in_schema = |relation: &str| {
                 relation_catalog_namespace(self.db_ref(), relation)
                     .is_ok_and(|namespace| namespace == schema)
@@ -2258,6 +2274,7 @@ impl<'db> SqlSession<'db> {
                                 Some(column_name.clone()),
                             ));
                         }
+                        self.guard_indexed_partition_column_change(&schema, &column_name, true)?;
                         if !*if_exists || schema.column(&column_name).is_some() {
                             self.ensure_table_row_type_change_allowed(&schema)?;
                         }
@@ -2306,6 +2323,7 @@ impl<'db> SqlSession<'db> {
                 } => {
                     let old_column = ident_value(old_column_name);
                     let new_column = ident_value(new_column_name);
+                    self.guard_indexed_partition_column_change(&schema, &old_column, false)?;
                     let previous_schema = schema.clone();
                     let attribute_index = previous_schema
                         .columns
@@ -3938,20 +3956,16 @@ impl<'db> SqlSession<'db> {
         &mut self,
         create_index: &CreateIndex,
     ) -> Result<SqlResult> {
+        self.create_index_on_relation(create_index, false)
+    }
+
+    pub(super) fn create_index_on_relation(
+        &mut self,
+        create_index: &CreateIndex,
+        partition_only: bool,
+    ) -> Result<SqlResult> {
         if create_index.concurrently {
-            // Refused rather than silently stripped: BicDB's index build
-            // holds the database's exclusive write lock for its whole
-            // duration, which is the OPPOSITE of what CONCURRENTLY promises.
-            // A client that asked for a non-blocking build must not get a
-            // blocking one without knowing. Design for the real thing:
-            // docs/create-index-concurrently-design.md.
-            return Err(SqlError::Unsupported(
-                "CREATE INDEX CONCURRENTLY is not supported yet: BicDB index builds \
-                 currently serialize writes for the build's duration. Run CREATE INDEX \
-                 (blocking) in a maintenance window, or track \
-                 docs/create-index-concurrently-design.md for the non-blocking design."
-                    .to_string(),
-            ));
+            return Err(concurrent_index_creation_error(self.tx.is_some()));
         }
         let table = relation_name(&create_index.table_name)?;
         // Building an index changes the storage and write cost of someone
@@ -4025,12 +4039,15 @@ impl<'db> SqlSession<'db> {
                     metadata_only: true,
                     predicate: None,
                     partition_parent: None,
+                    partition_only: false,
+                    included_columns: Vec::new(),
                 });
                 save_view(self.db_mut()?, &view)?;
                 return Ok(SqlResult::command("CREATE INDEX"));
             }
             return Err(SqlError::InvalidCollection(table.clone()));
         };
+        let citext_column = crate::citext::create_index_column(&schema, create_index)?;
         if !oracle::is_oracle_database(self.db_ref())? {
             validate_index_columns(create_index, &schema.columns)?;
         }
@@ -4126,6 +4143,55 @@ impl<'db> SqlSession<'db> {
         {
             crate::statement_context::relation_exists_skipping(&index_name);
             return Ok(SqlResult::command("CREATE INDEX"));
+        }
+        if partition_only
+            && (citext_column.is_some()
+                || !matches!(
+                    create_index.using,
+                    None | Some(sqlparser::ast::IndexType::BTree)
+                )
+                || !create_index.with.is_empty()
+                || !create_index.index_options.is_empty()
+                || !create_index.alter_options.is_empty()
+                || create_index.nulls_distinct == Some(false))
+        {
+            return Err(SqlError::Unsupported(
+                "partitioned CREATE INDEX ON ONLY supports B-tree keys and default index options"
+                    .into(),
+            ));
+        }
+        if let Some(column) = citext_column {
+            let collations = vec![column.collation_oid()];
+            let column = column.name.clone();
+            return self.with_statement_transaction(|session| {
+                session.create_session_citext_index(IndexDefinition {
+                    nulls_not_distinct: false,
+                    name: index_name.clone(),
+                    collection: table,
+                    fields: vec![IndexField::MetadataPath(vec![column])],
+                    unique: true,
+                    kind: IndexKind::BTree,
+                    predicate: None,
+                    exclusion: None,
+                })?;
+                schema.indexes.push(IndexSchema {
+                    name: index_name,
+                    expression,
+                    source_expressions: Vec::new(),
+                    operator_classes: Vec::new(),
+                    internal_index_names: Vec::new(),
+                    collations,
+                    unique: true,
+                    access_method: "btree".into(),
+                    metadata_only: false,
+                    predicate: None,
+                    partition_parent: None,
+                    partition_only: false,
+                    included_columns: Vec::new(),
+                });
+                session.save_session_schema(&schema)?;
+                Ok(SqlResult::command("CREATE INDEX"))
+            });
         }
         let access_method = index_access_method_name(create_index.using.as_ref()).to_string();
         if access_method_oid(&access_method) == 0 {
@@ -4339,6 +4405,8 @@ impl<'db> SqlSession<'db> {
                 metadata_only: false,
                 predicate: None,
                 partition_parent: None,
+                partition_only: false,
+                included_columns: Vec::new(),
             });
             self.save_session_schema(&schema)?;
             return Ok(SqlResult::command("CREATE INDEX"));
@@ -4386,6 +4454,8 @@ impl<'db> SqlSession<'db> {
                 metadata_only: false,
                 predicate: None,
                 partition_parent: None,
+                partition_only: false,
+                included_columns: Vec::new(),
             });
             self.save_session_schema(&schema)?;
             return Ok(SqlResult::command("CREATE INDEX"));
@@ -4441,6 +4511,8 @@ impl<'db> SqlSession<'db> {
                 metadata_only: false,
                 predicate: None,
                 partition_parent: None,
+                partition_only: false,
+                included_columns: Vec::new(),
             });
             self.save_session_schema(&schema)?;
             return Ok(SqlResult::command("CREATE INDEX"));
@@ -4454,10 +4526,11 @@ impl<'db> SqlSession<'db> {
             // and compression are engine-owned and parallel; SQL only
             // evaluates the declared expression for each bounded row batch.
             if self.tx.is_none() && self.db_ref().is_server_paged() {
-                let signature = crate::sql_text::sql_text(&expression_ast);
+                let context = super::raw_index_fts::FullTextBuildContext::capture(self)?;
+                let signature = context.source_signature(&expression_ast)?;
                 let progress = self
                     .db_ref()
-                    .prepare_full_text_build(&index_name, &table, &signature)
+                    .prepare_sql_full_text_build(&index_name, &table, &signature)
                     .map_err(SqlError::from)?;
                 if progress.needs_tokenization {
                     let batch_rows = (progress.memory_bytes / (64 * 1024)).clamp(64, 8_192);
@@ -4477,6 +4550,7 @@ impl<'db> SqlSession<'db> {
                                     &expression_ast,
                                     &batch,
                                     progress.workers,
+                                    &context,
                                 ) {
                                     Ok(blobs) => blobs,
                                     Err(error) => {
@@ -4560,6 +4634,8 @@ impl<'db> SqlSession<'db> {
                 metadata_only: false,
                 predicate: None,
                 partition_parent: None,
+                partition_only: false,
+                included_columns: Vec::new(),
             });
             self.save_session_schema(&schema)?;
             return Ok(SqlResult::command("CREATE INDEX"));
@@ -4572,7 +4648,7 @@ impl<'db> SqlSession<'db> {
         {
             Ok(fields) => fields,
             // A catalog placeholder cannot enforce a uniqueness promise.
-            Err(error) if create_index.unique => return Err(error),
+            Err(error) if create_index.unique || partition_only => return Err(error),
             Err(_) => {
                 schema.indexes.push(IndexSchema {
                     name: index_name,
@@ -4586,11 +4662,109 @@ impl<'db> SqlSession<'db> {
                     metadata_only: true,
                     predicate: None,
                     partition_parent: None,
+                    partition_only: false,
+                    included_columns: Vec::new(),
                 });
                 self.save_session_schema(&schema)?;
                 return Ok(SqlResult::command("CREATE INDEX"));
             }
         };
+        let included_columns = create_index
+            .include
+            .iter()
+            .map(ident_value)
+            .collect::<Vec<_>>();
+        if partition_only {
+            let mut included = BTreeSet::new();
+            for name in &included_columns {
+                if !schema.column(name).is_some_and(|column| !column.hidden) {
+                    return Err(SqlError::data_exception_public(
+                        "42703",
+                        format!("column \"{name}\" does not exist"),
+                        None,
+                    ));
+                }
+                if !included.insert(name) || create_index.columns.iter().any(|key| {
+                    matches!(&key.column.expr, Expr::Identifier(ident) if ident_value(ident) == name.as_str())
+                }) {
+                    return Err(SqlError::invalid_parameter_value(
+                        "included columns must not intersect with key columns",
+                    ));
+                }
+            }
+
+            let supported_keys = create_index.columns.iter().all(|key| {
+                let expression = unwrap_nested_expr(&key.column.expr);
+                let column = match expression {
+                    Expr::Identifier(column) => {
+                        return schema.column(&ident_value(column)).is_some()
+                    }
+                    Expr::Function(function)
+                        if matches!(
+                            object_name(&function.name).ok().as_deref(),
+                            Some("lower" | "upper" | "pg_catalog.lower" | "pg_catalog.upper")
+                        ) =>
+                    {
+                        let Some(args) = positional_function_args(&function.args) else {
+                            return false;
+                        };
+                        match args.as_slice() {
+                            [argument] => match unwrap_nested_expr(argument) {
+                                Expr::Identifier(column) => column,
+                                _ => return false,
+                            },
+                            _ => return false,
+                        }
+                    }
+                    _ => return false,
+                };
+                schema
+                    .column(&ident_value(column))
+                    .is_some_and(|column| column.pg_type == "text")
+            });
+            if !supported_keys
+                || fields.iter().any(|field| {
+                    !matches!(
+                        field,
+                        IndexField::Id
+                            | IndexField::MetadataPath(_)
+                            | IndexField::Lower(_)
+                            | IndexField::Upper(_)
+                    )
+                })
+            {
+                return Err(SqlError::Unsupported(
+                    "partitioned CREATE INDEX ON ONLY requires executable B-tree keys".into(),
+                ));
+            }
+            if let Some(predicate) = &create_index.predicate {
+                partial_index_predicate(&schema, predicate)?;
+            }
+            schema.indexes.push(IndexSchema {
+                name: index_name,
+                expression,
+                source_expressions: create_index
+                    .columns
+                    .iter()
+                    .map(|column| crate::sql_text::sql_text(&column.column.expr))
+                    .collect(),
+                operator_classes: selected_operator_classes,
+                internal_index_names: Vec::new(),
+                collations,
+                unique: create_index.unique,
+                access_method,
+                metadata_only: true,
+                predicate: create_index
+                    .predicate
+                    .as_ref()
+                    .map(crate::sql_text::sql_text),
+                partition_parent: None,
+                partition_only: true,
+                included_columns,
+            });
+            self.save_session_schema(&schema)?;
+            return Ok(SqlResult::command("CREATE INDEX"));
+        }
         // A legacy scalar envelope without an ordered key cannot be silently
         // indexed as NULL. Require explicit type reconciliation before build.
         fn has_timestamp_day(field: &IndexField) -> bool {
@@ -4660,6 +4834,8 @@ impl<'db> SqlSession<'db> {
             metadata_only: false,
             predicate: predicate_text,
             partition_parent: None,
+            partition_only: false,
+            included_columns,
         });
         self.save_session_schema(&schema)?;
         Ok(SqlResult::command("CREATE INDEX"))

@@ -123,7 +123,7 @@ impl<'db> SqlEngine<'db> {
                 return Ok(None);
             };
             let table = relation_name(name)?;
-            if !is_virtual_table(&table)
+            if !is_bound_virtual_table(self.db_ref(), &table)
                 || self.cte(&table).is_some()
                 || alias
                     .as_ref()
@@ -526,6 +526,11 @@ impl<'db> SqlEngine<'db> {
                                 &schema.schema_name,
                                 primary_key_columns.len() as i64,
                                 403,
+                                schema.partitioning.is_some(),
+                                schema
+                                    .partition_of
+                                    .as_ref()
+                                    .is_some_and(|link| link.primary_index_attached),
                             ),
                         ));
                     }
@@ -542,7 +547,18 @@ impl<'db> SqlEngine<'db> {
                     }
                     let table_oid = *table_oids.get(&index.collection).unwrap_or(&0);
                     let index_oid = secondary_index_oid(&index.schema_name, &index.name);
-                    let definition = catalog_indexdef_string(index);
+                    let attached = schema.indexes.iter().any(|definition| {
+                        definition.name == index.name && definition.partition_parent.is_some()
+                    });
+                    let index_row = pg_class_index_row(
+                        index_oid,
+                        &index.name,
+                        &index.schema_name,
+                        index.relnatts,
+                        access_method_oid(&index.access_method),
+                        schema.partitioning.is_some(),
+                        attached,
+                    );
                     rows.push(pg_class_index_join_row(
                         &table_alias,
                         &index_alias,
@@ -550,29 +566,14 @@ impl<'db> SqlEngine<'db> {
                         namespace_alias.as_deref(),
                         &table_row,
                         &namespace_row,
-                        pg_index_row(
+                        pg_secondary_index_row(
+                            self.db_ref(),
+                            &schemas,
                             index_oid,
                             table_oid,
-                            false,
-                            index.unique,
-                            index.indkey.clone(),
-                            index.collations.clone(),
-                            index_operator_class_oids(
-                                &index.access_method,
-                                &index.operator_classes,
-                            ),
-                            index.indexprs.clone(),
-                            index.exclusion,
-                            index.predicate.clone(),
-                            definition.clone(),
-                        ),
-                        pg_class_index_row(
-                            index_oid,
-                            &index.name,
-                            &index.schema_name,
-                            index.relnatts,
-                            access_method_oid(&index.access_method),
-                        ),
+                            index,
+                        )?,
+                        index_row,
                     ));
                 }
             }
@@ -1425,7 +1426,7 @@ impl<'db> SqlEngine<'db> {
             .as_ref()
             .map(|alias| ident_value(&alias.name))
             .unwrap_or_else(|| table.rsplit('.').next().unwrap_or(&table).to_string());
-        if is_virtual_table(&table) {
+        if is_bound_virtual_table(self.db_ref(), &table) {
             // Known virtual columns permit the same early filtering as a base
             // table on the preserved side of LEFT joins. Require qualified
             // references to avoid capturing an ambiguous name from another

@@ -377,7 +377,12 @@ pub(super) fn record_mutation_access_with_publication_resources(
         }
         // A durable business decision must never be reopened by generic undo.
         // Startup has no runtime scope and retains its independent admission.
-        if load(db, id)?.is_none() {
+        let undecided = if super::recycle_bin::is_recycle_bin_name(id) {
+            super::recycle_bin_journal::has_undecided_scoped_move(db, id)?
+        } else {
+            load(db, id)?.is_some()
+        };
+        if !undecided {
             return Err(invalid(
                 "metadata mutation requires an undecided rename journal",
             ));

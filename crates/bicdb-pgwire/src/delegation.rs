@@ -104,6 +104,10 @@ fn load_policies(path: &Path) -> Result<HashMap<String, DelegationPolicy>> {
     }
 }
 
+pub(crate) fn is_delegation_login(path: &Path, username: &str) -> Result<bool> {
+    Ok(load_policies(path)?.contains_key(username))
+}
+
 fn denied(message: &str) -> PgWireError {
     SqlError::RaisedException {
         sqlstate: "42501".into(),
@@ -188,10 +192,17 @@ pub(crate) fn clear_delegation(server: &PgWireServer, state: &mut ConnectionStat
     state.catalog_cache = SqlSessionCatalogCache::default();
 }
 
+pub(crate) fn mentions_delegation(sql: &str) -> bool {
+    const PREFIX: &[u8] = b"bicdb_delegat";
+    sql.as_bytes()
+        .windows(PREFIX.len())
+        .any(|text| text.eq_ignore_ascii_case(PREFIX))
+}
+
 // Only direct, standalone calls are host operations. Expressions, routines and
 // user-defined functions cannot smuggle an identity change into another query.
 fn call(sql: &str, describe: bool) -> Result<Option<(String, Vec<String>)>> {
-    if !sql.to_ascii_lowercase().contains("bicdb_delegat") {
+    if !mentions_delegation(sql) {
         return Ok(None);
     }
     let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
@@ -384,6 +395,15 @@ pub(crate) fn execute_delegation(
         // A portal may already contain rows materialized under the login's
         // original identity. It cannot survive the switch to the delegate.
         invalidate_portals(server, state);
+        state.activity_delegation_protected = true;
+        if let Some(snapshot) = server
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_mut(&state.connection_id)
+        {
+            snapshot.delegation_protected = true;
+        }
         let original = state.security_context.replace(identity);
         state.delegated_identity = Some(DelegatedIdentity {
             original,
@@ -830,6 +850,98 @@ mod tests {
         .unwrap()
         .rows
         .is_empty());
+    }
+
+    #[test]
+    fn activity_protects_delegated_subjects_sharing_a_gateway_login() {
+        let (_dir, server, mut alice) = fixture();
+        let mut bob = ConnectionState::new_with_security_context(
+            2,
+            "app".into(),
+            Some("127.0.0.1:32002".into()),
+            connection_security_context(&server, "app", 2, None).unwrap(),
+        );
+        alice.database = Some("bicdb".into());
+        bob.database = Some("bicdb".into());
+
+        const OTHER: &str = "SELECT application_name, query, client_addr IS NOT NULL
+                            FROM pg_catalog.pg_stat_activity WHERE pid = 2";
+        const SENSITIVE: &str = "SELECT pid FROM pg_stat_activity WHERE pid = 2 AND
+                               (application_name IS NOT NULL OR client_addr IS NOT NULL)";
+        let redacted = vec![vec![
+            SqlValue::Null,
+            SqlValue::String("<insufficient privilege>".into()),
+            SqlValue::Bool(false),
+        ]];
+
+        execute_server_sql(&server, &mut bob, "SET application_name TO 'normal client'").unwrap();
+        bob.last_query_at = Some(unix_timestamp());
+        set_active_query(&server, &mut bob, "SELECT body FROM delegated_rows");
+        let ordinary = execute_server_sql(&server, &mut alice, OTHER).unwrap().rows;
+        assert_eq!(ordinary[0][0], SqlValue::String("normal client".into()));
+        assert_ne!(ordinary[0][1], redacted[0][1]);
+        assert_eq!(ordinary[0][2], SqlValue::Bool(true));
+
+        execute_server_sql(&server, &mut alice, "BEGIN").unwrap();
+        let claims = envelope(&server, &mut alice, "alice", "tenant-a");
+        execute_server_sql(&server, &mut alice, &signed_call(&claims, KEY)).unwrap();
+        assert_eq!(
+            execute_server_sql(&server, &mut alice, OTHER).unwrap().rows,
+            redacted
+        );
+
+        clear_active_query(&server, &mut bob);
+        execute_server_sql(&server, &mut bob, "BEGIN").unwrap();
+        let claims = envelope(&server, &mut bob, "bob", "tenant-b");
+        execute_server_sql(&server, &mut bob, &signed_call(&claims, KEY)).unwrap();
+        execute_server_sql(
+            &server,
+            &mut bob,
+            "SET application_name TO 'tenant-b details'",
+        )
+        .unwrap();
+        set_active_query(&server, &mut bob, "SELECT body FROM delegated_rows");
+        assert_eq!(
+            execute_server_sql(&server, &mut alice, OTHER).unwrap().rows,
+            redacted
+        );
+        assert!(execute_server_sql(&server, &mut alice, SENSITIVE)
+            .unwrap()
+            .rows
+            .is_empty());
+        let own = execute_server_sql(
+            &server,
+            &mut bob,
+            "SELECT application_name, client_addr IS NOT NULL
+             FROM pg_stat_activity WHERE pid = pg_backend_pid()",
+        )
+        .unwrap()
+        .rows;
+        assert_eq!(
+            own,
+            vec![vec![
+                SqlValue::String("tenant-b details".into()),
+                SqlValue::Bool(true)
+            ]]
+        );
+
+        execute_server_sql(&server, &mut alice, "ROLLBACK").unwrap();
+        assert_eq!(
+            execute_server_sql(&server, &mut alice, OTHER).unwrap().rows,
+            redacted
+        );
+        execute_server_sql(&server, &mut bob, "COMMIT").unwrap();
+        assert_eq!(
+            bob.session_state
+                .session_gucs()
+                .get("application_name")
+                .map(String::as_str),
+            Some("tenant-b details"),
+        );
+        assert_eq!(
+            execute_server_sql(&server, &mut alice, OTHER).unwrap().rows,
+            redacted
+        );
     }
 
     #[test]

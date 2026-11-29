@@ -962,15 +962,17 @@ enum ReindexTarget {
 impl crate::SqlSession<'_> {
     /// `REINDEX [(options)] {INDEX|TABLE|SCHEMA|DATABASE|SYSTEM} [CONCURRENTLY]
     /// [name]`. BicDB's indexes are maintained transactionally with their
-    /// table and never need rebuilding, so after PostgreSQL's checks
-    /// (existence, ownership, transaction-block rules) there is nothing to do.
+    /// table. Standalone ordinary index/table rebuilds use native definitions.
     pub(crate) fn execute_raw_reindex(
         &mut self,
         sql: &str,
     ) -> crate::Result<Option<crate::SqlResult>> {
         use crate::{SqlError, SqlValue};
         let text = sql.trim().trim_end_matches(';').trim();
-        if !(text.len() >= 7 && text[..7].eq_ignore_ascii_case("reindex")) {
+        if !text
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("reindex"))
+        {
             return Ok(None);
         }
         if text[7..].starts_with(|ch: char| ch.is_alphanumeric() || ch == '_')
@@ -979,28 +981,43 @@ impl crate::SqlSession<'_> {
             return Ok(None);
         }
         let mut rest = text[7..].trim_start();
+        let mut concurrently = false;
+        let mut tablespace = false;
         if rest.starts_with('(') {
             let close = rest
                 .find(')')
                 .ok_or_else(|| SqlError::InvalidSql("unterminated REINDEX options".into()))?;
             for option in rest[1..close].split(',') {
                 let words = option.split_whitespace().collect::<Vec<_>>();
-                let valid = matches!(
-                    words
-                        .first()
-                        .map(|word| word.to_ascii_lowercase())
-                        .as_deref(),
-                    Some("verbose" | "concurrently" | "tablespace")
-                );
-                if !valid {
-                    return Err(SqlError::data_exception_public(
-                        "42601",
-                        format!(
-                            "unrecognized REINDEX option \"{}\"",
-                            words.first().copied().unwrap_or("")
-                        ),
-                        None,
-                    ));
+                match words
+                    .first()
+                    .map(|word| word.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("verbose") => {}
+                    Some("concurrently") => {
+                        concurrently = words
+                            .get(1)
+                            .map_or(Some(true), |value| crate::parse_pg_bool_text(value))
+                            .ok_or_else(|| {
+                                SqlError::data_exception_public(
+                                    "42601",
+                                    "REINDEX CONCURRENTLY requires a boolean value",
+                                    None,
+                                )
+                            })?;
+                    }
+                    Some("tablespace") => tablespace = true,
+                    _ => {
+                        return Err(SqlError::data_exception_public(
+                            "42601",
+                            format!(
+                                "unrecognized REINDEX option \"{}\"",
+                                words.first().copied().unwrap_or("")
+                            ),
+                            None,
+                        ))
+                    }
                 }
             }
             rest = rest[close + 1..].trim_start();
@@ -1025,7 +1042,6 @@ impl crate::SqlSession<'_> {
                 ))
             }
         };
-        let mut concurrently = rest.to_ascii_lowercase().contains("concurrently");
         let mut name = words.next().cloned();
         if name
             .as_deref()
@@ -1033,6 +1049,13 @@ impl crate::SqlSession<'_> {
         {
             concurrently = true;
             name = words.next().cloned();
+        }
+        if words.next().is_some() {
+            return Err(SqlError::data_exception_public(
+                "42601",
+                "unexpected tokens after REINDEX target",
+                None,
+            ));
         }
         let in_block = self.tx.is_some();
         let kind_word = match target {
@@ -1066,20 +1089,42 @@ impl crate::SqlSession<'_> {
                     SqlError::data_exception_public("42601", "REINDEX requires a name", None)
                 })?;
                 let parts = crate::sql_identifier_parts(&name)?;
-                let bare = parts.last().cloned().unwrap_or_default();
-                let rows = crate::pg_class_rows(self.db_ref())?;
+                let display_name = parts.join(".");
+                let bare_name = parts.last().map_or(name.as_str(), String::as_str);
+                if let [namespace, _] = parts.as_slice() {
+                    let role = crate::current_user_from_gucs(&self.session_gucs);
+                    if crate::load_namespace(self.db_ref(), namespace)?.is_some()
+                        && !crate::role_can_use_schema(self.db_ref(), &role, namespace)?
+                    {
+                        return Err(bicdb_core::BicDbError::Authorization(format!(
+                            "permission denied for schema {namespace}"
+                        ))
+                        .into());
+                    }
+                }
+                let Some(oid) = crate::resolve_regclass_oid(self.db_ref(), &name)? else {
+                    return Err(SqlError::data_exception_public(
+                        "42P01",
+                        format!("relation \"{display_name}\" does not exist"),
+                        None,
+                    ));
+                };
+                let rows = crate::pg_class_rows_filtered(
+                    self.db_ref(),
+                    None,
+                    None,
+                    Some(&std::collections::BTreeSet::from([oid])),
+                )?;
                 let kinds: &[&str] = if target == ReindexTarget::Index {
                     &["i", "I"]
                 } else {
                     &["r", "m", "p", "t"]
                 };
-                let found = rows.iter().find(|row| {
-                    row.get("relname").map(SqlValue::to_cell).as_deref() == Some(bare.as_str())
-                });
+                let found = rows.first();
                 let Some(found) = found else {
                     return Err(SqlError::data_exception_public(
                         "42P01",
-                        format!("relation \"{name}\" does not exist"),
+                        format!("relation \"{display_name}\" does not exist"),
                         None,
                     ));
                 };
@@ -1091,49 +1136,86 @@ impl crate::SqlSession<'_> {
                     return Err(SqlError::data_exception_public(
                         "42809",
                         if target == ReindexTarget::Index {
-                            format!("\"{name}\" is not an index")
+                            format!("\"{bare_name}\" is not an index")
                         } else {
-                            format!("\"{name}\" is not a table or materialized view")
+                            format!("\"{bare_name}\" is not a table or materialized view")
                         },
                         None,
                     ));
                 }
                 if target == ReindexTarget::Table {
-                    let relation = crate::relation_name_from_parts(&parts)?;
-                    let table =
-                        crate::resolve_session_relation_name_if_exists(self.db_ref(), &relation);
-                    self.require_table_ownership(&table, "REINDEX")?;
+                    if relkind != "r" || concurrently || in_block || tablespace {
+                        return Err(SqlError::Unsupported(
+                            "REINDEX TABLE supports standalone, blocking ordinary table rebuilds in the existing tablespace".to_string(),
+                        ));
+                    }
+                    self.rebuild_sql_table_indexes(oid)?;
+                } else {
+                    if concurrently || in_block || tablespace {
+                        return Err(SqlError::Unsupported(
+                            "REINDEX INDEX supports standalone, blocking rebuilds in the existing tablespace".to_string(),
+                        ));
+                    }
+                    let name = sqlparser::ast::ObjectName(
+                        parts
+                            .into_iter()
+                            .map(|part| {
+                                sqlparser::ast::ObjectNamePart::Identifier(
+                                    sqlparser::ast::Ident::with_quote('"', part),
+                                )
+                            })
+                            .collect(),
+                    );
+                    self.rebuild_sql_index(&name)?;
                 }
             }
             ReindexTarget::Schema => {
                 let name = name.ok_or_else(|| {
                     SqlError::data_exception_public("42601", "REINDEX SCHEMA requires a name", None)
                 })?;
-                let schema = crate::normalize_object_name(&name);
-                if !(matches!(schema.as_str(), "pg_catalog" | "information_schema")
-                    || crate::load_namespace(self.db_ref(), &schema)?.is_some())
-                {
+                let parts = crate::sql_identifier_parts(&name)?;
+                let [schema] = parts.as_slice() else {
                     return Err(SqlError::data_exception_public(
-                        "3F000",
-                        format!("schema \"{schema}\" does not exist"),
+                        "42601",
+                        "REINDEX SCHEMA requires a single schema name",
                         None,
                     ));
+                };
+                if concurrently || tablespace {
+                    return Err(SqlError::Unsupported(
+                        "REINDEX SCHEMA supports blocking rebuilds in the existing tablespace"
+                            .to_string(),
+                    ));
                 }
+                self.rebuild_sql_schema_indexes(schema)?;
             }
             ReindexTarget::Database | ReindexTarget::System => {
+                let current = crate::eval::current_database_from_gucs(&self.session_gucs);
                 if let Some(name) = name {
-                    let current = self
-                        .session_gucs
-                        .get("database")
-                        .cloned()
-                        .unwrap_or_else(|| "bicdb".to_string());
-                    if crate::normalize_object_name(&name) != current {
+                    let parts = crate::sql_identifier_parts(&name)?;
+                    let [name] = parts.as_slice() else {
+                        return Err(SqlError::data_exception_public(
+                            "42601",
+                            format!("REINDEX {kind_word} requires a single database name"),
+                            None,
+                        ));
+                    };
+                    if name != &current {
                         return Err(SqlError::data_exception_public(
                             "0A000",
                             "can only reindex the currently open database",
                             None,
                         ));
                     }
+                }
+                if target == ReindexTarget::Database {
+                    if concurrently || tablespace {
+                        return Err(SqlError::Unsupported(
+                            "REINDEX DATABASE supports blocking rebuilds in the existing tablespace"
+                                .to_string(),
+                        ));
+                    }
+                    self.rebuild_sql_database_indexes(&current)?;
                 }
             }
         }

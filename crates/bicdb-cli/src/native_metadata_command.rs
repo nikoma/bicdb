@@ -1560,23 +1560,19 @@ mod tests {
             acknowledged_range_move(&advanced_reply, 7).unwrap(),
             Some(exact_move)
         );
-        assert!(
-            acknowledged_range_move(&advanced_reply, 8)
-                .unwrap()
-                .is_none()
-        );
+        assert!(acknowledged_range_move(&advanced_reply, 8)
+            .unwrap()
+            .is_none());
 
         let refusal = RangeMoveAck {
             range_move: None,
             error: Some("move abort refused".into()),
         };
         write_initial_status(&path, &status, 8, None, Some(&refusal)).unwrap();
-        assert!(
-            acknowledged_range_move(&read(), 8)
-                .unwrap_err()
-                .to_string()
-                .contains("move abort refused")
-        );
+        assert!(acknowledged_range_move(&read(), 8)
+            .unwrap_err()
+            .to_string()
+            .contains("move abort refused"));
 
         write_initial_status(&path, &status, 9, None, None).unwrap();
         let legacy_reply = read();

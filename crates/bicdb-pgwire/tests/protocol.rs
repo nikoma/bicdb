@@ -4038,6 +4038,91 @@ fn parameter_oids_survive_parse_describe_bind_and_execute_with_schema_inference(
 }
 
 #[test]
+fn extended_describe_resolves_citext_projection_oids_in_session_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let path = dir.path().to_path_buf();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        bicdb_pgwire::handle_client(stream, path).unwrap();
+    });
+    let mut client = TcpStream::connect(address).unwrap();
+    startup(&mut client);
+    read_until_ready(&mut client);
+
+    for (name, setup, schema, expression) in [
+        (
+            "citext_in_public",
+            "CREATE EXTENSION citext",
+            "public",
+            "'Mixed'::citext",
+        ),
+        (
+            "citext_qualified",
+            r#"DROP EXTENSION citext;
+               CREATE TYPE public.citext AS ENUM ('Mixed');
+               CREATE SCHEMA "Auth Scope";
+               CREATE EXTENSION citext WITH SCHEMA "Auth Scope""#,
+            "Auth Scope",
+            r#"'Mixed'::"Auth Scope".citext"#,
+        ),
+        (
+            "citext_on_path",
+            r#"SET search_path TO "Auth Scope", public"#,
+            "Auth Scope",
+            // If Describe tries to execute the projection, it raises 22012.
+            "CAST((1 / 0)::text AS citext)",
+        ),
+        (
+            "citext_shadow",
+            "SET search_path TO public",
+            "public",
+            "'Mixed'::citext",
+        ),
+    ] {
+        send_query(&mut client, setup);
+        assert!(read_query_rows(&mut client).is_empty());
+        send_query(
+            &mut client,
+            &format!(
+                "SELECT t.oid FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+                  WHERE t.typname = 'citext' AND n.nspname = '{schema}'"
+            ),
+        );
+        let rows = read_query_rows(&mut client);
+        assert_eq!(rows.len(), 1);
+        let citext_oid = rows[0][0].parse::<i32>().unwrap();
+        assert_ne!(citext_oid, 25);
+
+        send_parse(
+            &mut client,
+            name,
+            &format!("SELECT {expression} AS original, 'Plain'::text AS control"),
+            &[],
+        );
+        assert_eq!(read_message(&mut client).0, b'1');
+        send_describe_statement(&mut client, name);
+        assert!(read_parameter_description(&mut client).is_empty());
+        let (tag, payload) = read_message(&mut client);
+        assert_eq!(tag, b'T');
+        assert_eq!(parse_row_description_oids(&payload), vec![citext_oid, 25]);
+
+        send_bind(&mut client, "", name, &[]);
+        assert_eq!(read_message(&mut client).0, b'2');
+        send_describe_portal(&mut client, "");
+        let (tag, payload) = read_message(&mut client);
+        assert_eq!(tag, b'T');
+        assert_eq!(parse_row_description_oids(&payload), vec![citext_oid, 25]);
+        send_sync(&mut client);
+        read_until_ready(&mut client);
+    }
+
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn pgvector_prepared_statements_infer_oids_and_use_native_binary_frames() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6754,6 +6839,31 @@ fn extended_query_binary_parameters_and_results_cover_common_types() {
         [vec![1], br#"$."value"?(@ > 2)"#.to_vec()].concat()
     );
 
+    send_parse(
+        &mut client,
+        "typed_bytea_length",
+        "SELECT pg_typeof($1)::text, encode($1, 'hex'), length($1), length($2, $3),
+                pg_typeof($3)::text",
+        &[17, 17, 19],
+    );
+    send_bind_binary(
+        &mut client,
+        "",
+        "typed_bytea_length",
+        &[
+            (0, b"0".to_vec()),
+            (1, vec![0xc3, 0xa9, 0xe6, 0x96, 0x87]),
+            (0, b"UTF8".to_vec()),
+        ],
+        &[],
+    );
+    send_execute(&mut client, "");
+    send_sync(&mut client);
+    assert_eq!(
+        read_query_rows(&mut client),
+        vec![vec!["bytea", "30", "1", "2", "name"]],
+    );
+
     client.write_all(b"X\0\0\0\x04").unwrap();
     server.join().unwrap();
 }
@@ -8582,6 +8692,44 @@ fn extended_query_binary_text_search_parameters_and_results_match_postgres() {
     assert_eq!(oids, vec![3614, 3615]);
     assert_eq!(formats, vec![1, 1]);
     assert_eq!(rows, vec![vec![vector, query]]);
+
+    // Prepared inputs select these overloads through their OIDs alone.
+    send_parse(
+        &mut client,
+        "typed_length",
+        "SELECT pg_catalog.length($1), length($2), length($3)",
+        &[3614, 601, 602],
+    );
+    send_bind_binary(
+        &mut client,
+        "",
+        "typed_length",
+        &[
+            (
+                1,
+                decode_hex("00000002666174000002c00180037261740000010002"),
+            ),
+            (0, b"[(0,0),(3,4)]".to_vec()),
+            (0, b"[(0,0),(3,4),(6,0)]".to_vec()),
+        ],
+        &[1],
+    );
+    send_describe_portal(&mut client, "");
+    send_execute(&mut client, "");
+    send_sync(&mut client);
+
+    let (oids, formats, rows, status) = read_binary_query_result_with_oids(&mut client);
+    assert_eq!(status, b'I');
+    assert_eq!(oids, vec![23, 701, 701]);
+    assert_eq!(formats, vec![1, 1, 1]);
+    assert_eq!(
+        rows,
+        vec![vec![
+            2_i32.to_be_bytes().to_vec(),
+            5_f64.to_be_bytes().to_vec(),
+            10_f64.to_be_bytes().to_vec(),
+        ]]
+    );
 
     client.write_all(b"X\0\0\0\x04").unwrap();
     server.join().unwrap();

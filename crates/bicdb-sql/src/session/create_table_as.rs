@@ -284,6 +284,9 @@ impl SqlSession<'_> {
     }
 
     pub(crate) fn execute_create_table_as(&mut self, request: CreateTableAs) -> Result<SqlResult> {
+        if crate::citext::reads_heap(self.db_ref(), &request.query)? {
+            return Err(crate::citext::unsupported_heap_use());
+        }
         self.require_transaction_write()?;
         // A temporary table lives in the session's temporary schema: check
         // and fill the relation it is created as, not the name as written.

@@ -1021,7 +1021,8 @@ impl BicDb {
             paged_snapshot: self
                 .paged_records
                 .as_ref()
-                .map(|paged| paged.latest_snapshot()),
+                .map(|paged| paged.pin_transaction_snapshot()),
+            snapshot_export_lifetime: OnceLock::new(),
             _not_send: PhantomData,
         }
     }

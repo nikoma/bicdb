@@ -1980,7 +1980,7 @@ impl BicDb {
         let snapshot_tx = self.begin_transaction()?;
         let snapshot_commit_sequence = snapshot_tx.applied_snapshot;
         let required_reader_features = format::required_reader_features(&self.path)?;
-        let paged_snapshot = snapshot_tx.paged_snapshot.as_ref().ok_or_else(|| {
+        let paged_snapshot = snapshot_tx.paged_read_snapshot().ok_or_else(|| {
             BicDbError::Cluster("range snapshot has no paged MVCC snapshot".to_string())
         })?;
 
@@ -2624,13 +2624,18 @@ impl BicDb {
     /// concurrent load; not a stable API.
     #[doc(hidden)]
     /// Returns `None` when this open has no paged store or exclusive core
-    /// admission is busy. In particular an admission hook must not block by
+    /// admission is busy, or an unfinished B-tree build needs exclusive heap
+    /// writer admission. An admission hook must not block by
     /// asking for a raw writer while its own Serializable commit owns that gate.
     /// Once issued, even a dropped raw handle disables invariant memo sharing
     /// for this actual writer lifetime; raw clones cannot be revoked.
     pub fn paged_records_handle(&self) -> Option<Arc<crate::paged_collection::PagedRecords>> {
         let paged = self.paged_records.as_ref()?;
         let _admission = self.serializable_commit_admission.try_read()?;
+        if self.has_paged_btree_writer_fence(None).unwrap_or(true) {
+            return None;
+        }
+
         // Publish before any Arc can escape, while excluding an active memo.
         paged.mark_raw_row_capability_issued();
         Some(Arc::clone(paged))
@@ -3088,10 +3093,9 @@ impl BicDb {
             // new build keeps its disk checkpoint/runs for resume, but it must
             // not leave an index definition that blocks a retry or invites a
             // reopen to trust an unpublished generation.
-            let sql_prepass = crate::fts_build::FtsBuildWorkspace::open_existing(
+            let sql_prepass = crate::fts_build::FtsBuildWorkspace::inspect_existing(
                 &self.path.join(DEFAULT_FTS_BUILD_DIR),
                 &durable.name,
-                self.config.fsync,
             )?
             .is_some_and(|workspace| !workspace.source_signature().starts_with("core:"));
             if sql_prepass {
@@ -3173,10 +3177,9 @@ impl BicDb {
             // resumable. The direct fallback has no checkpoint, so retaining
             // its placeholder would both block retry and advertise an index
             // which never completed.
-            let workspace = crate::fts_build::FtsBuildWorkspace::open_existing(
+            let workspace = crate::fts_build::FtsBuildWorkspace::inspect_existing(
                 &self.path.join(DEFAULT_FTS_BUILD_DIR),
                 &definition.name,
-                self.config.fsync,
             )?;
             if workspace.is_none() {
                 self.indexes.remove(&definition.name);
@@ -3349,8 +3352,7 @@ impl BicDb {
         index: &str,
     ) -> Result<Option<crate::fts_build::FullTextBuildStatus>> {
         let root = self.path.join(DEFAULT_FTS_BUILD_DIR);
-        let Some(workspace) =
-            crate::fts_build::FtsBuildWorkspace::open_existing(&root, index, self.config.fsync)?
+        let Some(workspace) = crate::fts_build::FtsBuildWorkspace::inspect_existing(&root, index)?
         else {
             return Ok(None);
         };

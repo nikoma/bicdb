@@ -130,6 +130,11 @@ impl InsertTargets {
                             child,
                         )
                     }
+                    InsertTargetPart::Slice => {
+                        return Err(SqlError::Unsupported(
+                            "INSERT array slice targets require shallow VALUES assignment".into(),
+                        ));
+                    }
                     InsertTargetPart::Index(index) if actual.pg_type == "jsonb" => {
                         let mut keys = vec![index];
                         while let Some(InsertTargetPart::Index(index)) =

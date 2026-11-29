@@ -1155,8 +1155,12 @@ impl<'db> SqlSession<'db> {
             if with.recursive {
                 return self.sql_engine().execute_query(query);
             }
+            let insert = set_expr_insert(query.body.as_ref());
+            if let Some(insert) = insert {
+                self.preflight_leading_cte_insert_indirection_width(insert)?;
+            }
             let ctes = self.materialize_ctes(with)?;
-            if let Some(insert) = set_expr_insert(query.body.as_ref()) {
+            if let Some(insert) = insert {
                 return self.execute_insert_with_ctes(insert, ctes);
             }
             if let Some(update) = set_expr_update(query.body.as_ref()) {

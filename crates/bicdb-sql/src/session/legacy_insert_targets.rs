@@ -1,5 +1,5 @@
-//! The existing shallow VALUES lowering for rule and INSTEAD OF INSERT
-//! consumers. They bind NEW to whole columns and cannot consume typed targets.
+//! Shallow VALUES lowering shared by rule and INSTEAD OF INSERT consumers,
+//! which bind NEW to whole columns, and existing array slice assignments.
 
 use super::*;
 use crate::parse_compat_postfix::{parse_insert_target, split_insert_target, InsertTargetPart};
@@ -15,6 +15,28 @@ enum Target {
         pg_type: String,
         attributes: Vec<String>,
     },
+}
+
+pub(super) fn lower_values_slices(
+    db: &BicDb,
+    table: &str,
+    insert: &Insert,
+) -> Result<Option<Insert>> {
+    if !insert.source.as_ref().is_some_and(|source| {
+        source.with.is_none() && matches!(source.body.as_ref(), SetExpr::Values(_))
+    }) {
+        return Ok(None);
+    }
+    for name in &insert.columns {
+        let name = object_name_parts(name).pop().unwrap_or_default();
+        if parse_insert_target(&name)?.is_some_and(|(_, path)| {
+            path.iter()
+                .any(|part| matches!(part, InsertTargetPart::Slice))
+        }) {
+            return lower(db, table, insert).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn lower(db: &BicDb, table: &str, insert: &Insert) -> Result<Insert> {
@@ -74,10 +96,16 @@ pub(crate) fn lower(db: &BicDb, table: &str, insert: &Insert) -> Result<Insert> 
             partial.push(!path.is_empty());
             slot
         };
+        let has_array_slice = path
+            .iter()
+            .any(|part| matches!(part, InsertTargetPart::Slice))
+            && path
+                .iter()
+                .all(|part| matches!(part, InsertTargetPart::Index(_) | InsertTargetPart::Slice));
         let target = match path {
             [] => Target::Whole,
-            [InsertTargetPart::Index(_), ..]
-                if (path.len() == 1 && actual.pg_type.ends_with("[]"))
+            [InsertTargetPart::Index(_) | InsertTargetPart::Slice, ..]
+                if (actual.pg_type.ends_with("[]") && (path.len() == 1 || has_array_slice))
                     || (actual.pg_type == "jsonb"
                         && path
                             .iter()

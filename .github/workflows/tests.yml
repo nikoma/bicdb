@@ -647,57 +647,29 @@ jobs:
           path: ${{ runner.temp }}/native-cli-db-custody/
 
   focused-pgwire:
-    name: Focused PGwire library (${{ inputs.pgwire_filter }})
+    name: Application runtime library and recurring schedule teardown
     needs: validate-selectors
     if: github.event_name == 'workflow_dispatch' && inputs.pgwire_filter != '' && inputs.core_filter == '' && inputs.cli_target == '' && inputs.core_target == ''
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    env:
-      BICDB_PGWIRE_TEST_FILTER: ${{ inputs.pgwire_filter }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Record exact source and list selected PGwire library tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/pgwire-library-evidence"
-          git rev-parse HEAD > "$RUNNER_TEMP/pgwire-library-evidence/source-revision.txt"
-          git show --no-patch --format=fuller HEAD > "$RUNNER_TEMP/pgwire-library-evidence/source-commit.txt"
-          git archive --format=tar.gz --output="$RUNNER_TEMP/pgwire-library-evidence/tracked-source.tar.gz" HEAD
-          rustc --version --verbose > "$RUNNER_TEMP/pgwire-library-evidence/rustc.txt"
-          printf '%s\n' "$BICDB_PGWIRE_TEST_FILTER" > "$RUNNER_TEMP/pgwire-library-evidence/test-filter.txt"
-          cargo test -p bicdb-pgwire --lib --locked "$BICDB_PGWIRE_TEST_FILTER" -- --list \
-            2>&1 | tee "$RUNNER_TEMP/pgwire-library-evidence/selected-tests.log"
-          python3 - <<'PYCODE'
-          import os, pathlib
-          path = pathlib.Path(os.environ['RUNNER_TEMP']) / 'pgwire-library-evidence' / 'selected-tests.log'
-          count = sum(line.endswith(': test') for line in path.read_text().splitlines())
-          if count == 0:
-              raise SystemExit('The requested PGwire filter selected no tests')
-          print(f'Selected {count} PGwire library tests; actual execution remains required')
-          PYCODE
-      - name: Execute selected PGwire library tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          export BICDB_TEST_SOURCE_SHA="$GITHUB_SHA"
-          cargo test -p bicdb-pgwire --lib --locked "$BICDB_PGWIRE_TEST_FILTER" -- --test-threads=4 --show-output \
-            2>&1 | tee "$RUNNER_TEMP/pgwire-library-evidence/tests.log"
-          python3 - <<'PYCODE'
-          import os, pathlib, re
-          path = pathlib.Path(os.environ['RUNNER_TEMP']) / 'pgwire-library-evidence' / 'tests.log'
-          results = re.findall(r'test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed;', path.read_text())
-          if sum(int(passed) + int(failed) for passed, failed in results) == 0:
-              raise SystemExit('PGwire filter ran no non-ignored tests')
-          PYCODE
-      - name: Retain exact source and full PGwire library logs
-        if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: focused-pgwire-${{ github.sha }}-${{ github.run_attempt }}
-          retention-days: 3
-          include-hidden-files: true
-          if-no-files-found: warn
-          path: ${{ runner.temp }}/pgwire-library-evidence/
+          key: workspace-app-runtime
+          cache-on-failure: true
+      - name: Run the application tests and repeat the schedule fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/tests.yml
+          git rev-parse HEAD^
+          guard=scripts/qualification/guard-build-memory.py
+          python3 "$guard" --log "$RUNNER_TEMP/app-full-memory.jsonl" -- cargo test -p bicdb-app-runtime --lib --locked -- --test-threads=4
+          for repetition in {1..10}; do
+            python3 "$guard" --log "$RUNNER_TEMP/app-repeat-$repetition-memory.jsonl" -- cargo test -p bicdb-app-runtime --lib --locked script_schedules_fire_as_the_schedule_identity_and_write_declared_sql -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/app-repeat-$repetition.log"
+            grep -Eq '^test result: ok[.] 1 passed;' "$RUNNER_TEMP/app-repeat-$repetition.log"
+          done

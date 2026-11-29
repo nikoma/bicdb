@@ -1003,6 +1003,25 @@ impl PgWireServer {
         )
     }
 
+    /// Open an authenticated PostgreSQL listener with one host-approved
+    /// foreign endpoint. SQL cannot install an endpoint or set its trust roots.
+    pub fn open_with_postgres_fdw(
+        path: impl AsRef<Path>,
+        config: PgWireConfig,
+        endpoint: Arc<crate::postgres_fdw_transport::PgForeignRead>,
+    ) -> Result<Arc<Self>> {
+        if !config.require_auth || config.sql_profile != bicdb_sql::oracle::POSTGRES_PROFILE {
+            return Err(PgWireError::Server(
+                "postgres_fdw requires an authenticated PostgreSQL listener".into(),
+            ));
+        }
+        let server = Self::open(path, config)?;
+        server.postgres_fdw.set(endpoint).map_err(|_| {
+            PgWireError::Server("postgres_fdw endpoint was already installed".into())
+        })?;
+        Ok(server)
+    }
+
     /// Serves an already-open database shared with an embedding process
     /// (e.g. a broker exposing the same data over multiple protocols). The
     /// caller keeps using its clone of the `Arc` for its own operations.
@@ -1149,6 +1168,7 @@ impl PgWireServer {
             auth_path: auth_path.to_path_buf(),
             config,
             db,
+            postgres_fdw: OnceLock::new(),
             distribution_router,
             resource_governor,
             tx_log,

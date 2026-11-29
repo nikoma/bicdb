@@ -134,7 +134,7 @@ impl NativeJointServingBridgeRecord {
         native: &NativeRecoveryAdmission,
         birth: &NativeDatabaseBirth,
         base: &NativeRangeBaseBinding,
-    ) -> Result<()> {
+    ) -> Result<NativeJointDecisionReceipt> {
         native.require_current(database)?;
         self.decision.require_actual_native(native)?;
         if native.birth_id() != self.prepared.birth_id
@@ -205,7 +205,7 @@ impl NativeJointServingBridgeRecord {
                 "joint bridge actual preparation pointer/archive changed",
             ));
         }
-        Ok(())
+        Ok(decision)
     }
 }
 
@@ -366,23 +366,17 @@ pub(crate) struct NativeJointBridgeReadScope<'a> {
     journal: NativeJointScopeJournal<'a>,
     lineage: NativeJointScopeLineage<'a>,
 }
-impl NativeJointBridgeReadScope<'_> {
-    /// The journal already validated this member's decision CURRENT, archive,
-    /// provenance and lineage. A CLOSED audit may borrow that exact point
-    /// while it independently proves its own audit, metadata Store and prefix.
-    #[cfg(feature = "tls-replication")]
-    pub(in crate::db::range_image_native) fn closed_writer_lineage(
+#[cfg(feature = "tls-replication")]
+impl NativeJointServingBridgeReceipt {
+    fn require_closed_writer_binding(
         &self,
-        database: &BicDb,
         native: &NativeRecoveryAdmission,
         decision: &NativeJointDecisionData,
         local_decision_sha256: &str,
-    ) -> Result<&SourceRangeImageLineage> {
-        self.journal.require_database(database)?;
-        let bridge_native = &self.native.native;
-        if !std::ptr::eq(database, self.database)
-            || self.native.data() != decision
-            || self.native.record.prepared.local_decision_sha256 != local_decision_sha256
+    ) -> Result<()> {
+        let bridge_native = &self.native;
+        if self.data() != decision
+            || self.record.prepared.local_decision_sha256 != local_decision_sha256
             || native.database_incarnation() != bridge_native.database_incarnation()
             || native.cluster_id() != bridge_native.cluster_id()
             || native.bootstrap_id() != bridge_native.bootstrap_id()
@@ -397,9 +391,31 @@ impl NativeJointBridgeReadScope<'_> {
             || native.restore_activation() != bridge_native.restore_activation()
         {
             return Err(invalid(
-                "joint open scope changed CLOSED writer decision/native point",
+                "joint bridge scope changed CLOSED writer decision/native point",
             ));
         }
+        Ok(())
+    }
+}
+
+impl NativeJointBridgeReadScope<'_> {
+    /// The journal already validated this member's decision CURRENT, archive,
+    /// provenance and lineage. A CLOSED audit may borrow that exact point
+    /// while it independently proves its own audit, metadata Store and prefix.
+    #[cfg(feature = "tls-replication")]
+    pub(in crate::db::range_image_native) fn closed_writer_lineage(
+        &self,
+        database: &BicDb,
+        native: &NativeRecoveryAdmission,
+        decision: &NativeJointDecisionData,
+        local_decision_sha256: &str,
+    ) -> Result<&SourceRangeImageLineage> {
+        self.journal.require_database(database)?;
+        if !std::ptr::eq(database, self.database) {
+            return Err(invalid("joint open scope substituted actual database"));
+        }
+        self.native
+            .require_closed_writer_binding(native, decision, local_decision_sha256)?;
         Ok(&self.lineage)
     }
 

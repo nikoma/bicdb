@@ -443,6 +443,7 @@ impl NativeJointMemberRelease {
         metadata_leader: &ClusterNodeId,
         token: &crate::CancellationToken,
     ) -> Result<ActualServiceNativeJointReleaseEvidence> {
+        let started = Instant::now();
         let business = Uuid::now_v7();
         let host = client.acquire_host_metadata_observation(
             metadata_leader,
@@ -450,7 +451,15 @@ impl NativeJointMemberRelease {
             observation_budget(token)?,
             token,
         )?;
-        self.observe(host, business, token)
+        crate::distribution_native_host::range_move_trace(started, || {
+            "release phase distinct local metadata observation".to_string()
+        });
+        let held = Instant::now();
+        let result = self.observe(host, business, token);
+        crate::distribution_native_host::range_move_trace(held, || {
+            "release phase distinct local durable observation".to_string()
+        });
+        result
     }
     fn facts_of(
         &self,

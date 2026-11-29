@@ -243,31 +243,94 @@ impl ClusterDataNodeService {
         owner: NativeJointReleaseOwnerView<'_>,
         point: Option<Arc<crate::distribution_data::ActualNativeJointMetadataPoint>>,
     ) -> Result<ActualServiceNativeJointReleaseEvidence> {
-        let committed = self.observe_joint_decision_with_writer_domain_and_point(
-            writer_domain,
-            host,
-            business,
-            native.data().old_range().id,
-            point,
-        )?;
+        #[cfg(feature = "tls-replication")]
+        let closed = matches!(writer_domain, crate::db::NativeJointWriterDomain::Closed(_));
+        #[cfg(not(feature = "tls-replication"))]
+        let closed = false;
+        // The CLOSED path uses the protected decision already read under the
+        // historical-cut journal below. Other owners keep their own evidence
+        // constructors and lock ordering.
+        let input = (host, point);
+        let (committed, closed_input) = if closed {
+            (None, Some(input))
+        } else {
+            let (host, point) = input;
+            (
+                Some(self.observe_joint_decision_with_writer_domain_and_point(
+                    writer_domain,
+                    host,
+                    business,
+                    native.data().old_range().id,
+                    point,
+                )?),
+                None,
+            )
+        };
         let database = checked_database_read(&self.db, &self.storage_policy)?;
         self.require_native_catalog_database(&database)?;
-        writer_domain.require_current(
-            &database,
-            &self.range_writes,
-            native.data().activation_range(),
-        )?;
+        if !closed {
+            writer_domain.require_current(
+                &database,
+                &self.range_writes,
+                native.data().activation_range(),
+            )?;
+        }
         let scope = native.historical_cut_scope(&database)?;
+        #[cfg(feature = "tls-replication")]
+        let mut scope = scope;
+        let committed = match (committed, closed_input) {
+            (Some(committed), None) => committed,
+            #[cfg(feature = "tls-replication")]
+            (None, Some((metadata, metadata_point))) => {
+                metadata.require_live_request(business)?;
+                let local = metadata
+                    .committed_topology(business)?
+                    .nodes
+                    .get(&self.node_id)
+                    .ok_or_else(|| data_error("CLOSED joint actual local member missing"))?;
+                let decision = scope.take_closed_writer_decision()?;
+                if decision.local_node_id() != &self.node_id
+                    || decision.native_admission().local_member_incarnation() != local.incarnation
+                {
+                    return Err(data_error(
+                        "CLOSED release scope changed actual local member/incarnation",
+                    ));
+                }
+                let evidence = super::ActualServiceNativeJointCommittedEvidence {
+                    database_incarnation: decision.native_database_incarnation().into(),
+                    native: decision,
+                    metadata,
+                    business,
+                    metadata_point,
+                    closed_writer_domain: Some(writer_domain.clone()),
+                };
+                let committed =
+                    CommittedNativeJointDecisionObservation::from_actual_service(evidence)?;
+                writer_domain.require_current_in_release_scope(
+                    &scope,
+                    &self.range_writes,
+                    native.data().activation_range(),
+                )?;
+                committed
+            }
+            _ => {
+                return Err(data_error(
+                    "release observation lost its local writer proof",
+                ))
+            }
+        };
         committed.require_current_with_historical_cut_scope(&scope)?;
         let activation = self
             .range_writes
             .observe_native_joint_activation_fact_at_historical_cut(&scope, native.clone())?;
         let writer = writer_domain.phase_owner();
-        writer_domain.require_current(
-            &database,
-            &self.range_writes,
-            native.data().activation_range(),
-        )?;
+        if !closed {
+            writer_domain.require_current(
+                &database,
+                &self.range_writes,
+                native.data().activation_range(),
+            )?;
+        }
         let (frozen_owner, continuity) = match owner {
             NativeJointReleaseOwnerView::Frozen(frozen) => {
                 self.range_writes

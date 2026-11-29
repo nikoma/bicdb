@@ -284,6 +284,12 @@ impl ServingDomainRecord {
         Ok(())
     }
 }
+#[derive(Clone, Copy)]
+pub(super) enum ClosedWriterReadScope<'a, 'db> {
+    Open(&'a crate::db::NativeJointBridgeReadScope<'db>),
+    Release(&'a crate::db::NativeJointHistoricalCutScope<'db>),
+}
+
 fn require_closed_record_current(
     db: &BicDb,
     writer: &NativeWriterHostState,
@@ -296,7 +302,7 @@ fn require_closed_record_current_with_scope(
     db: &BicDb,
     writer: &NativeWriterHostState,
     record: &ClosedDomainRecord,
-    scope: Option<&crate::db::NativeJointBridgeReadScope<'_>>,
+    scope: Option<ClosedWriterReadScope<'_, '_>>,
 ) -> Result<()> {
     record.validate(&writer.record)?;
     require_original_metadata_store(db, record)?;
@@ -330,29 +336,36 @@ fn require_closed_record_current_with_scope(
         facts.local_incarnation,
     )?;
     let standalone_lineage;
-    let actual = if let Some(scope) = scope {
-        scope.closed_writer_lineage(
+    let actual = match scope {
+        Some(ClosedWriterReadScope::Open(scope)) => scope.closed_writer_lineage(
             db,
             &native,
             &record.decision,
             &record.local.local_decision_sha256,
-        )?
-    } else {
-        let decision = db.read_native_joint_decision(
+        )?,
+        Some(ClosedWriterReadScope::Release(scope)) => scope.closed_writer_lineage(
+            db,
             &native,
-            record.decision.old_range().id,
-            record.decision.checksum_sha256(),
-        )?;
-        if decision.data() != &record.decision
-            || decision.checksum_sha256() != record.local.local_decision_sha256
-        {
-            return Err(invalid(
-                "writer CLOSED audit changed protected joint decision",
-            ));
+            &record.decision,
+            &record.local.local_decision_sha256,
+        )?,
+        None => {
+            let decision = db.read_native_joint_decision(
+                &native,
+                record.decision.old_range().id,
+                record.decision.checksum_sha256(),
+            )?;
+            if decision.data() != &record.decision
+                || decision.checksum_sha256() != record.local.local_decision_sha256
+            {
+                return Err(invalid(
+                    "writer CLOSED audit changed protected joint decision",
+                ));
+            }
+            standalone_lineage =
+                db.current_native_range_source_lineage(record.decision.old_range().id)?;
+            &standalone_lineage
         }
-        standalone_lineage =
-            db.current_native_range_source_lineage(record.decision.old_range().id)?;
-        &standalone_lineage
     };
     let point = &record.local;
     if actual.base.checksum_sha256 != point.physical_base_sha256

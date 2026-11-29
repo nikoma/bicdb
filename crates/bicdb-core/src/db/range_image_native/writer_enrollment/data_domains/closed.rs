@@ -281,7 +281,12 @@ impl NativeClosedWriterDomain {
                 "CLOSED historical catalogue changed original owner/decision/Store/freeze",
             ));
         }
-        self.require_current_for_store_with_scope(db, store, data.activation_range(), scope)?;
+        self.require_current_for_store_with_scope(
+            db,
+            store,
+            data.activation_range(),
+            scope.map(ClosedWriterReadScope::Open),
+        )?;
         // Identity of the freeze only. Quiescence is the caller's check: the
         // bridge publisher re-reads this catalogue in its postcondition while
         // it still holds its own Controlled token, and that token, not an
@@ -304,7 +309,7 @@ impl NativeClosedWriterDomain {
         db: &BicDb,
         store: &crate::distribution_range_consensus::RangeWriteStore,
         range: &RangeDescriptor,
-        scope: Option<&crate::db::NativeJointBridgeReadScope<'_>>,
+        scope: Option<ClosedWriterReadScope<'_, '_>>,
     ) -> Result<()> {
         if crate::distribution_native_read::canonical_range(range) != *self.range() {
             return Err(invalid("CLOSED writer changed its selected range"));
@@ -323,7 +328,7 @@ impl NativeClosedWriterDomain {
     fn require_current_with_scope(
         &self,
         db: &BicDb,
-        scope: Option<&crate::db::NativeJointBridgeReadScope<'_>>,
+        scope: Option<ClosedWriterReadScope<'_, '_>>,
     ) -> Result<()> {
         self.require_lifetime()?;
         self.open.require_database(db)?;

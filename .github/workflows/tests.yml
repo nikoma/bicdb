@@ -339,7 +339,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [cli, engine-consumers, remaining]
+        shard: [cli, engine-consumers, app-runtime, remaining]
     # Preserve the broker-backed test environment from the unsharded job.
     services:
       redis:
@@ -374,6 +374,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: workspace-${{ matrix.shard }}
+          cache-on-failure: true
       - name: cargo test remaining workspace with bounded linked artifacts
         env:
           # Actual workflow checkout identity, including PR merge checkouts.

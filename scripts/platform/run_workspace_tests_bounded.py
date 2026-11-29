@@ -36,6 +36,10 @@ SHARD_PACKAGES = {
         "bicdb-analytics", "bicdb-bench", "bicdb-lua", "bicdb-resp",
         "bicdb-script", "bicdb-wasm", "bicdb-workflow",
     },
+    "app-runtime": {
+        "bicdb-app-host", "bicdb-app-runtime", "bicdb-extension",
+        "bicdb-extension-example", "bicdb-website-host-example",
+    },
 }
 REMAINING_SHARD = "remaining"
 

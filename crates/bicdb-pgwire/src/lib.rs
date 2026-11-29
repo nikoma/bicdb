@@ -4596,19 +4596,19 @@ fn execute_sql_prepared_statement_query(
                 )
                 .into());
             };
-            let bound = bind_sql_execute(server, state, statement)?;
-            if !ctas.with_data() && !bound.generic_plan {
-                return Err(SqlError::Unsupported(
-                    "CREATE TABLE AS EXECUTE WITH NO DATA requires a parameterless prepared SELECT"
-                        .into(),
-                )
-                .into());
+            let (name, prepared, args) = resolve_sql_execute(state, statement)?;
+            let literal_metadata = !ctas.with_data() && !args.is_empty();
+            let sql = if literal_metadata {
+                ctas.bind_metadata_literals(&prepared.sql, args, &prepared.param_type_oids)?
+            } else {
+                ctas.bind_select(&bind_resolved_sql_execute(server, prepared, args)?)?
+            };
+            let generic_plan = args.is_empty();
+            state.prepared_catalog.record_plan(&name, generic_plan);
+            let mut result = execute_server_sql_with_options(server, state, &sql, true)?;
+            if literal_metadata {
+                result.command_tag = Some("SELECT 0".into());
             }
-            let sql = ctas.bind_select(&bound.sql)?;
-            state
-                .prepared_catalog
-                .record_plan(&bound.name, bound.generic_plan);
-            let result = execute_server_sql_with_options(server, state, &sql, true)?;
             return Ok(Some(SqlPreparedStatementResult {
                 result,
                 source_sql: None,
@@ -4747,6 +4747,19 @@ fn bind_sql_execute(
     state: &ConnectionState,
     statement: &Statement,
 ) -> Result<BoundSqlExecute> {
+    let (name, prepared, args) = resolve_sql_execute(state, statement)?;
+    Ok(BoundSqlExecute {
+        name,
+        source_sql: prepared.sql.clone(),
+        sql: bind_resolved_sql_execute(server, prepared, args)?,
+        generic_plan: args.is_empty(),
+    })
+}
+
+fn resolve_sql_execute<'a>(
+    state: &'a ConnectionState,
+    statement: &'a Statement,
+) -> Result<(String, &'a PreparedStatement, &'a [Expr])> {
     let Statement::Execute {
         name,
         parameters,
@@ -4786,24 +4799,26 @@ fn bind_sql_execute(
             parameters.len()
         ))));
     }
-    let params = parameters
+    Ok((name, prepared, parameters))
+}
+
+fn bind_resolved_sql_execute(
+    server: &PgWireServer,
+    prepared: &PreparedStatement,
+    args: &[Expr],
+) -> Result<String> {
+    let params = args
         .iter()
         .zip(prepared.param_type_oids.iter().copied())
         .map(|(expr, oid)| sql_prepared_parameter(expr, oid))
         .collect::<Result<Vec<_>>>()?;
-    let sql = match &prepared.oracle_host_block {
+    match &prepared.oracle_host_block {
         Some(block) => {
             let db = server.read_db_for_transaction_progress()?;
-            block.bind(&db, &params)?
+            Ok(block.bind(&db, &params)?)
         }
-        None => substitute_parameters(&prepared.sql, &params)?,
-    };
-    Ok(BoundSqlExecute {
-        name,
-        source_sql: prepared.sql.clone(),
-        sql,
-        generic_plan: params.is_empty(),
-    })
+        None => substitute_parameters(&prepared.sql, &params),
+    }
 }
 
 fn register_sql_prepared_statement(

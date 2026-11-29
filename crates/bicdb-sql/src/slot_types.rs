@@ -259,6 +259,20 @@ fn lookup_attribute(
     })
 }
 
+/// Find a qualified row slot for a single quoted column containing dots.
+pub(crate) fn quoted_dotted_column_slot<'a>(
+    columns: impl IntoIterator<Item = &'a str>,
+    column: &str,
+) -> Option<usize> {
+    columns.into_iter().position(|key| {
+        key.strip_suffix(column)
+            .and_then(|prefix| prefix.strip_suffix('.'))
+            .and_then(|qualifier| lookup(qualifier, column))
+            .flatten()
+            .is_some()
+    })
+}
+
 /// `lookup` for a slot column key (`qualifier.column`).
 pub(crate) fn lookup_key(key: &str) -> Option<Option<String>> {
     // A quoted column name can itself contain dots. Try registered relation

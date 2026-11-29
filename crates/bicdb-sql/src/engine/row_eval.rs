@@ -1481,6 +1481,16 @@ impl<'db> SqlEngine<'db> {
                 {
                     return Ok(value);
                 }
+                if ident.quote_style.is_some() && ident.value.contains('.') {
+                    if let Some(value) = crate::slot_types::quoted_dotted_column_slot(
+                        context.row_lookup.columns().iter().map(String::as_str),
+                        &ident.value,
+                    )
+                    .and_then(|index| row.get(index))
+                    {
+                        return Ok(value.clone());
+                    }
+                }
                 let source = crate::slot_types::current_row_schema(&ident.value);
                 if source.is_none() {
                     if let Some(value) = context
@@ -1666,19 +1676,14 @@ impl<'db> SqlEngine<'db> {
                             &value,
                         );
                     }
-                    if let Some(element_type) = source_type
-                        .as_deref()
-                        .and_then(|pg_type| pg_type.strip_suffix("[]"))
+                    if let Some((element, delimiter)) =
+                        array_text_output_with_db(self.db_ref(), source_type.as_deref())?
                     {
                         if matches!(value, SqlValue::Null) {
                             return Ok(SqlValue::Null);
                         }
-                        return postgres_array_cast_text_value_of(
-                            element_type,
-                            &value,
-                            pg_type_delimiter_with_db(self.db_ref(), element_type)?,
-                        )
-                        .map(SqlValue::String);
+                        return postgres_array_cast_text_value_of(&element, &value, delimiter)
+                            .map(SqlValue::String);
                     }
                 }
                 self.cast_slot_row_value(context, value, expr, data_type)
@@ -3394,6 +3399,16 @@ impl<'db> SqlEngine<'db> {
                 {
                     return Ok(value);
                 }
+                if ident.quote_style.is_some() && ident.value.contains('.') {
+                    if let Some(value) = crate::slot_types::quoted_dotted_column_slot(
+                        row.keys().map(String::as_str),
+                        &ident.value,
+                    )
+                    .and_then(|index| row.values().nth(index))
+                    {
+                        return Ok(value.clone());
+                    }
+                }
                 let source = crate::slot_types::current_row_schema(&ident.value);
                 if source.is_none() {
                     if let Some(value) = scalar_sql_row_value_for_relation_alias(row, &ident.value)
@@ -3555,19 +3570,14 @@ impl<'db> SqlEngine<'db> {
                             &value,
                         );
                     }
-                    if let Some(element_type) = source_type
-                        .as_deref()
-                        .and_then(|pg_type| pg_type.strip_suffix("[]"))
+                    if let Some((element, delimiter)) =
+                        array_text_output_with_db(self.db_ref(), source_type.as_deref())?
                     {
                         if matches!(value, SqlValue::Null) {
                             return Ok(SqlValue::Null);
                         }
-                        return postgres_array_cast_text_value_of(
-                            element_type,
-                            &value,
-                            pg_type_delimiter_with_db(self.db_ref(), element_type)?,
-                        )
-                        .map(SqlValue::String);
+                        return postgres_array_cast_text_value_of(&element, &value, delimiter)
+                            .map(SqlValue::String);
                     }
                 }
                 self.cast_row_value(row, value, expr, data_type)

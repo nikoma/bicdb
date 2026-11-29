@@ -23,8 +23,8 @@ Targets:
   --target conn     use an already running server (--host/--port/--user/--admin-db)
 
 The BicDB target can use --psql-client with a local stock 18.4 client and cached regress.so.
---managed-concurrent-indexes initializes the fresh test store as standalone ServerPaged.
---stock-role uses a real postgres superuser login in the fresh loopback BicDB store.
+--managed-concurrent-indexes initializes fresh stores as ServerPaged.
+--stock-role uses a real postgres superuser and a fresh loopback cluster with stock database names.
 
 Adaptations applied only for BicDB are listed in ADAPTATIONS below and written to summary.json.
 Expected output is never edited.
@@ -38,7 +38,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE = os.environ.get("PG18_REGRESS_CACHE", "/root/pg18-regress-cache")
@@ -60,6 +62,11 @@ CLIENT_SIDE_COPY = (
     "elsewhere) are sent as psql `\\copy` with the variable resolved; the echoed line in the result "
     "file is restored to the original statement, so expected output is compared unchanged.")
 STOCK_ROLE_SETUP = "CREATE ROLE postgres SUPERUSER LOGIN"
+MANAGED_CLUSTER_SETUP = (
+    "After the stock CREATE DATABASE command, initialize its empty physical store as ServerPaged "
+    "and restart the owned cluster before setting database defaults or loading fixtures. "
+    "Retain the database manifest and restore shared role and database catalogs on server open."
+)
 SESSION_IDENTITY_SQL = (
     "SELECT session_user, current_user, current_database(), "
     "current_setting('server_version_num'), rolsuper "
@@ -213,7 +220,7 @@ class Target:
             sh(["docker", "exec", "-u", "0", self.ref_name, "chmod", "o+x", "/root"])
         elif self.kind == "bicdb":
             self.user = self.user or "bicdb"
-            self.admin_db = self.admin_db or "bicdb"
+            self.admin_db = self.admin_db or ("postgres" if self.args.stock_role else "bicdb")
             self.datadir = os.path.join(self.builddir, "bicdb-data")
             # The unit is named by the run label, never by port, so runs cannot stop each other.
             self.unit = f"pgregress-bicdb-{self.label}"
@@ -233,8 +240,60 @@ class Target:
             # Every fresh replacement store needs its own real login. A
             # restart on the same store retains the configured postgres user.
             self.user = "bicdb"
-        if self.args.managed_concurrent_indexes:
+            self.initialize_bicdb_cluster()
+        elif self.args.managed_concurrent_indexes:
             sh([self.args.bicdb_bin, "init", self.datadir, "--postgres-concurrent-indexes"])
+
+    def initialize_bicdb_cluster(self):
+        root = Path(self.datadir)
+        databases = root / "databases"
+        databases.mkdir(parents=True, exist_ok=False)
+        entries = {}
+        for name in ("postgres", "template0", "template1"):
+            directory = str(uuid.uuid4())
+            path = databases / directory
+            if self.args.managed_concurrent_indexes:
+                sh([self.args.bicdb_bin, "init", str(path), "--postgres-concurrent-indexes"])
+            else:
+                path.mkdir()
+            entries[name] = {"directory": directory, "owner": "bicdb", "branch": None}
+        manifest = {"version": 1, "default_database": "postgres", "databases": entries}
+        (root / "bicdb-cluster.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    def configure_managed_regression_store(self, log):
+        if not (self.args.stock_role and self.args.managed_concurrent_indexes):
+            return
+        self.require_owned_loopback_listener()
+        root = Path(self.datadir)
+        manifest = json.loads((root / "bicdb-cluster.json").read_text())
+        directory = manifest["databases"]["regression"]["directory"]
+        if str(uuid.UUID(directory)) != directory:
+            raise SystemExit("invalid physical directory for the new regression database")
+        path = root / "databases" / directory
+        sh(["systemctl", "stop", self.unit])
+        scratch = Path(tempfile.mkdtemp(prefix="managed-regression-", dir=path.parent))
+        original = scratch / "original"
+        replacement = scratch / "replacement"
+        try:
+            sh([self.args.bicdb_bin, "init", str(replacement), "--postgres-concurrent-indexes"])
+            store_format = json.loads((replacement / "format.json").read_text())
+            if (store_format.get("storage_mode") != "server_paged"
+                    or "local_namespace_identity_v1" not in store_format.get("feature_flags", [])):
+                raise SystemExit("the fresh regression store does not support managed indexes")
+            path.rename(original)
+            try:
+                replacement.rename(path)
+            except OSError:
+                original.rename(path)
+                raise
+        finally:
+            if not original.exists():
+                shutil.rmtree(scratch, ignore_errors=True)
+        self._start_bicdb()
+        if not self.wait_ready(120):
+            raise SystemExit("the cluster could not reopen the managed regression store")
+        shutil.rmtree(scratch)
+        log.append({"regression_store_format": store_format})
 
     def _start_bicdb(self):
         # A restart must wait until the previous unit is fully gone, or systemd-run refuses the
@@ -249,9 +308,10 @@ class Target:
         # Server-side COPY reads the regression data files and writes results/ in the run
         # directory, as PostgreSQL's server does. max_prepared_transactions=2 is
         # pg_regress's own setting, so prepared_xacts uses its enabled variant.
+        cluster = ["--cluster", "--default-database", "postgres"] if self.args.stock_role else []
         sh(["systemd-run", "--quiet", f"--unit={self.unit}", "--collect", "-p",
-            f"MemoryMax={self.args.memory_max}", "-p", "Nice=15", "-p", "CPUWeight=20",
-            self.args.bicdb_bin, "serve", "--host", "127.0.0.1", "--port", str(self.port),
+            f"MemoryMax={self.args.memory_max}", "-p", "Nice=15", "-p", "CPUWeight=20", "-p",
+            "CPUQuota=100%", self.args.bicdb_bin, "serve", *cluster, "--host", "127.0.0.1", "--port", str(self.port),
             "--copy-server-files-dir", self.regress, "--copy-server-files-dir", self.builddir,
             "--allow-copy-program", "--max-prepared-transactions", "2", self.datadir])
 
@@ -427,6 +487,8 @@ def create_database(t, log):
         out = r.stdout.decode(errors="replace").strip()
         log.append({"stmt": s, "rc": r.returncode, "out": out})
         print(f"  setup: {s[:70]!r} rc={r.returncode} {out[:200]}")
+        if s == stmts[1] and r.returncode == 0:
+            t.configure_managed_regression_store(log)
     if not t.alive("regression"):
         raise SystemExit("database regression is not reachable after setup")
     witness_session_identity(t, log)
@@ -546,9 +608,9 @@ def main():
     ap.add_argument("--out", required=True, help="run directory (results, diffs, summary)")
     ap.add_argument("--bicdb-bin", default="/root/bicdb-handoff-prof-e/target/debug/bicdb")
     ap.add_argument("--managed-concurrent-indexes", action="store_true",
-                    help="BicDB target: initialize a fresh standalone paged store for managed concurrent index DDL")
+                    help="BicDB target: initialize fresh paged stores for managed concurrent index DDL")
     ap.add_argument("--stock-role", action="store_true",
-                    help="BicDB target: create and verify postgres in the fresh loopback store")
+                    help="BicDB target: create and verify postgres in a fresh loopback cluster")
     ap.add_argument("--psql-client", help="BicDB target: use a local PostgreSQL 18.4 psql executable")
 
     ap.add_argument("--host", default="127.0.0.1")
@@ -573,8 +635,9 @@ def main():
     if args.managed_concurrent_indexes and args.target != "bicdb":
         ap.error("--managed-concurrent-indexes requires --target bicdb")
     if args.stock_role and (args.target != "bicdb" or args.host != "127.0.0.1"
-                            or args.user not in (None, "postgres")):
-        ap.error("--stock-role requires the fresh loopback BicDB target and the postgres login")
+                            or args.user not in (None, "postgres")
+                            or args.admin_db not in (None, "postgres")):
+        ap.error("--stock-role requires the fresh loopback BicDB target and postgres login and admin database")
     if args.psql_client:
         if args.target != "bicdb":
             ap.error("--psql-client requires --target bicdb")
@@ -731,6 +794,7 @@ def write_summary(args, builddir, rows, setup_log, total, scheduled, selected):
         "date": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "bicdb_bin": args.bicdb_bin if args.target == "bicdb" else None,
         "managed_concurrent_indexes": args.managed_concurrent_indexes,
+        "managed_cluster_setup": MANAGED_CLUSTER_SETUP if args.stock_role and args.managed_concurrent_indexes else None,
         "stock_role": args.stock_role,
         "session_identities": identities,
         "setup_status": "pass" if setup_passed else "fail",

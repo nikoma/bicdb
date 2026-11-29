@@ -1688,6 +1688,28 @@ fn date_add_and_subtract_use_the_selected_calendar() {
 }
 
 #[test]
+fn integer_generate_series_reports_zero_step_in_projection_and_from() {
+    let (_dir, mut db) = db();
+    let mut session = SqlSession::new(&mut db);
+    for sql in [
+        "SELECT generate_series(1, 2, 0)",
+        "SELECT * FROM generate_series(1, 2, 0)",
+        "SELECT generate_series(3::int8, 1::int8, 0)",
+        "SELECT * FROM generate_series('+4567890123456789'::int8, '+4567890123456799'::int8, 0)",
+    ] {
+        let error = session.execute(sql).unwrap_err();
+        assert_eq!(error.sqlstate(), "22023", "{sql}");
+        assert_eq!(error.to_string(), "step size cannot equal zero", "{sql}");
+    }
+    for sql in [
+        "SELECT * FROM generate_series(1, 2, NULL::int4)",
+        "SELECT * FROM generate_series(NULL::int8, 2::int8, 0)",
+    ] {
+        assert!(session.execute(sql).unwrap().rows.is_empty(), "{sql}");
+    }
+}
+
+#[test]
 fn generate_series_uses_exact_numeric_steps_and_result_types() {
     let (_dir, mut db) = db();
     let mut session = SqlSession::new(&mut db);

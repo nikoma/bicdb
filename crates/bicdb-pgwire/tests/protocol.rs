@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use bicdb_core::{BicDb, Record, SecurityContext};
-use bicdb_pgwire::{AuthMethod, PgWireCluster, PgWireConfig, PgWireServer, PgWireUserIdentity};
+use bicdb_pgwire::{
+    AuthMethod, PgWireCluster, PgWireConfig, PgWireServer, PgWireUserIdentity,
+    ServerDatabaseOptions,
+};
 use bicdb_sql::{PgDate, SqlSession, SqlValue, PG_TYPE_REGISTRY};
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
@@ -16021,6 +16024,147 @@ fn exported_snapshots_are_adopted_by_another_session() {
     send_query(&mut exporter, "SELECT pg_export_snapshot()");
     assert!(!read_query_rows(&mut exporter)[0][0].is_empty());
     command(&mut exporter, "ROLLBACK");
+
+    for stream in [&mut exporter, &mut writer, &mut importer] {
+        stream.write_all(b"X\0\0\0\x04").unwrap();
+    }
+    server.request_shutdown();
+    server_thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn serializable_snapshot_import_uses_the_exporters_visibility_and_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = PgWireServer::open(
+        dir.path(),
+        PgWireConfig {
+            database_options: ServerDatabaseOptions {
+                max_prepared_transactions: Some(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let serving = server.clone();
+    let server_thread =
+        thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let connect = || {
+        let mut client = TcpStream::connect(address).unwrap();
+        startup(&mut client);
+        read_until_ready(&mut client);
+        client
+    };
+    let mut exporter = connect();
+    let mut importer = connect();
+    let mut writer = connect();
+    let command = |client: &mut TcpStream, sql: &str| {
+        send_query(client, sql);
+        let (tags, _) = read_tags_until_ready(client);
+        assert!(
+            tags.contains(&b'C') && !tags.contains(&b'E'),
+            "{sql}: {tags:?}"
+        );
+    };
+    let error = |client: &mut TcpStream, sql: &str, code: &str, message: &str| {
+        send_query(client, sql);
+        let error = read_error_response(client);
+        assert!(
+            error.contains(code) && error.contains(message),
+            "{sql}: {error}"
+        );
+    };
+    let export = |client: &mut TcpStream, mode: &str| {
+        command(client, &format!("BEGIN ISOLATION LEVEL {mode}"));
+        send_query(client, "SELECT pg_export_snapshot()");
+        let rows = read_query_rows(client);
+        format!("SET TRANSACTION SNAPSHOT '{}'", rows[0][0])
+    };
+
+    command(
+        &mut writer,
+        "CREATE TABLE serial_import_rows(id int PRIMARY KEY)",
+    );
+    command(&mut writer, "INSERT INTO serial_import_rows VALUES (1)");
+    let snapshot = export(&mut exporter, "SERIALIZABLE");
+    command(&mut writer, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    command(&mut writer, "INSERT INTO serial_import_rows VALUES (2)");
+    command(&mut writer, "COMMIT");
+    command(&mut importer, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    command(&mut importer, &snapshot);
+    command(&mut exporter, "COMMIT");
+    send_query(
+        &mut importer,
+        "SELECT id FROM serial_import_rows ORDER BY id",
+    );
+    assert_eq!(read_query_rows(&mut importer), vec![vec!["1"]]);
+    command(&mut importer, "COMMIT");
+    command(&mut importer, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    error(&mut importer, &snapshot, "C42704", "does not exist");
+    command(&mut importer, "ROLLBACK");
+
+    let snapshot = export(&mut exporter, "REPEATABLE READ");
+    error(
+        &mut importer,
+        &snapshot,
+        "C0A000",
+        "must have isolation level",
+    );
+    command(
+        &mut importer,
+        "SET default_transaction_isolation TO 'repeatable read'",
+    );
+    command(&mut importer, &snapshot);
+    command(&mut importer, "RESET default_transaction_isolation");
+    command(&mut importer, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    error(
+        &mut importer,
+        &snapshot,
+        "C0A000",
+        "non-serializable transaction",
+    );
+    command(&mut importer, "ROLLBACK");
+    error(
+        &mut exporter,
+        "PREPARE TRANSACTION 'exported_cannot_prepare'",
+        "C0A000",
+        "cannot PREPARE a transaction that has exported snapshots",
+    );
+
+    let snapshot = export(&mut exporter, "SERIALIZABLE READ ONLY DEFERRABLE");
+    command(&mut importer, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    error(
+        &mut importer,
+        &snapshot,
+        "C0A000",
+        "from a read-only transaction",
+    );
+    command(&mut importer, "ROLLBACK");
+    command(
+        &mut importer,
+        "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE",
+    );
+    error(
+        &mut importer,
+        &snapshot,
+        "C0A000",
+        "must not be READ ONLY DEFERRABLE",
+    );
+    command(&mut importer, "ROLLBACK");
+    command(
+        &mut importer,
+        "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY",
+    );
+    command(&mut importer, &snapshot);
+    command(&mut exporter, "COMMIT");
+    send_query(
+        &mut importer,
+        "SELECT id FROM serial_import_rows ORDER BY id",
+    );
+    assert_eq!(read_query_rows(&mut importer), vec![vec!["1"], vec!["2"]]);
+    command(&mut importer, "COMMIT");
 
     for stream in [&mut exporter, &mut writer, &mut importer] {
         stream.write_all(b"X\0\0\0\x04").unwrap();

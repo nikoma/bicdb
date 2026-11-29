@@ -24,6 +24,54 @@ fn partition_indexes(sql: &mut SqlSession<'_>, pattern: &str) -> Vec<Vec<SqlValu
 }
 
 #[test]
+fn unnamed_indexes_attach_in_the_owning_temporary_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open_with_config(dir.path(), DbConfig::default()).unwrap();
+    let mut sql = SqlSession::new(&mut db);
+    for statement in [
+        "CREATE TABLE permanent (b int)",
+        "CREATE INDEX prtx2_1_b_idx ON permanent (b)",
+        "CREATE TEMP TABLE prtx2 (a int, b int, c int) PARTITION BY RANGE (a)",
+        "CREATE TEMP TABLE prtx2_1 PARTITION OF prtx2 FOR VALUES FROM (1) TO (11)",
+        "CREATE TEMP TABLE prtx2_2 PARTITION OF prtx2 FOR VALUES FROM (11) TO (21)",
+        "INSERT INTO prtx2 VALUES (1,2,3), (12,13,14)",
+        "CREATE INDEX ON prtx2 (b)",
+        "CREATE INDEX ON prtx2 (c)",
+        "CREATE INDEX ON prtx2 (b)",
+    ] {
+        sql.execute(statement)
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+    assert_eq!(
+        rows(
+            &mut sql,
+            "SELECT p.relname, c.relname FROM pg_inherits i
+             JOIN pg_class p ON p.oid = i.inhparent JOIN pg_class c ON c.oid = i.inhrelid
+             WHERE p.relkind = 'I' ORDER BY 1, 2"
+        ),
+        vec![
+            vec![s("prtx2_b_idx"), s("prtx2_1_b_idx")],
+            vec![s("prtx2_b_idx"), s("prtx2_2_b_idx")],
+            vec![s("prtx2_b_idx1"), s("prtx2_1_b_idx1")],
+            vec![s("prtx2_b_idx1"), s("prtx2_2_b_idx1")],
+            vec![s("prtx2_c_idx"), s("prtx2_1_c_idx")],
+            vec![s("prtx2_c_idx"), s("prtx2_2_c_idx")],
+        ]
+    );
+    let error = sql.execute("DROP INDEX prtx2_1_b_idx").unwrap_err();
+    assert_eq!(error.sqlstate(), "2BP01");
+    sql.execute("DROP INDEX prtx2_b_idx").unwrap();
+    assert_eq!(
+        rows(&mut sql, "SELECT count(*) FROM prtx2 WHERE b = 13"),
+        vec![vec![SqlValue::Int(1)]]
+    );
+    assert_eq!(
+        partition_indexes(&mut sql, "permanent"),
+        vec![vec![s("permanent"), s("prtx2_1_b_idx"), s("i")]]
+    );
+}
+
+#[test]
 fn create_index_on_partitioned_table_reaches_every_partition() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = BicDb::open_with_config(dir.path(), DbConfig::default()).unwrap();

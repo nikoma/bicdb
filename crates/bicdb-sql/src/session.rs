@@ -23,7 +23,7 @@ pub(crate) mod extension_objects;
 mod flashback;
 mod foreign_data_ddl;
 #[doc(hidden)]
-pub use concurrent_index_drop::PreparedConcurrentIndexDrop;
+pub use concurrent_index_drop::{PreparedConcurrentIndexDrop, PreparedOrdinaryConcurrentIndexDrop};
 mod index_drop;
 mod inheritance_dml;
 pub(crate) mod insert_overriding;

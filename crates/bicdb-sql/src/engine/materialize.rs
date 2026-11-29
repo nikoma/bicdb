@@ -45,6 +45,7 @@ impl<'db> SqlEngine<'db> {
                 .iter()
                 .find(|call| call.projection_index == projection_index)
             {
+                call.require_argument_type(|expr| self.constant_expr_pg_type(expr))?;
                 let arguments = call
                     .arguments
                     .iter()
@@ -3336,6 +3337,9 @@ impl<'db> SqlEngine<'db> {
         expr: &Expr,
         env: &[RelationColumns],
     ) -> Option<String> {
+        if let Some(pg_type) = jsonb_each_target_pg_type(expr) {
+            return Some(pg_type);
+        }
         match expr {
             Expr::Value(_) => literal_expr_type(expr),
             Expr::Nested(inner) | Expr::Collate { expr: inner, .. } => {

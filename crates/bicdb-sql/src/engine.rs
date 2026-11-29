@@ -3173,6 +3173,7 @@ pub(crate) enum ArrayProjectionSetReturningFunction {
     /// element, `n` counting from 1. PgJDBC's key and index metadata expand
     /// `pg_index.indkey` with it.
     ExpandArray,
+    JsonbEach(JsonSetReturningFunction),
 }
 
 #[derive(Clone, Debug)]
@@ -3185,9 +3186,42 @@ pub(crate) struct ArrayProjectionSetReturningCall {
 }
 
 impl ArrayProjectionSetReturningCall {
+    pub(crate) fn require_argument_type(
+        &self,
+        infer: impl FnOnce(&Expr) -> Option<String>,
+    ) -> Result<()> {
+        if let ArrayProjectionSetReturningFunction::JsonbEach(function) = self.function {
+            if let Some(input) = infer(&self.arguments[0]) {
+                if !matches!(input.as_str(), "jsonb" | "unknown") {
+                    return Err(SqlError::undefined_function(format!(
+                        "function {}({}) does not exist",
+                        function.name(),
+                        common_type_display(&input),
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The values this call produces for one input row, after the record field
     /// selection `(srf(...)).field` when there is one.
-    pub(crate) fn values(&self, arguments: Vec<SqlValue>) -> Result<Vec<SqlValue>> {
+    pub(crate) fn values(&self, mut arguments: Vec<SqlValue>) -> Result<Vec<SqlValue>> {
+        if matches!(
+            self.function,
+            ArrayProjectionSetReturningFunction::JsonbEach(_)
+        ) {
+            let mut arg = &self.arguments[0];
+            while let Expr::Nested(inner) = arg {
+                arg = inner;
+            }
+            if matches!(arg, Expr::Value(value) if matches!(
+                value.value,
+                Value::SingleQuotedString(_) | Value::EscapedStringLiteral(_) | Value::DollarQuotedString(_)
+            )) {
+                arguments[0] = cast_value_to_pg_type(arguments[0].clone(), "jsonb")?;
+            }
+        }
         let values = array_projection_set_values(self.function, arguments)?;
         let Some(field) = self.field.as_deref() else {
             return Ok(values);
@@ -3216,6 +3250,9 @@ impl ArrayProjectionSetReturningCall {
     /// The result column type when the call's output type is fixed.
     pub(crate) fn output_pg_type(&self) -> Option<String> {
         match (self.function, self.field.as_deref()) {
+            (ArrayProjectionSetReturningFunction::JsonbEach(function), field) => {
+                jsonb_each_projection_type(function, field).map(str::to_owned)
+            }
             (ArrayProjectionSetReturningFunction::ExpandArray, None) => Some("record".to_string()),
             (ArrayProjectionSetReturningFunction::ExpandArray, Some(field))
                 if field.eq_ignore_ascii_case("n") =>
@@ -3272,11 +3309,45 @@ fn projection_set_returning_target(expr: &Expr) -> (&Expr, Option<String>) {
                 inner = nested.as_ref();
             }
             if matches!(inner, Expr::Function(_)) {
-                return (inner, Some(field.value.clone()));
+                return (inner, Some(ident_value(field)));
             }
         }
     }
     (expr, None)
+}
+
+fn jsonb_each_projection_type(
+    function: JsonSetReturningFunction,
+    field: Option<&str>,
+) -> Option<&'static str> {
+    match field {
+        None => Some("record"),
+        Some("key") => Some("text"),
+        Some("value") if function == JsonSetReturningFunction::JsonbEach => Some("jsonb"),
+        Some("value") => Some("text"),
+        Some(_) => None,
+    }
+}
+
+pub(crate) fn jsonb_each_target_pg_type(expr: &Expr) -> Option<String> {
+    let (root, field) = projection_set_returning_target(expr);
+    let Expr::Function(function) = root else {
+        return None;
+    };
+    let name = &function.name.0.last()?.as_ident()?.value;
+    if !name.eq_ignore_ascii_case("jsonb_each") && !name.eq_ignore_ascii_case("jsonb_each_text") {
+        return None;
+    }
+    let kind = JsonSetReturningFunction::from_name(
+        &object_name(&function.name).ok()?.to_ascii_lowercase(),
+    )?;
+    if matches!(
+        kind,
+        JsonSetReturningFunction::JsonbEach | JsonSetReturningFunction::JsonbEachText
+    ) {
+        return jsonb_each_projection_type(kind, field.as_deref()).map(str::to_owned);
+    }
+    None
 }
 
 /// A scalar-typed name for a value, used for the element field of a record
@@ -3306,6 +3377,12 @@ pub(crate) fn array_projection_set_returning_calls(
         let name = object_name(&function.name)?.to_ascii_lowercase();
         let name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
         let kind = match name {
+            "jsonb_each" => {
+                ArrayProjectionSetReturningFunction::JsonbEach(JsonSetReturningFunction::JsonbEach)
+            }
+            "jsonb_each_text" => ArrayProjectionSetReturningFunction::JsonbEach(
+                JsonSetReturningFunction::JsonbEachText,
+            ),
             "unnest" => ArrayProjectionSetReturningFunction::Unnest,
             "_pg_expandarray" | "information_schema._pg_expandarray" => {
                 ArrayProjectionSetReturningFunction::ExpandArray
@@ -3318,7 +3395,11 @@ pub(crate) fn array_projection_set_returning_calls(
             "generate_series" => ArrayProjectionSetReturningFunction::GenerateSeries(None),
             _ => continue,
         };
-        let arguments = function_args(function);
+        let arguments = if matches!(kind, ArrayProjectionSetReturningFunction::JsonbEach(_)) {
+            positional_json_set_function_args(&function.args)?
+        } else {
+            function_args(function)
+        };
         let kind = match kind {
             ArrayProjectionSetReturningFunction::GenerateSeries(_) => {
                 if !(2..=4).contains(&arguments.len()) {
@@ -3334,6 +3415,24 @@ pub(crate) fn array_projection_set_returning_calls(
             other => other,
         };
         match kind {
+            ArrayProjectionSetReturningFunction::JsonbEach(function) => {
+                if arguments.len() != 1 {
+                    return Err(SqlError::undefined_function(format!(
+                        "function {} with {} arguments does not exist",
+                        function.name(),
+                        arguments.len()
+                    )));
+                }
+                if let Some(field) = field.as_deref() {
+                    if jsonb_each_projection_type(function, Some(field)).is_none() {
+                        return Err(SqlError::data_exception_public(
+                            "42703",
+                            format!("could not identify column \"{field}\" in record data type"),
+                            None,
+                        ));
+                    }
+                }
+            }
             ArrayProjectionSetReturningFunction::Unnest if arguments.len() != 1 => {
                 return Err(SqlError::InvalidSql(format!(
                     "UNNEST expects one array argument in a SELECT list, got {}",
@@ -3498,6 +3597,38 @@ pub(crate) fn array_projection_set_values(
     arguments: Vec<SqlValue>,
 ) -> Result<Vec<SqlValue>> {
     match function {
+        ArrayProjectionSetReturningFunction::JsonbEach(function) => {
+            let value = arguments
+                .into_iter()
+                .next()
+                .expect("checked jsonb_each argument");
+            if matches!(&value, SqlValue::Json(document) if !document.is_object()) {
+                return Err(SqlError::data_exception_public(
+                    "22023",
+                    format!("cannot call {} on a non-object", function.name()),
+                    None,
+                ));
+            }
+            let value_type = jsonb_each_projection_type(function, Some("value")).unwrap();
+            Ok(json_set_function_rows(function, value)?
+                .into_iter()
+                .map(|row| {
+                    SqlValue::Composite(SqlComposite {
+                        type_oid: None,
+                        type_name: "record".to_owned(),
+                        fields: [("key", "text"), ("value", value_type)]
+                            .into_iter()
+                            .zip(row)
+                            .map(|((name, pg_type), value)| SqlCompositeField {
+                                name: name.to_owned(),
+                                pg_type: pg_type.to_owned(),
+                                value,
+                            })
+                            .collect(),
+                    })
+                })
+                .collect())
+        }
         ArrayProjectionSetReturningFunction::Unnest => {
             unnest_values_from_sql(arguments.into_iter().next().unwrap_or(SqlValue::Null))
         }

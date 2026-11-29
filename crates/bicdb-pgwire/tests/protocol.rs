@@ -4350,6 +4350,44 @@ fn date_bin_wire_reports_temporal_types_and_formats_in_datestyle() {
 }
 
 #[test]
+fn jsonb_each_target_list_encodes_real_binary_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let path = dir.path().to_path_buf();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        bicdb_pgwire::handle_client(stream, path).unwrap();
+    });
+    let mut client = TcpStream::connect(address).unwrap();
+    startup(&mut client);
+    read_until_ready(&mut client);
+    send_parse(
+        &mut client,
+        "jsonb_record",
+        r#"SELECT jsonb_each('{"x":null}'), jsonb_each_text('{"x":null}')"#,
+        &[],
+    );
+    send_bind_binary(&mut client, "", "jsonb_record", &[], &[1]);
+    send_describe_portal(&mut client, "");
+    send_execute(&mut client, "");
+    send_sync(&mut client);
+    let (oids, formats, rows, status) = read_binary_query_result_with_oids(&mut client);
+    assert_eq!(status, b'I');
+    assert_eq!(oids, [2249, 2249]);
+    assert_eq!(formats, [1, 1]);
+    assert_eq!(
+        rows,
+        [vec![
+            hex::decode("0000000200000019000000017800000eda00000005016e756c6c").unwrap(),
+            hex::decode("0000000200000019000000017800000019ffffffff").unwrap(),
+        ]],
+    );
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn timestamp_binary_results_preserve_epoch_offsets_and_infinities() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

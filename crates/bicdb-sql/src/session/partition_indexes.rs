@@ -357,13 +357,15 @@ impl<'db> SqlSession<'db> {
             )));
         };
         self.execute_create_index(create_index)?;
+        let index_name = local_table_index_name(child, &name)?;
         let mut updated = load_schema(self.db_ref(), &child.name)?
             .ok_or_else(|| SqlError::InvalidCollection(child.name.clone()))?;
-        let index = updated
+        let position = updated
             .indexes
             .iter()
-            .find(|index| index.name == name)
+            .position(|index| index.name == index_name)
             .ok_or_else(|| SqlError::InvalidSql("created partition index is missing".into()))?;
+        let index = &updated.indexes[position];
         if parent_index.partition_only
             && (!partition_index_keys_match(parent_index, index)
                 || !partition_index_is_ready(self.db_ref(), &updated, index))
@@ -372,12 +374,7 @@ impl<'db> SqlSession<'db> {
                 "cannot build an equivalent partition index".into(),
             ));
         }
-        updated
-            .indexes
-            .iter_mut()
-            .find(|index| index.name == name)
-            .expect("validated partition index")
-            .partition_parent = Some(parent_index.name.clone());
+        updated.indexes[position].partition_parent = Some(parent_index.name.clone());
         self.save_session_schema(&updated)
     }
 
@@ -403,20 +400,26 @@ impl<'db> SqlSession<'db> {
         let table = table.rsplit('.').next().unwrap_or(&table).to_string();
         let columns = index_name_columns(expression);
         let base = truncate_identifier(&format!("{table}_{columns}"), 63 - "_idx".len());
+        let temporary = crate::search_path::is_temp_schema(&schema.schema_name);
         let mut taken = BTreeSet::new();
-        for schema in list_schemas(self.db_ref())? {
-            taken.insert(schema.name.clone());
-            taken.insert(schema.primary_key_constraint_name());
-            for index in schema.indexes {
-                taken.insert(index.name);
+        if !temporary {
+            for schema in list_schemas(self.db_ref())? {
+                taken.insert(schema.name.clone());
+                taken.insert(schema.primary_key_constraint_name());
+                for index in schema.indexes {
+                    taken.insert(index.name);
+                }
             }
-        }
-        for definition in self.db_ref().index_definitions() {
-            taken.insert(definition.name.clone());
+            for definition in self.db_ref().index_definitions() {
+                taken.insert(definition.name.clone());
+            }
         }
         let mut candidate = format!("{base}_idx");
         let mut suffix = 0;
-        while taken.contains(&candidate) {
+        while taken.contains(&candidate)
+            || (temporary
+                && relation_namespace_occupied(self.db_ref(), &schema.schema_name, &candidate)?)
+        {
             suffix += 1;
             candidate = format!("{base}_idx{suffix}");
         }
@@ -461,6 +464,17 @@ impl<'db> SqlSession<'db> {
             }
         }
         Ok(out)
+    }
+}
+
+/// The metadata name of an unqualified index on a table. Temporary tables
+/// use their owning session's namespace for explicitly and automatically
+/// named indexes alike.
+pub(super) fn local_table_index_name(schema: &TableSchema, name: &str) -> Result<String> {
+    if crate::search_path::is_temp_schema(&schema.schema_name) {
+        relation_name_from_parts(&[schema.schema_name.clone(), name.to_string()])
+    } else {
+        Ok(name.to_string())
     }
 }
 

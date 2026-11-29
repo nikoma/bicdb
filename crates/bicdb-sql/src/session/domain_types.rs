@@ -4176,7 +4176,7 @@ impl<'db> SqlSession<'db> {
                 // schema, so it can repeat a permanent index's name.
                 match object_name_parts(name).as_slice() {
                     [index] if crate::search_path::is_temp_schema(&schema.schema_name) => {
-                        relation_name_from_parts(&[schema.schema_name.clone(), index.clone()])
+                        super::partition_indexes::local_table_index_name(&schema, index)
                     }
                     _ => index_relation_name(name),
                 }
@@ -4191,7 +4191,8 @@ impl<'db> SqlSession<'db> {
                         .map(crate::sql_text::sql_text)
                         .collect::<Vec<_>>()
                         .join(", ");
-                    self.choose_default_index_name(&schema, &expression)
+                    let name = self.choose_default_index_name(&schema, &expression)?;
+                    super::partition_indexes::local_table_index_name(&schema, &name)
                 },
                 Ok,
             )?;

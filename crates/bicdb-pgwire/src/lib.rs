@@ -25,6 +25,7 @@ mod error_position;
 mod protocol_wire;
 pub(crate) use protocol_wire::*;
 mod checkpoint_driver;
+mod concurrent_index;
 pub mod connectors;
 mod distribution_controller;
 mod embedded_ha;
@@ -6195,6 +6196,10 @@ fn execute_server_sql_with_options_normalized(
         } else if let Some(result) = delegation::execute_delegation(server, state, sql)? {
             Ok(result)
         } else if let Some(result) = try_listen_notify_statement(server, state, sql, normalized)? {
+            Ok(result)
+        } else if let Some(result) =
+            concurrent_index::try_execute(server, state, sql, &cancellation)?
+        {
             Ok(result)
         } else if state.in_transaction {
             if let Some(result) = execute_server_virtual_query_cancellable(

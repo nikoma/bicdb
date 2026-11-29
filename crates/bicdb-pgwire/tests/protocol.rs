@@ -63,6 +63,177 @@ fn cold_monitoring_validator_uses_an_ordinary_protocol_stack() {
 }
 
 #[test]
+fn postgres_concurrent_index_commands_use_standalone_execution_and_safe_describe() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut db = BicDb::open_with_config(
+            dir.path(),
+            bicdb_core::DbConfig::default()
+                .with_storage_mode(bicdb_core::StorageMode::ServerPaged)
+                .with_fsync(true),
+        )
+        .unwrap();
+        db.activate_local_namespace_identity_v1().unwrap();
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = PgWireServer::open(dir.path(), PgWireConfig::default()).unwrap();
+    let server_task = Arc::clone(&server);
+    let task = thread::spawn(move || bicdb_pgwire::serve_existing_listener(server_task, listener));
+    let open = || {
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        startup(&mut client);
+        read_until_ready(&mut client);
+        client
+    };
+    let mut client = open();
+    let mut observer = open();
+    let is_present = |client: &mut TcpStream| {
+        send_query(client, "SELECT to_regclass('public.ic_a') IS NOT NULL");
+        let rows = read_query_rows(client);
+        assert_eq!(rows.len(), 1);
+        match rows[0].as_slice() {
+            [value] if value == "t" => true,
+            [value] if value == "f" => false,
+            row => panic!("unexpected index identity check {row:?}"),
+        }
+    };
+
+    send_query(&mut client, "CREATE TABLE ic(a int)");
+    assert!(!read_tags_until_ready(&mut client).0.contains(&b'E'));
+    send_query(
+        &mut client,
+        "SELECT 1; CREATE INDEX CONCURRENTLY ic_a ON ic(a)",
+    );
+    let (error, status) = read_error_response_with_status(&mut client);
+    assert!(error.contains("C25001"), "{error:?}");
+    assert_eq!(status, b'I');
+    assert!(!is_present(&mut observer));
+
+    send_query(&mut client, "BEGIN");
+    read_until_ready(&mut client);
+    send_query(&mut client, "CREATE INDEX CONCURRENTLY ic_a ON ic(a)");
+    let (error, status) = read_error_response_with_status(&mut client);
+    assert!(error.contains("C25001"), "{error:?}");
+    assert_eq!(status, b'E');
+    send_query(&mut client, "ROLLBACK");
+    read_until_ready(&mut client);
+
+    send_parse(
+        &mut client,
+        "create_index",
+        "CREATE /* managed */ INDEX CONCURRENTLY ic_a ON ic(a)",
+        &[],
+    );
+    send_bind(&mut client, "create_index", "create_index", &[]);
+    send_describe_portal(&mut client, "create_index");
+    client.write_all(b"H\0\0\0\x04").unwrap();
+    loop {
+        let (tag, payload) = read_message(&mut client);
+        assert_ne!(tag, b'E', "{}", String::from_utf8_lossy(&payload));
+        if tag == b'n' {
+            break;
+        }
+    }
+    assert!(!is_present(&mut observer));
+
+    send_execute(&mut client, "create_index");
+    send_sync(&mut client);
+    let (tags, status) = read_tags_until_ready(&mut client);
+    assert!(tags.contains(&b'C') && !tags.contains(&b'E'), "{tags:?}");
+    assert_eq!(status, b'I');
+    assert!(is_present(&mut observer));
+
+    let index_oid = |client: &mut TcpStream| {
+        send_query(client, "SELECT 'public.ic_a'::regclass::oid");
+        let rows = read_query_rows(client);
+        rows[0][0].parse::<u32>().unwrap()
+    };
+    let before_reindex = index_oid(&mut observer);
+    for command in [
+        "CREATE ROLE index_reader",
+        "CREATE ROLE index_maintainer",
+        "GRANT MAINTAIN ON ic TO index_maintainer",
+        "SET ROLE index_reader",
+    ] {
+        send_query(&mut client, command);
+        assert!(
+            !read_tags_until_ready(&mut client).0.contains(&b'E'),
+            "{command}"
+        );
+    }
+    send_query(&mut client, "REINDEX INDEX public.ic_a");
+    assert!(read_error_response(&mut client).contains("C42501"));
+    for command in [
+        "RESET ROLE",
+        "SET ROLE index_maintainer",
+        "REINDEX INDEX public.ic_a",
+        "RESET ROLE",
+    ] {
+        send_query(&mut client, command);
+        let (tags, status) = read_tags_until_ready(&mut client);
+        assert!(
+            tags.contains(&b'C') && !tags.contains(&b'E'),
+            "{command}: {tags:?}"
+        );
+        assert_eq!(status, b'I');
+    }
+    assert_eq!(index_oid(&mut observer), before_reindex);
+
+    send_query(&mut client, "SELECT 1; DROP INDEX CONCURRENTLY ic_a");
+    assert!(read_error_response(&mut client).contains("C25001"));
+    assert!(is_present(&mut observer));
+    send_query(&mut client, "DROP INDEX CONCURRENTLY public.ic_a");
+    let (tags, status) = read_tags_until_ready(&mut client);
+    assert!(tags.contains(&b'C') && !tags.contains(&b'E'), "{tags:?}");
+    assert_eq!(status, b'I');
+    assert!(!is_present(&mut observer));
+    send_query(&mut client, "DROP INDEX CONCURRENTLY IF EXISTS public.ic_a");
+    let (tags, _) = read_tags_until_ready(&mut client);
+    assert!(tags.contains(&b'N') && tags.contains(&b'C') && !tags.contains(&b'E'));
+
+    send_query(&mut client, "CREATE INDEX CONCURRENTLY ic_a ON ic(a)");
+    let (tags, _) = read_tags_until_ready(&mut client);
+    assert!(tags.contains(&b'C') && !tags.contains(&b'E'), "{tags:?}");
+    assert!(is_present(&mut observer));
+    let recreated_oid = index_oid(&mut observer);
+    send_query(&mut client, "REINDEX INDEX ic_a");
+    let (tags, _) = read_tags_until_ready(&mut client);
+    assert!(tags.contains(&b'C') && !tags.contains(&b'E'), "{tags:?}");
+    assert_eq!(index_oid(&mut observer), recreated_oid);
+    send_parse(
+        &mut client,
+        "drop_index",
+        "DROP INDEX CONCURRENTLY public.ic_a",
+        &[],
+    );
+    send_bind(&mut client, "drop_index", "drop_index", &[]);
+    send_describe_portal(&mut client, "drop_index");
+    client.write_all(b"H\0\0\0\x04").unwrap();
+    loop {
+        let (tag, payload) = read_message(&mut client);
+        assert_ne!(tag, b'E', "{}", String::from_utf8_lossy(&payload));
+        if tag == b'n' {
+            break;
+        }
+    }
+    assert!(is_present(&mut observer));
+    send_execute(&mut client, "drop_index");
+    send_sync(&mut client);
+    let (tags, _) = read_tags_until_ready(&mut client);
+    assert!(tags.contains(&b'C') && !tags.contains(&b'E'), "{tags:?}");
+    assert!(!is_present(&mut observer));
+
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    observer.write_all(b"X\0\0\0\x04").unwrap();
+    server.request_shutdown();
+    task.join().unwrap().unwrap();
+}
+
+#[test]
 fn postgres_simple_query_batches_report_each_result_and_roll_back_on_error() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

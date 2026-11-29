@@ -64,6 +64,7 @@ mod conflict_scope;
 #[cfg(test)]
 mod driver_metadata_tests;
 pub(crate) mod functions_insert;
+pub(crate) mod insert_targets;
 mod join_lookup_tests;
 mod operator_ddl;
 pub(crate) mod partition_admission;

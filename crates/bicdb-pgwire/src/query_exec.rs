@@ -288,6 +288,14 @@ pub(crate) fn execute_server_virtual_query_cancellable(
                 _ => {
                     Err(SqlError::InvalidSql("advisory lock key must be an integer".into()).into())
                 }
+            })
+            .map_err(|error| match error {
+                PgWireError::Sql(error) if !argument_notices.is_empty() => SqlError::WithNotices {
+                    error: Box::new(error),
+                    notices: std::mem::take(&mut argument_notices),
+                }
+                .into(),
+                other => other,
             })?
             .expect("same parsed advisory statement");
             let mut result = execute_advisory_lock_call(server, state, call, cancellation)?;

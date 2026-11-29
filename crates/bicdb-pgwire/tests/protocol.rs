@@ -11767,6 +11767,18 @@ fn postgres_advisory_unlock_warns_only_when_no_session_lock_is_released() {
     };
     let mut first = open();
     let mut second = open();
+    let warning_message = |payload: Vec<u8>, sql: &str| {
+        let diagnostic = String::from_utf8(payload).unwrap();
+        let fields = diagnostic.split('\0').collect::<Vec<_>>();
+        assert!(fields.contains(&"SWARNING"), "{sql}: {fields:?}");
+        assert!(fields.contains(&"VWARNING"), "{sql}: {fields:?}");
+        assert!(fields.contains(&"C01000"), "{sql}: {fields:?}");
+        fields
+            .iter()
+            .find_map(|field| field.strip_prefix('M'))
+            .unwrap()
+            .to_owned()
+    };
     let query = |stream: &mut TcpStream, sql: &str| {
         send_query(stream, sql);
         let mut rows = Vec::new();
@@ -11775,20 +11787,7 @@ fn postgres_advisory_unlock_warns_only_when_no_session_lock_is_released() {
             let (tag, payload) = read_message(stream);
             match tag {
                 b'D' => rows.push(parse_data_row(&payload)),
-                b'N' => {
-                    let diagnostic = String::from_utf8(payload).unwrap();
-                    let fields = diagnostic.split('\0').collect::<Vec<_>>();
-                    assert!(fields.contains(&"SWARNING"), "{sql}: {fields:?}");
-                    assert!(fields.contains(&"VWARNING"), "{sql}: {fields:?}");
-                    assert!(fields.contains(&"C01000"), "{sql}: {fields:?}");
-                    warnings.push(
-                        fields
-                            .iter()
-                            .find_map(|field| field.strip_prefix('M'))
-                            .unwrap()
-                            .to_owned(),
-                    );
-                }
+                b'N' => warnings.push(warning_message(payload, sql)),
                 b'E' => panic!("{sql}: {}", String::from_utf8_lossy(&payload)),
                 b'Z' => return (rows, warnings),
                 _ => {}
@@ -11798,6 +11797,20 @@ fn postgres_advisory_unlock_warns_only_when_no_session_lock_is_released() {
     let exclusive = "you don't own a lock of type ExclusiveLock";
     let shared = "you don't own a lock of type ShareLock";
     let one = |cell: &str| vec![vec![cell.to_string()]];
+    let assert_warning_before_error = |stream: &mut TcpStream, sql: &str, error_field: &str| {
+        send_query(stream, sql);
+        let (tag, payload) = read_message(stream);
+        assert_eq!(tag, b'N', "{sql}: {}", String::from_utf8_lossy(&payload));
+        assert_eq!(warning_message(payload, sql), shared);
+        let (tag, payload) = read_message(stream);
+        assert_eq!(tag, b'E', "{sql}: {}", String::from_utf8_lossy(&payload));
+        let diagnostic = String::from_utf8(payload).unwrap();
+        assert!(
+            diagnostic.split('\0').any(|field| field == error_field),
+            "{sql}: {diagnostic:?}"
+        );
+        assert_eq!(read_message(stream), (b'Z', vec![b'I']));
+    };
 
     assert!(query(
         &mut first,
@@ -11837,6 +11850,18 @@ fn postgres_advisory_unlock_warns_only_when_no_session_lock_is_released() {
             "SELECT pg_advisory_unlock(CASE WHEN pg_advisory_unlock_shared(2, 2) THEN 4 ELSE 5 END)",
         ),
         (one("f"), vec![shared.to_string(), exclusive.to_string()])
+    );
+    assert_warning_before_error(
+        &mut second,
+        "SELECT pg_advisory_unlock(CASE WHEN pg_advisory_unlock_shared(999)
+             THEN 1 ELSE (pg_backend_pid()::text || 'bad bigint')::bigint END)",
+        "C22P02",
+    );
+    assert_warning_before_error(
+        &mut second,
+        "SELECT pg_advisory_unlock(CASE WHEN pg_advisory_unlock_shared(999)
+             THEN 1 ELSE 2147483648 END, 1)",
+        "Mpg_advisory_unlock integer key is out of range",
     );
     assert!(query(&mut first, "BEGIN").1.is_empty());
     assert!(query(&mut first, "SELECT pg_advisory_xact_lock(1)")

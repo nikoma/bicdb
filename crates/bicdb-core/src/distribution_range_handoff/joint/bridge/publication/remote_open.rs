@@ -274,7 +274,6 @@ impl NativeJointPreparationCustody {
         crate::db::NativeJointPhaseOwner,
     )> {
         let started = Instant::now();
-        let data = self.data();
         let business = Uuid::now_v7();
         let metadata = client.acquire_host_metadata_observation(
             metadata_leader,
@@ -309,27 +308,16 @@ impl NativeJointPreparationCustody {
             "remote open local phase: own store reconciled".into()
         });
         let started = Instant::now();
-        let committed = self.actual.observe_fresh_committed_with_point(
-            &service,
-            metadata,
-            business,
-            data.old_range().id,
-            point,
-        )?;
+        let result = self.actual.observe_current_open_preparation_custody(
+            &service, metadata, business, point, bridge, self,
+        );
         crate::distribution_native_host::range_move_trace(started, || {
-            "remote open local phase: committed decision observed".into()
+            format!(
+                "remote open local phase: committed decision and member custody ok={}",
+                result.is_ok()
+            )
         });
-        let started = Instant::now();
-        let writer = self.actual.require_current_under_open_preparation_custody(
-            &service,
-            &committed,
-            bridge.clone(),
-            self,
-        )?;
-        crate::distribution_native_host::range_move_trace(started, || {
-            "remote open local phase: member and bridge proved current".into()
-        });
-        Ok((committed, writer))
+        result
     }
     /// This member's own complete catalogue activation over its own durable
     /// `bridge`.

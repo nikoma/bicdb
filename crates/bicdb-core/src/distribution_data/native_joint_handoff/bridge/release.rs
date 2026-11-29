@@ -21,6 +21,7 @@ pub(crate) struct ActualServiceNativeJointReleaseEvidence {
     frozen_owner: Option<Uuid>,
     continuity: crate::db::NativeJointOpenContinuity,
     obligations: NativeJointReleaseObservedObligations,
+    strict_frame_point_verified: bool,
 }
 fn require_original_dropped_binding(
     original: &crate::distribution_range_consensus::NativeJointCatalogueActivationReceipt,
@@ -102,6 +103,9 @@ impl ActualServiceNativeJointReleaseEvidence {
             ));
         }
         Ok(())
+    }
+    pub(crate) fn strict_frame_point_verified(&self) -> bool {
+        self.strict_frame_point_verified
     }
     pub(crate) fn committed(&self) -> &CommittedNativeJointDecisionObservation {
         &self.committed
@@ -243,8 +247,10 @@ impl ClusterDataNodeService {
             native,
             owner,
             None,
+            false,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe_joint_release_member_with_domain_and_point(
         &self,
         writer_domain: &crate::db::NativeJointWriterDomain,
@@ -253,6 +259,7 @@ impl ClusterDataNodeService {
         native: Arc<crate::db::NativeJointServingBridgeReceipt>,
         owner: NativeJointReleaseOwnerView<'_>,
         point: Option<Arc<crate::distribution_data::ActualNativeJointMetadataPoint>>,
+        outgoing_frame: bool,
     ) -> Result<ActualServiceNativeJointReleaseEvidence> {
         #[cfg(feature = "tls-replication")]
         let closed = matches!(writer_domain, crate::db::NativeJointWriterDomain::Closed(_));
@@ -366,6 +373,19 @@ impl ClusterDataNodeService {
             .observe_joint_release_obligations(&scope)?;
         self.range_writes
             .require_native_joint_open_continuity(&activation, &continuity)?;
+        let strict_frame_point_verified = outgoing_frame
+            && committed
+                .native_receipt()
+                .native_metadata_initialization_version()
+                == 1;
+        if strict_frame_point_verified {
+            if native.local_node_id() != &self.node_id {
+                return Err(data_error(
+                    "protected joint activation belongs to another actual service",
+                ));
+            }
+            scope.require_current_release_frame_point()?;
+        }
         committed.require_current_with_historical_cut_scope(&scope)?;
         let root = database.data_path().canonicalize()?;
         drop(scope);
@@ -380,6 +400,7 @@ impl ClusterDataNodeService {
             frozen_owner,
             continuity,
             obligations,
+            strict_frame_point_verified,
         })
     }
 }

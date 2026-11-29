@@ -401,6 +401,7 @@ impl NativeJointMemberRelease {
         host: crate::distribution_consensus::HostMetadataReadObservation,
         business: Uuid,
         token: &crate::CancellationToken,
+        outgoing_frame: bool,
     ) -> Result<ActualServiceNativeJointReleaseEvidence> {
         self.continuation.require_original()?;
         let member = self.member();
@@ -433,6 +434,7 @@ impl NativeJointMemberRelease {
                 member.native.clone(),
                 owner,
                 metadata_point,
+                outgoing_frame,
             )?;
             evidence.require_original_writer_identity(&member.writer)?;
             // The service just checked the durable activation under its
@@ -460,7 +462,7 @@ impl NativeJointMemberRelease {
             "release phase distinct local metadata observation".to_string()
         });
         let held = Instant::now();
-        let result = self.observe(host, business, token);
+        let result = self.observe(host, business, token, false);
         crate::distribution_native_host::range_move_trace(held, || {
             "release phase distinct local durable observation".to_string()
         });
@@ -490,28 +492,19 @@ impl NativeJointMemberRelease {
     ) -> Result<NativeJointReleasePhaseFacts> {
         let activation_sha256 = self.require_retained_release_binding(evidence)?;
         let member = self.member();
-        // The durable catalogue fact, re-read from this member's own store.
-        // Once the range serves again, ordinary client requests hold this
-        // member's data service for the time of one apply. This read was
-        // the most frequent "busy" refusal of a release observation under
-        // client traffic, and a refused observation fails the whole window
-        // of whoever observes. It therefore waits, bounded, instead of
-        // refusing at once. This member's data service is not held here
-        // (the lock is not reentrant and is taken on the next line), no
-        // network request is made while waiting, and the wait is bounded,
-        // so a holder that in turn needed something of this caller would
-        // delay it by the bound and never block it.
-        let durable = {
+        // Protected outgoing frames have already checked the strict current
+        // point under the same journal as the actual activation read.
+        if !evidence.strict_frame_point_verified() {
             let service = member
                 .service
                 .try_lock_for(RELEASE_FACT_SERVICE_WAIT)
                 .ok_or_else(|| invalid("release phase durable activation service busy"))?;
-            service.durable_native_joint_activation_sha256(member.native.clone())?
-        };
-        if durable.as_deref() != Some(activation_sha256.as_str()) {
-            return Err(invalid(
-                "fresh release phase changed this member's durable activation/bridge/decision",
-            ));
+            let durable = service.durable_native_joint_activation_sha256(member.native.clone())?;
+            if durable.as_deref() != Some(activation_sha256.as_str()) {
+                return Err(invalid(
+                    "fresh release phase changed this member's durable activation/bridge/decision",
+                ));
+            }
         }
         let mut retained = self.facts.clone();
         // The registration this observation itself just proved current.
@@ -540,7 +533,7 @@ impl NativeJointMemberRelease {
     ) -> Result<NativeJointReleasePhaseFacts> {
         let request = self.bound(parent);
         request.check()?;
-        let evidence = self.observe(metadata, business, &request)?;
+        let evidence = self.observe(metadata, business, &request, true)?;
         let facts = self.facts_of(&evidence)?;
         request.check()?;
         Ok(facts)
@@ -557,7 +550,7 @@ impl NativeJointMemberRelease {
     ) -> Result<NativeJointReleasePhaseFacts> {
         let request = self.bound(parent);
         request.check()?;
-        let evidence = self.observe(metadata, business, &request)?;
+        let evidence = self.observe(metadata, business, &request, true)?;
         let mut facts = self.facts_of(&evidence)?;
         if facts.released_generation.is_some() {
             facts.writer_audit = Some(evidence.committed().writer_domain_metadata_audit()?);
@@ -607,18 +600,20 @@ impl NativeJointMemberRelease {
             // This admission keeps the actual observation, not emitted
             // phase facts. Its durable binding was checked under the service
             // guard, and the later guarded release checks it again.
-            let local = self.observe(host, business, phase).and_then(|evidence| {
-                // Legacy receipts still require the strict current-scope read.
-                if evidence
-                    .committed()
-                    .native_receipt()
-                    .native_metadata_initialization_version()
-                    == 0
-                {
-                    self.facts_of(&evidence)?;
-                }
-                Ok(evidence)
-            });
+            let local = self
+                .observe(host, business, phase, false)
+                .and_then(|evidence| {
+                    // Legacy receipts still require the strict current-scope read.
+                    if evidence
+                        .committed()
+                        .native_receipt()
+                        .native_metadata_initialization_version()
+                        == 0
+                    {
+                        self.facts_of(&evidence)?;
+                    }
+                    Ok(evidence)
+                });
             let window = match worker {
                 Ok(worker) => worker
                     .join()

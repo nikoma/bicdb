@@ -80,6 +80,20 @@ impl NativeJointServingBridgeReceipt {
     }
 }
 impl NativeJointHistoricalCutScope<'_> {
+    /// A fresh release frame still requires the strict current bridge point.
+    /// Reuse the contract and pointer/archive already verified by this journal.
+    pub(crate) fn require_current_release_frame_point(&self) -> Result<()> {
+        self.journal.require_database(self.database)?;
+        if self.pending.is_some() {
+            return Err(invalid(
+                "unfinished native command; source range image unavailable",
+            ));
+        }
+        self.database.check_recovery_state()?;
+        self.native
+            .record
+            .require_materialized_point(&self.contract)
+    }
     #[cfg(feature = "tls-replication")]
     pub(crate) fn take_closed_writer_decision(&mut self) -> Result<NativeJointDecisionReceipt> {
         self.journal.require_database(self.database)?;

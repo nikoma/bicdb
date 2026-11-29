@@ -112,6 +112,9 @@ impl NativeJointServingBridgeRecord {
         actual: &SourceRangeImageLineage,
     ) -> Result<()> {
         self.require_actual_anchor(database, native, &actual.birth, &actual.base)?;
+        self.require_materialized_point(actual)
+    }
+    fn require_materialized_point(&self, actual: &SourceRangeImageLineage) -> Result<()> {
         if actual.range_index() < self.prepared.range_index
             || actual.actual_local_visibility_sequence()
                 < self.prepared.actual_local_visibility_sequence

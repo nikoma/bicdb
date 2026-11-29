@@ -76,7 +76,7 @@ pub use partition_admission::{
     PartitionUpgradeInspection, PartitionUpgradePlan,
 };
 mod explain_statement;
-mod exported_snapshots;
+pub(crate) mod exported_snapshots;
 mod partition_triggers;
 pub(crate) mod planner_gucs;
 #[cfg(test)]
@@ -1275,6 +1275,7 @@ pub struct SqlSession<'db> {
     /// `read_tx`.
     pub(crate) parent_tx: Option<&'db Transaction>,
     pub(crate) savepoints: Vec<SavepointMark>,
+    active_subtransaction: bool,
     pub(crate) ddl_undo: Vec<DdlUndo>,
     /// Relations this transaction created or truncated, in order (COPY
     /// FREEZE's condition). Carried with the DDL undo log.
@@ -2777,6 +2778,7 @@ impl<'db> SqlSession<'db> {
             latest_independent_sequence: 0,
             parent_tx: None,
             savepoints: Vec::new(),
+            active_subtransaction: false,
             ddl_undo: Vec::new(),
             fresh_relations: Vec::new(),
             settings: SqlSettings::default(),
@@ -3056,6 +3058,16 @@ impl<'db> SqlSession<'db> {
     /// exclusive guard could never be released.
     pub(crate) fn blocking_row_wait_token(&self) -> Option<CancellationToken> {
         (!self.exclusive).then(|| self.cancellation.clone())
+    }
+
+    /// Carry the transport's active savepoint into the statement session.
+    pub fn with_host_subtransaction(mut self, active: bool) -> Self {
+        self.active_subtransaction = active;
+        self
+    }
+
+    pub(crate) fn in_subtransaction(&self) -> bool {
+        self.active_subtransaction || !self.savepoints.is_empty()
     }
 
     /// The transaction this session reads through: its own, or for a per-row

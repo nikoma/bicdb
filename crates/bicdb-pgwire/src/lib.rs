@@ -5737,6 +5737,7 @@ fn with_connection_guc_state<'db>(
         .with_security_context(state.security_context.clone())
         .with_session_guc_state(state.session_state.clone())
         .with_snapshot_floor(state.last_commit_seq)
+        .with_host_subtransaction(!state.savepoints.is_empty())
         .with_runtime(Arc::new(PgWireSqlRuntime {
             connection_id: state.connection_id,
             in_transaction: state.in_transaction,

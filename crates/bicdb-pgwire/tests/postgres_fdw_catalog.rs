@@ -5,6 +5,17 @@ use tokio_postgres::{NoTls, SimpleQueryMessage};
 const ORIGINAL_PROBE: &str =
     "CREATE EXTENSION IF NOT EXISTS postgres_fdw; CREATE SERVER fs FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'x')";
 
+fn assert_single_value(messages: &[SimpleQueryMessage], expected: &str) {
+    let values = messages
+        .iter()
+        .filter_map(|message| match message {
+            SimpleQueryMessage::Row(row) => Some(row.get(0)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, [Some(expected)]);
+}
+
 #[tokio::test]
 async fn postgres_fdw_original_catalog_probe_is_one_local_transaction() {
     let root = tempfile::tempdir().unwrap();
@@ -35,7 +46,7 @@ async fn postgres_fdw_original_catalog_probe_is_one_local_transaction() {
         "SELECT count(*) FROM pg_foreign_server WHERE srvname='fs'",
     ] {
         let rows = client.simple_query(sql).await.unwrap();
-        assert!(matches!(&rows[0], SimpleQueryMessage::Row(row) if row.get(0) == Some("0")));
+        assert_single_value(&rows, "0");
     }
     let results = client.simple_query(ORIGINAL_PROBE).await.unwrap();
     assert_eq!(
@@ -49,7 +60,7 @@ async fn postgres_fdw_original_catalog_probe_is_one_local_transaction() {
         "SELECT srvname FROM pg_foreign_server s JOIN pg_foreign_data_wrapper w ON s.srvfdw=w.oid
          WHERE w.fdwname='postgres_fdw'",
     ).await.unwrap();
-    assert!(matches!(&rows[0], SimpleQueryMessage::Row(row) if row.get(0) == Some("fs")));
+    assert_single_value(&rows, "fs");
     drop(client);
     connection_task.abort();
     server.request_shutdown();

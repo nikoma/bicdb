@@ -205,17 +205,30 @@ impl BicDb {
     }
     fn publish_native_abort_slot(
         &self,
-        mut next: NativeAbortSlotRecord,
+        next: NativeAbortSlotRecord,
         extra: impl FnOnce(
             bicdb_page::Xid,
             &mut NativeAbortSlotRecord,
         ) -> Result<Option<(String, Vec<u8>)>>,
     ) -> Result<NativeAbortSlotRecord> {
         let (birth, store_id) = self.abort_slot_identity()?;
+        self.publish_native_abort_slot_with_identity(&birth, store_id, next, extra)
+    }
+
+    fn publish_native_abort_slot_with_identity(
+        &self,
+        birth: &NativeDatabaseBirth,
+        store_id: Uuid,
+        mut next: NativeAbortSlotRecord,
+        extra: impl FnOnce(
+            bicdb_page::Xid,
+            &mut NativeAbortSlotRecord,
+        ) -> Result<Option<(String, Vec<u8>)>>,
+    ) -> Result<NativeAbortSlotRecord> {
         let key = slot_key(next.command.range_id, next.command.index);
         let previous: Option<NativeAbortSlotRecord> = self.read_native_range_image_record(&key)?;
         if let Some(old) = &previous {
-            old.validate(&birth, store_id)?;
+            old.validate(birth, store_id)?;
         }
         let mut inventory: Inventory = self
             .read_native_range_image_record(INVENTORY_KEY)?
@@ -244,7 +257,7 @@ impl BicDb {
                 }
             }
             next.checksum_sha256 = next.checksum()?;
-            next.validate(&birth, store_id)?;
+            next.validate(birth, store_id)?;
             let encoded = bounded_json(&next, MAX_SLOT_BYTES)?;
             let slots = inventory.slots.entry(next.command.range_id).or_default();
             if !slots.contains_key(&next.command.index) && slots.len() >= MAX_SLOTS {
@@ -305,7 +318,6 @@ impl BicDb {
     ) -> Result<()> {
         self.require_installed_native_writer_database_for_range(current_range)?;
         self.range_mutations.validate(command.range_id, authority)?;
-        let (birth, store_id) = self.abort_slot_identity()?;
         let journal = self.try_native_image_journal()?;
         // The protected lineage, Pending check and raw history comparison
         // must all precede slot publication under this journal guard.
@@ -326,16 +338,24 @@ impl BicDb {
                 "native slot writer-start already exists; cannot reassign",
             ));
         }
+        // Verify the actual catalogue for publication while this same
+        // journal guard still owns the checked lineage and slot.
+        let (birth, store_id) = self.abort_slot_identity()?;
+        if birth != source.birth {
+            return Err(invalid(
+                "native abort start birth differs from checked lineage",
+            ));
+        }
         // Recorded BEFORE the durable write, under the same journal guard: a
         // slot this open may still be working on is never mistaken for one an
         // earlier process left, even when the write's outcome is uncertain.
         self.native_abort_slots_started_this_open
             .lock()
             .insert((command.range_id, command.index));
-        self.write_native_abort_slot(NativeAbortSlotRecord {
+        let next = NativeAbortSlotRecord {
             store_id,
             birth_id: birth.birth_id,
-            birth_sha256: birth.checksum_sha256,
+            birth_sha256: birth.checksum_sha256.clone(),
             command: command.clone(),
             domain: domain.clone(),
             predecessor_index: source.range_index(),
@@ -344,7 +364,9 @@ impl BicDb {
             no_effect_sha256: None,
             abort_promise_sha256: None,
             checksum_sha256: String::new(),
-        })
+        };
+        self.publish_native_abort_slot_with_identity(&birth, store_id, next, |_, _| Ok(None))
+            .map(|_| ())
     }
     pub(super) fn require_native_abort_prepare_only_slot(
         &self,

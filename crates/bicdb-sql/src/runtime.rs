@@ -6,6 +6,15 @@ use bicdb_core::CancellationToken;
 
 use crate::{Result, SqlValue};
 
+pub(crate) const LISTENING_CHANNELS: &str = "pg_listening_channels";
+
+pub(crate) fn is_listening_channels_function(name: &str) -> bool {
+    matches!(
+        name,
+        LISTENING_CHANNELS | "pg_catalog.pg_listening_channels"
+    )
+}
+
 /// One authenticated server session observable through PostgreSQL statistics.
 #[derive(Clone, Debug)]
 pub struct SqlBackendActivity {
@@ -29,6 +38,11 @@ pub struct SqlBackendActivity {
 /// even when invoked from inside stored routines.
 pub trait SqlSessionRuntime: Debug + Send + Sync {
     fn backend_pid(&self) -> i32;
+
+    /// Committed LISTEN registrations for this session, in registration order.
+    fn listening_channels(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     fn execute_advisory_lock(
         &self,

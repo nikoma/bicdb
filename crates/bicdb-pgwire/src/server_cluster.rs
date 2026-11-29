@@ -101,8 +101,14 @@ impl Drop for SharedWriteSlot {
 #[derive(Debug, Default)]
 pub(crate) struct NotificationBus {
     pub(crate) channels: HashMap<String, HashSet<u64>>,
-    pub(crate) listening: HashMap<u64, HashSet<String>>,
-    pub(crate) pending: HashMap<u64, std::collections::VecDeque<(String, String, i32)>>,
+    listening: HashMap<u64, Vec<String>>,
+    pending: HashMap<u64, std::collections::VecDeque<QueuedNotification>>,
+}
+
+#[derive(Debug)]
+struct QueuedNotification {
+    message: (String, String, i32),
+    private: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -438,6 +444,7 @@ pub(crate) struct PgWireSqlRuntime {
     pub(crate) authenticated_transport: bool,
     pub(crate) auth_path: PathBuf,
     pub(crate) advisory_locks: Arc<AdvisoryLockManager>,
+    pub(crate) notifications: Arc<Mutex<NotificationBus>>,
     pub(crate) connections: ConnectionRegistry,
     pub(crate) cluster: Option<Weak<PgWireCluster>>,
 }
@@ -489,6 +496,13 @@ fn read_backend_activity(registry: &ConnectionRegistry, rows: &mut Vec<SqlBacken
 impl SqlSessionRuntime for PgWireSqlRuntime {
     fn backend_pid(&self) -> i32 {
         i32::try_from(self.connection_id).unwrap_or(i32::MAX)
+    }
+
+    fn listening_channels(&self) -> Vec<String> {
+        self.notifications
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .listening_channels(self.connection_id)
     }
 
     fn activity_caller_is_delegated(&self) -> bool {
@@ -818,14 +832,24 @@ pub(crate) const MAX_PENDING_NOTIFICATIONS: usize = 4096;
 
 impl NotificationBus {
     pub(crate) fn listen(&mut self, connection_id: u64, channel: &str) {
-        self.channels
+        if self
+            .channels
             .entry(channel.to_string())
             .or_default()
-            .insert(connection_id);
+            .insert(connection_id)
+        {
+            self.listening
+                .entry(connection_id)
+                .or_default()
+                .push(channel.to_string());
+        }
+    }
+
+    pub(crate) fn listening_channels(&self, connection_id: u64) -> Vec<String> {
         self.listening
-            .entry(connection_id)
-            .or_default()
-            .insert(channel.to_string());
+            .get(&connection_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub(crate) fn unlisten(&mut self, connection_id: u64, channel: Option<&str>) {
@@ -838,7 +862,10 @@ impl NotificationBus {
                     }
                 }
                 if let Some(channels) = self.listening.get_mut(&connection_id) {
-                    channels.remove(channel);
+                    channels.retain(|listening| listening != channel);
+                    if channels.is_empty() {
+                        self.listening.remove(&connection_id);
+                    }
                 }
             }
             None => {
@@ -865,7 +892,10 @@ impl NotificationBus {
             if queue.len() >= MAX_PENDING_NOTIFICATIONS {
                 queue.pop_front();
             }
-            queue.push_back((channel.to_string(), payload.to_string(), sender_pid));
+            queue.push_back(QueuedNotification {
+                message: (channel.to_string(), payload.to_string(), sender_pid),
+                private: false,
+            });
         }
     }
 
@@ -880,7 +910,10 @@ impl NotificationBus {
             return false;
         }
         for payload in payloads {
-            queue.push_back((channel.to_string(), payload, 0));
+            queue.push_back(QueuedNotification {
+                message: (channel.to_string(), payload, 0),
+                private: true,
+            });
         }
         true
     }
@@ -896,18 +929,54 @@ impl NotificationBus {
         // whose buffered notifications were discarded.
         let queue = self.pending.entry(connection_id).or_default();
         queue.clear();
-        queue.push_back((
-            channel.to_string(),
-            json!({"error": error, "resubscribe_all": true}).to_string(),
-            0,
-        ));
+        queue.push_back(QueuedNotification {
+            message: (
+                channel.to_string(),
+                json!({"error": error, "resubscribe_all": true}).to_string(),
+                0,
+            ),
+            private: true,
+        });
     }
 
-    pub(crate) fn drain(&mut self, connection_id: u64) -> Vec<(String, String, i32)> {
-        self.pending
-            .get_mut(&connection_id)
-            .map(|queue| queue.drain(..).collect())
-            .unwrap_or_default()
+    pub(crate) fn drain(
+        &mut self,
+        connection_id: u64,
+        defer_public: bool,
+    ) -> Vec<(String, String, i32)> {
+        let Some(queue) = self.pending.get_mut(&connection_id) else {
+            return Vec::new();
+        };
+        if defer_public {
+            let mut ready = Vec::new();
+            queue.retain_mut(|entry| {
+                if entry.private {
+                    ready.push(std::mem::take(&mut entry.message));
+                    false
+                } else {
+                    true
+                }
+            });
+            return ready;
+        }
+        queue
+            .drain(..)
+            .filter(|entry| {
+                entry.private
+                    || self
+                        .channels
+                        .get(&entry.message.0)
+                        .is_some_and(|listeners| listeners.contains(&connection_id))
+            })
+            .map(|entry| entry.message)
+            .collect()
+    }
+
+    pub(crate) fn discard_listens(&mut self, connection_id: u64) {
+        self.unlisten(connection_id, None);
+        if let Some(queue) = self.pending.get_mut(&connection_id) {
+            queue.retain(|entry| entry.private);
+        }
     }
 
     pub(crate) fn disconnect(&mut self, connection_id: u64) {
@@ -2299,10 +2368,24 @@ impl PgWireCluster {
                 return Err(error);
             }
         };
-        if let Err(error) = self.copy_role_catalog(source, &server) {
+        let copied = {
+            let source_db = source.db.read();
+            let mut target_db = server.db.write();
+            copy_cluster_role_catalog(&source_db, &mut target_db).and_then(|()| {
+                bicdb_sql::copy_cluster_database_defaults(
+                    &source_db,
+                    &mut target_db,
+                    manifest
+                        .databases
+                        .iter()
+                        .map(|(name, entry)| (name.as_str(), entry.owner.as_str())),
+                )
+            })
+        };
+        if let Err(error) = copied {
             drop(server);
             let _ = fs::remove_dir_all(&path);
-            return Err(error);
+            return Err(error.into());
         }
 
         let entry = ClusterDatabaseEntry {
@@ -2703,9 +2786,8 @@ impl PgWireCluster {
     pub(crate) fn sync_role_ddl(
         self: &Arc<Self>,
         source: &Arc<PgWireServer>,
-        sql: &str,
+        statements: &[SharedCatalogStatement],
     ) -> Result<()> {
-        let statements = shared_role_ddl_statements(sql);
         if statements.is_empty() {
             return Ok(());
         }
@@ -2726,8 +2808,11 @@ impl PgWireCluster {
             }
             let mut db = target.db.write();
             let mut session = sql_session_for_server(&target, &mut db);
-            for statement in &statements {
-                session.execute(statement)?;
+            for statement in statements {
+                match &statement.setting_capture {
+                    Some(capture) => session.replay_catalog_setting(&statement.sql, capture)?,
+                    None => session.execute(&statement.sql)?,
+                };
             }
         }
         Ok(())
@@ -2832,6 +2917,23 @@ pub(crate) fn quote_sql_identifier(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
 
+pub(crate) struct SharedCatalogStatement {
+    pub(crate) sql: String,
+    pub(crate) setting_capture: Option<bicdb_sql::CatalogSettingCapture>,
+}
+
+impl SharedCatalogStatement {
+    pub(crate) fn memory_estimate(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.sql.capacity())
+            .saturating_add(
+                self.setting_capture
+                    .as_ref()
+                    .map_or(0, bicdb_sql::CatalogSettingCapture::memory_estimate),
+            )
+    }
+}
+
 pub(crate) fn shared_role_ddl_statements(sql: &str) -> Vec<String> {
     split_sql_statements(sql)
         .into_iter()
@@ -2848,6 +2950,15 @@ pub(crate) fn shared_role_ddl_statements(sql: &str) -> Vec<String> {
             .iter()
             .any(|prefix| normalized.starts_with(prefix))
                 || is_role_membership_ddl(statement)
+                || normalized.starts_with("alter database ")
+                    && matches!(
+                        parse_database_ddl(statement),
+                        Ok(Some(
+                            DatabaseDdl::SetSetting { .. }
+                                | DatabaseDdl::SetSettingFromCurrent { .. }
+                                | DatabaseDdl::ResetAllSettings { .. }
+                        ))
+                    )
         })
         .collect()
 }
@@ -3489,6 +3600,7 @@ mod backend_termination_tests {
             authenticated_transport: true,
             auth_path: auth.path().into(),
             advisory_locks: Arc::new(AdvisoryLockManager::default()),
+            notifications: Arc::new(Mutex::new(NotificationBus::default())),
             connections,
             cluster: None,
         };

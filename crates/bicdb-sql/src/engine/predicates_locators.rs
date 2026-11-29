@@ -5402,13 +5402,14 @@ impl<'db> SqlEngine<'db> {
             }
             Ok(())
         };
+        validate_zoned_generate_series_types(&types)?;
         let series =
             match GenerateSeriesKind::resolve(&types, values.first().unwrap_or(&SqlValue::Null)) {
                 GenerateSeriesKind::Numeric => {
                     Some(generate_series_numeric_values(&values, check)?)
                 }
                 kind @ (GenerateSeriesKind::Timestamp | GenerateSeriesKind::Timestamptz)
-                    if values.len() == 3 =>
+                    if matches!(values.len(), 3 | 4) =>
                 {
                     Some(generate_series_timestamp_values(kind, &values, check)?)
                 }
@@ -6086,6 +6087,14 @@ impl<'db> SqlEngine<'db> {
         let Some(mut result) = self.stored_routine_table_function_result(table, &call_args)? else {
             return Ok(None);
         };
+        let builtin_columns = crate::routine_srf_projection::builtin_table_columns(table);
+        if builtin_columns.is_some_and(|columns| columns.len() == 1) {
+            let alias_name = table_alias
+                .map(|alias| alias.name.value.clone())
+                .unwrap_or_else(|| crate::runtime::LISTENING_CHANNELS.to_string());
+            result.columns =
+                table_function_source_columns_for_alias(table_alias, &alias_name, result.columns);
+        }
         if with_ordinality {
             // WITH ORDINALITY numbers the function's rows from 1 in a last
             // bigint column named `ordinality`.
@@ -6093,6 +6102,9 @@ impl<'db> SqlEngine<'db> {
                 row.push(SqlValue::Int(index as i64 + 1));
             }
             result.columns.push("ordinality".to_string());
+            if builtin_columns.is_some() {
+                result.column_types.push(Some("int8".to_string()));
+            }
         }
         let alias_name = table_alias
             .map(|alias| alias.name.value.clone())
@@ -6112,6 +6124,7 @@ impl<'db> SqlEngine<'db> {
         args: &TableFunctionArgs,
     ) -> Result<RowSet> {
         let mut columns = Vec::new();
+        let mut types = Vec::new();
         for argument in table_function_expr_args(args)? {
             let (function, field) =
                 crate::routine_srf_projection::zip_call(&argument).ok_or_else(|| {
@@ -6119,8 +6132,19 @@ impl<'db> SqlEngine<'db> {
                 })?;
             let name = object_name(&function.name)?;
             let call_args = crate::routine_srf_projection::zip_call_args(function);
-            let plpgsql = resolve_routine_cached(self.db_ref(), RoutineKind::Function, &name)?
-                .is_some_and(|routine| !routine.schema.language.eq_ignore_ascii_case("sql"));
+            let builtin = crate::routine_srf_projection::builtin_table_columns(&name);
+            let field_name = field.map(ident_value);
+            let projected_type = builtin.and_then(|columns| match field_name.as_deref() {
+                Some(field_name) => columns.iter().find_map(|(column, kind)| {
+                    (*column == field_name).then(|| (*kind).to_string())
+                }),
+                None if columns.len() == 1 => Some(columns[0].1.to_string()),
+                None => Some("record".to_string()),
+            });
+            types.push(projected_type);
+            let plpgsql = builtin.is_none()
+                && resolve_routine_cached(self.db_ref(), RoutineKind::Function, &name)?
+                    .is_some_and(|routine| !routine.schema.language.eq_ignore_ascii_case("sql"));
             let result = match (plpgsql, self.routine_host) {
                 // PL/pgSQL runs in the owning session (privileges, security
                 // definer and transaction are the session's).
@@ -6142,7 +6166,10 @@ impl<'db> SqlEngine<'db> {
                     let index = result
                         .columns
                         .iter()
-                        .position(|column| column.eq_ignore_ascii_case(&field.value))
+                        .position(|column| match field_name.as_deref() {
+                            Some(field_name) if builtin.is_some() => column == field_name,
+                            _ => column.eq_ignore_ascii_case(&field.value),
+                        })
                         .ok_or_else(|| SqlError::UndefinedColumn {
                             table: name.clone(),
                             column: field.value.clone(),
@@ -6189,7 +6216,7 @@ impl<'db> SqlEngine<'db> {
         let names = (0..columns.len())
             .map(crate::routine_srf_projection::zip_column)
             .collect::<Vec<_>>();
-        let result = SqlResult::new(names, rows);
+        let result = SqlResult::new(names, rows).with_column_types(types);
         let alias_name = table_alias
             .map(|alias| alias.name.value.clone())
             .unwrap_or_else(|| table.to_string());
@@ -6211,6 +6238,12 @@ impl<'db> SqlEngine<'db> {
                 .unwrap_or(&[]),
             &result.columns,
         )?;
+        if result.column_types().iter().any(Option::is_some)
+            && (table == crate::routine_srf_projection::ZIP_FUNCTION
+                || crate::routine_srf_projection::builtin_table_columns(table).is_some())
+        {
+            crate::slot_types::register_columns(&alias_name, &columns, result.column_types());
+        }
         let rows = result
             .rows
             .iter()
@@ -6236,6 +6269,27 @@ impl<'db> SqlEngine<'db> {
         table: &str,
         call_args: &[Expr],
     ) -> Result<Option<SqlResult>> {
+        if call_args.is_empty() {
+            if let Some(columns) = crate::routine_srf_projection::builtin_table_columns(table) {
+                let rows = if crate::pg_keywords::is_function(table) {
+                    crate::pg_keywords::rows()
+                } else {
+                    self.runtime
+                        .as_ref()
+                        .map(|runtime| runtime.listening_channels())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|channel| vec![SqlValue::String(channel)])
+                        .collect()
+                };
+                let names = columns.iter().map(|(name, _)| (*name).into()).collect();
+                let types = columns
+                    .iter()
+                    .map(|(_, kind)| Some((*kind).into()))
+                    .collect();
+                return Ok(Some(SqlResult::new(names, rows).with_column_types(types)));
+            }
+        }
         let Some(routine) = resolve_routine_cached(self.db_ref(), RoutineKind::Function, table)?
         else {
             return Ok(None);
@@ -6458,7 +6512,8 @@ impl<'db> SqlEngine<'db> {
                 let table = normalize_object_name(&object_name(name)?);
                 // The select-list SRF source checks EXECUTE per call it runs.
                 let zip = table == crate::routine_srf_projection::ZIP_FUNCTION;
-                let builtin = text_search_catalog_function_columns(&table).is_some();
+                let builtin = text_search_catalog_function_columns(&table).is_some()
+                    || crate::routine_srf_projection::builtin_table_columns(&table).is_some();
                 if builtin
                     || zip
                     || resolve_routine_cached(self.db_ref(), RoutineKind::Function, &table)?
@@ -6483,7 +6538,10 @@ impl<'db> SqlEngine<'db> {
                                 crate::routine_srf_projection::zip_call(argument)
                             {
                                 let called = normalize_object_name(&object_name(&function.name)?);
-                                if !role_can_execute_routine(self.db_ref(), &role, &called)? {
+                                if crate::routine_srf_projection::builtin_table_columns(&called)
+                                    .is_none()
+                                    && !role_can_execute_routine(self.db_ref(), &role, &called)?
+                                {
                                     return Err(SqlError::BicDb(BicDbError::Authorization(
                                         format!("permission denied for function {called}"),
                                     )));
@@ -7746,20 +7804,8 @@ impl<'db> SqlEngine<'db> {
 
         if let Some(args) = args {
             if is_generate_series_table_function(&table) {
-                if *with_ordinality {
-                    return Err(SqlError::Unsupported(
-                        "generate_series WITH ORDINALITY is not supported".to_string(),
-                    ));
-                }
-                let source_columns = vec!["generate_series".to_string()];
-                let columns = table_alias_columns(
-                    &table,
-                    &alias_name,
-                    table_alias
-                        .map(|alias| alias.columns.as_slice())
-                        .unwrap_or(&[]),
-                    &source_columns,
-                )?;
+                let columns =
+                    generate_series_column_names(table_alias, &alias_name, *with_ordinality)?;
                 return Ok(Some(aliased_row_output_columns(&alias_name, &columns)));
             }
             if crate::foreign_data::is_options_to_table_function(&table) {

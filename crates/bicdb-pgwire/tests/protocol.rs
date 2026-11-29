@@ -1331,6 +1331,500 @@ fn current_catalog_keeps_name_oid_in_simple_and_prepared_protocols() {
 }
 
 #[test]
+fn startup_settings_remain_the_defaults_after_reset_and_discard() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = PgWireServer::open(directory.path(), PgWireConfig::default()).unwrap();
+    let serving = server.clone();
+    let task = thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let mut client = TcpStream::connect(address).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    send_startup_version_with_options(
+        &mut client,
+        196_608,
+        true,
+        &[
+            (
+                "options",
+                "-c application_name=earlier -c TimeZone=UTC -c statement_timeout=50 -c app.mode=initial -c search_path=pg_catalog",
+            ),
+            ("application_name", "Editor café"),
+            ("TimeZone", "America/New_York"),
+            ("DateStyle", "ISO, DMY"),
+            ("app.mode", "direct"),
+        ],
+    );
+    let parameters = read_startup_parameters_until_ready(&mut client);
+    let app = r"Editor caf\xc3\xa9";
+    assert_eq!(
+        parameters.get("application_name").map(String::as_str),
+        Some(app)
+    );
+    assert_eq!(
+        parameters.get("TimeZone").map(String::as_str),
+        Some("America/New_York")
+    );
+
+    assert_eq!(
+        parameters.get("DateStyle").map(String::as_str),
+        Some("ISO, DMY")
+    );
+    assert_eq!(
+        parameters.get("search_path").map(String::as_str),
+        Some("pg_catalog")
+    );
+
+    let query = |client: &mut TcpStream, sql: &str| {
+        send_query(client, sql);
+        read_query_rows(client)
+    };
+    let settings = "SELECT current_setting('application_name'), current_setting('TimeZone'), current_setting('statement_timeout'), current_setting('app.mode'), current_setting('search_path')";
+    let initial = vec![vec![
+        app,
+        "America/New_York",
+        "50ms",
+        "direct",
+        "pg_catalog",
+    ]];
+    assert_eq!(query(&mut client, settings), initial);
+
+    for reset in ["RESET ALL", "DISCARD ALL"] {
+        query(&mut client, "SET statement_timeout = 0");
+        query(&mut client, "SET TimeZone = 'UTC'");
+        query(&mut client, "SET DateStyle = 'ISO, MDY'");
+        query(&mut client, "SET search_path = public");
+        query(&mut client, "SET app.mode = 'changed'");
+        query(&mut client, "SET application_name = 'changed'");
+        assert_eq!(query(&mut client, "SELECT pg_sleep(0.25)"), vec![vec![""]]);
+        send_query(&mut client, reset);
+        let parameters = read_startup_parameters_until_ready(&mut client);
+        assert_eq!(
+            parameters.get("application_name").map(String::as_str),
+            Some(app)
+        );
+        assert_eq!(
+            parameters.get("TimeZone").map(String::as_str),
+            Some("America/New_York")
+        );
+        assert_eq!(
+            parameters.get("DateStyle").map(String::as_str),
+            Some("ISO, DMY")
+        );
+        assert_eq!(
+            parameters.get("search_path").map(String::as_str),
+            Some("pg_catalog")
+        );
+        assert_eq!(query(&mut client, settings), initial);
+        send_query(&mut client, "SELECT pg_sleep(0.25)");
+        assert!(read_error_response(&mut client).contains("C57014\0"));
+    }
+
+    query(&mut client, "SET app.mode = 'changed again'");
+    query(&mut client, "RESET app.mode");
+    assert_eq!(
+        query(&mut client, "SELECT current_setting('app.mode')"),
+        vec![vec!["direct"]]
+    );
+
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    server.request_shutdown();
+    task.join().unwrap().unwrap();
+}
+
+#[test]
+fn reset_restores_login_role_and_database_defaults_until_reconnection() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = PgWireServer::open(directory.path(), PgWireConfig::default()).unwrap();
+    let serving = server.clone();
+    let task = thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let connect = |user: &str, options: &[(&str, &str)]| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        send_startup_version_with_options_for_user(&mut stream, 196_608, user, true, options);
+        let parameters = read_startup_parameters_until_ready(&mut stream);
+        (stream, parameters)
+    };
+    let query = |stream: &mut TcpStream, sql: &str| {
+        send_query(stream, sql);
+        read_query_rows(stream)
+    };
+    let (mut admin, _) = connect("bicdb", &[]);
+    for sql in [
+        "CREATE ROLE defaults_user LOGIN",
+        "ALTER DATABASE bicdb SET app.database_key = 'db-old'",
+        "ALTER DATABASE bicdb SET app.layer = 'db'",
+        "ALTER ROLE defaults_user SET app.layer = 'role'",
+        "ALTER ROLE defaults_user SET application_name = 'Role name'",
+    ] {
+        assert!(query(&mut admin, sql).is_empty());
+    }
+
+    let (mut existing, parameters) = connect("defaults_user", &[]);
+    assert_eq!(
+        parameters.get("application_name").map(String::as_str),
+        Some("Role name")
+    );
+    let (mut override_client, parameters) = connect(
+        "defaults_user",
+        &[
+            ("options", "-c app.layer=client"),
+            ("application_name", "Client name"),
+        ],
+    );
+    assert_eq!(
+        parameters.get("application_name").map(String::as_str),
+        Some("Client name")
+    );
+    let inspect = "SELECT current_setting('app.database_key'), current_setting('app.layer'), current_setting('application_name')";
+    let original = vec![vec!["db-old", "role", "Role name"]];
+    let override_original = vec![vec!["db-old", "client", "Client name"]];
+    assert_eq!(query(&mut existing, inspect), original);
+    assert_eq!(query(&mut override_client, inspect), override_original);
+
+    query(
+        &mut admin,
+        "ALTER DATABASE bicdb SET app.database_key = 'db-new'",
+    );
+    query(
+        &mut admin,
+        "ALTER ROLE defaults_user SET app.layer = 'role-new'",
+    );
+    for (client, expected) in [
+        (&mut existing, original),
+        (&mut override_client, override_original),
+    ] {
+        for reset in [
+            "RESET app.database_key; RESET app.layer; RESET application_name",
+            "RESET ALL",
+            "DISCARD ALL",
+        ] {
+            query(client, "SET app.database_key = 'local'; SET app.layer = 'local'; SET application_name = 'Local name'");
+            query(client, reset);
+            assert_eq!(query(client, inspect), expected);
+        }
+    }
+
+    let (mut fresh, _) = connect("defaults_user", &[]);
+    assert_eq!(
+        query(&mut fresh, inspect),
+        vec![vec!["db-new", "role-new", "Role name"]]
+    );
+
+    for stream in [&mut admin, &mut existing, &mut override_client, &mut fresh] {
+        stream.write_all(b"X\0\0\0\x04").unwrap();
+    }
+    server.request_shutdown();
+    task.join().unwrap().unwrap();
+}
+
+#[test]
+fn database_role_settings_follow_the_database_selected_at_startup() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let cluster = PgWireCluster::open(directory.path(), "bicdb", PgWireConfig::default()).unwrap();
+    let server = cluster.default_server().unwrap();
+    let serving = server.clone();
+    let task = thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let connect = |user: &str, database: &str| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        send_startup_for_database(&mut stream, user, database);
+        read_until_ready(&mut stream);
+        stream
+    };
+    let query = |stream: &mut TcpStream, sql: &str| {
+        send_query(stream, sql);
+        read_query_rows(stream)
+    };
+    let mut admin = connect("bicdb", "bicdb");
+    for sql in [
+        "CREATE DATABASE scoped_default_db",
+        "CREATE ROLE scoped_default_user LOGIN",
+        "ALTER ROLE ALL SET app.shared_default = 'global'",
+        "ALTER ROLE ALL IN DATABASE scoped_default_db SET app.shared_default = 'database'",
+        "ALTER DATABASE scoped_default_db SET app.native_default = 'native'",
+        "ALTER ROLE scoped_default_user SET application_name = 'Global role'",
+        "ALTER ROLE scoped_default_user IN DATABASE scoped_default_db SET application_name = 'Database role'",
+    ] {
+        assert!(query(&mut admin, sql).is_empty());
+    }
+    let mut global = connect("scoped_default_user", "bicdb");
+    let mut scoped = connect("scoped_default_user", "scoped_default_db");
+    let current = "SELECT current_setting('application_name'), current_setting('app.shared_default'), coalesce(current_setting('app.native_default', true), 'absent')";
+    assert_eq!(
+        query(&mut global, current),
+        vec![vec!["Global role", "global", "absent"]]
+    );
+    assert_eq!(
+        query(&mut scoped, current),
+        vec![vec!["Database role", "database", "native"]]
+    );
+
+    query(
+        &mut admin,
+        "ALTER ROLE scoped_default_user IN DATABASE scoped_default_db RESET ALL",
+    );
+    query(&mut scoped, "SET application_name = 'Changed'");
+    query(&mut scoped, "DISCARD ALL");
+    assert_eq!(
+        query(&mut scoped, current),
+        vec![vec!["Database role", "database", "native"]]
+    );
+    query(
+        &mut global,
+        "ALTER ROLE CURRENT_USER SET application_name = 'Own role default'",
+    );
+    let mut fresh = connect("scoped_default_user", "scoped_default_db");
+    assert_eq!(
+        query(&mut fresh, current),
+        vec![vec!["Own role default", "database", "native"]]
+    );
+
+    query(&mut admin, "CREATE DATABASE newer_defaults_db");
+    let mut newer = connect("scoped_default_user", "newer_defaults_db");
+    assert_eq!(
+        query(&mut newer, current),
+        vec![vec!["Own role default", "global", "absent"]]
+    );
+    assert_eq!(
+        query(
+            &mut newer,
+            "SELECT unnest(setconfig) FROM pg_database JOIN pg_db_role_setting ON oid = setdatabase WHERE datname = 'scoped_default_db' AND setrole = 0 ORDER BY 1"
+        ),
+        vec![vec!["app.native_default=native"], vec!["app.shared_default=database"]]
+    );
+
+    for stream in [&mut admin, &mut global, &mut scoped, &mut fresh, &mut newer] {
+        stream.write_all(b"X\0\0\0\x04").unwrap();
+    }
+    server.request_shutdown();
+    task.join().unwrap().unwrap();
+}
+
+#[test]
+fn from_current_catalog_defaults_capture_values_in_the_origin_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let cluster = PgWireCluster::open(directory.path(), "bicdb", PgWireConfig::default()).unwrap();
+    let server = cluster.default_server().unwrap();
+    let serving = server.clone();
+    let task = thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let connect = |user: &str, database: &str| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        send_startup_for_database(&mut stream, user, database);
+        read_until_ready(&mut stream);
+        stream
+    };
+    let query = |stream: &mut TcpStream, sql: &str| {
+        send_query(stream, sql);
+        read_query_rows(stream)
+    };
+    let mut author = connect("bicdb", "bicdb");
+    for sql in [
+        "CREATE DATABASE from_current_db",
+        "CREATE ROLE from_current_reader LOGIN",
+        r"SET app.from_current = 'quote''; , slash\ path'",
+        "ALTER DATABASE from_current_db SET app.from_current FROM CURRENT",
+        r#"SET search_path = "Spaced Schema", public"#,
+        "ALTER ROLE from_current_reader IN DATABASE from_current_db SET search_path FROM CURRENT",
+    ] {
+        assert!(query(&mut author, sql).is_empty(), "{sql}");
+    }
+    let mut from_current_origin = connect("from_current_reader", "bicdb");
+    let mut from_current_peer = connect("from_current_reader", "from_current_db");
+    assert_eq!(
+        query(
+            &mut from_current_origin,
+            "SELECT coalesce(current_setting('app.from_current', true), 'absent')"
+        ),
+        [["absent"]],
+    );
+    assert_eq!(
+        query(&mut from_current_peer, "SELECT current_setting('app.from_current'), current_setting('search_path'), current_user"),
+        [[r"quote'; , slash\ path", r#""Spaced Schema", public"#, "from_current_reader"]],
+    );
+
+    assert!(query(&mut author, "BEGIN; SET LOCAL statement_timeout = 2000; ALTER ROLE from_current_reader SET statement_timeout FROM CURRENT; SAVEPOINT keep; SET LOCAL statement_timeout = 3000; ALTER ROLE from_current_reader SET statement_timeout FROM CURRENT; ROLLBACK TO SAVEPOINT keep; SET LOCAL statement_timeout = 4000").is_empty());
+    assert_eq!(
+        query(&mut from_current_peer, "SHOW statement_timeout"),
+        [["0"]],
+    );
+    assert!(query(&mut author, "COMMIT AND CHAIN").is_empty());
+    let mut fresh = connect("from_current_reader", "from_current_db");
+    assert_eq!(query(&mut fresh, "SHOW statement_timeout"), [["2s"]]);
+    assert_eq!(
+        query(
+            &mut fresh,
+            "SELECT setdatabase = 0, setrole = 0, unnest(setconfig)
+             FROM pg_db_role_setting
+             WHERE setdatabase IN (0, (SELECT oid FROM pg_database WHERE datname = 'from_current_db'))
+               AND setrole IN (0, 'from_current_reader'::regrole)
+             ORDER BY 3"
+        ),
+        [
+            ["f", "t", r"app.from_current=quote'; , slash\ path"],
+            ["f", "f", r#"search_path="Spaced Schema", public"#],
+            ["t", "f", "statement_timeout=2s"],
+        ]
+    );
+    assert!(query(&mut author, "ROLLBACK").is_empty());
+
+    for sql in [
+        "ALTER ROLE from_current_reader SET app.codex_never_set FROM CURRENT",
+        "ALTER DATABASE from_current_db SET app.codex_never_set FROM CURRENT",
+    ] {
+        send_query(&mut author, sql);
+        let (error, status) = read_error_response_with_status(&mut author);
+        assert!(error.contains("C42704\0"), "{error:?}");
+        assert_eq!(status, b'I');
+    }
+    send_query(
+        &mut author,
+        "ALTER DATABASE from_current_db SET TIME ZONE FROM CURRENT",
+    );
+    assert!(read_error_response(&mut author).contains("C42601\0"));
+
+    assert!(query(&mut fresh, "SET application_name = 'Self from peer'").is_empty());
+    assert!(query(
+        &mut fresh,
+        "ALTER ROLE CURRENT_USER SET application_name FROM CURRENT"
+    )
+    .is_empty());
+    let mut login_origin = connect("from_current_reader", "bicdb");
+    assert_eq!(
+        query(
+            &mut login_origin,
+            "SELECT current_setting('application_name'), current_user"
+        ),
+        [["Self from peer", "from_current_reader"]],
+    );
+    send_query(
+        &mut fresh,
+        "ALTER ROLE bicdb SET application_name FROM CURRENT",
+    );
+    assert!(read_error_response(&mut fresh).contains("C42501\0"));
+
+    for stream in [
+        &mut author,
+        &mut from_current_origin,
+        &mut from_current_peer,
+        &mut fresh,
+        &mut login_origin,
+    ] {
+        stream.write_all(b"X\0\0\0\x04").unwrap();
+    }
+    server.request_shutdown();
+    task.join().unwrap().unwrap();
+}
+
+#[test]
+fn role_defaults_are_visible_to_other_sessions_only_after_commit() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = PgWireServer::open(directory.path(), PgWireConfig::default()).unwrap();
+    let serving = server.clone();
+    let task = thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let connect = |user: &str| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        send_startup(&mut stream, user);
+        read_until_ready(&mut stream);
+        stream
+    };
+    let query = |stream: &mut TcpStream, sql: &str| {
+        send_query(stream, sql);
+        read_query_rows(stream)
+    };
+    let login = |expected: &str| {
+        let mut stream = connect("setting_mvcc_user");
+        assert_eq!(
+            query(&mut stream, "SELECT current_setting('app.role_mvcc')"),
+            vec![vec![expected]]
+        );
+        stream.write_all(b"X\0\0\0\x04").unwrap();
+    };
+    let mut author = connect("bicdb");
+    let mut observer = connect("bicdb");
+    let catalog = "SELECT unnest(setconfig) FROM pg_db_role_setting WHERE setrole = 'setting_mvcc_user'::regrole AND setdatabase = 0";
+    query(&mut author, "CREATE ROLE setting_mvcc_user LOGIN");
+    query(
+        &mut author,
+        "ALTER ROLE setting_mvcc_user SET app.role_mvcc = 'initial'",
+    );
+    query(
+        &mut author,
+        "BEGIN; ALTER ROLE setting_mvcc_user SET app.role_mvcc = 'working'",
+    );
+    assert_eq!(
+        query(&mut author, catalog),
+        vec![vec!["app.role_mvcc=working"]]
+    );
+    assert_eq!(
+        query(&mut observer, catalog),
+        vec![vec!["app.role_mvcc=initial"]]
+    );
+    login("initial");
+
+    query(
+        &mut author,
+        "SAVEPOINT cfg; ALTER ROLE setting_mvcc_user SET app.role_mvcc = 'nested'",
+    );
+    assert_eq!(
+        query(&mut author, catalog),
+        vec![vec!["app.role_mvcc=nested"]]
+    );
+    query(&mut author, "ROLLBACK TO SAVEPOINT cfg");
+    assert_eq!(
+        query(&mut author, catalog),
+        vec![vec!["app.role_mvcc=working"]]
+    );
+    query(&mut author, "ROLLBACK");
+    login("initial");
+
+    query(
+        &mut author,
+        "BEGIN; ALTER ROLE setting_mvcc_user SET app.role_mvcc = 'committed'; COMMIT",
+    );
+    assert_eq!(
+        query(&mut observer, catalog),
+        vec![vec!["app.role_mvcc=committed"]]
+    );
+    login("committed");
+
+    query(&mut author, "BEGIN; ALTER ROLE setting_mvcc_user SET app.role_mvcc = 'drop'; DROP ROLE setting_mvcc_user; COMMIT");
+    assert_eq!(
+        query(
+            &mut observer,
+            "SELECT count(*) FROM pg_roles WHERE rolname = 'setting_mvcc_user'"
+        ),
+        vec![vec!["0"]]
+    );
+
+    for stream in [&mut author, &mut observer] {
+        stream.write_all(b"X\0\0\0\x04").unwrap();
+    }
+    server.request_shutdown();
+    task.join().unwrap().unwrap();
+}
+
+#[test]
 fn timezone_status_tracks_session_and_transaction_changes_before_rows() {
     for profile in ["postgres", "oracle-preview-v1"] {
         let dir = tempfile::tempdir().unwrap();
@@ -8440,6 +8934,91 @@ fn extended_query_binary_parameters_and_results_cover_structured_types() {
 }
 
 #[test]
+fn binary_bind_and_copy_floats_preserve_bits_at_low_display_precision() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let path = dir.path().to_path_buf();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        bicdb_pgwire::handle_client(stream, path).unwrap();
+    });
+    let mut client = TcpStream::connect(address).unwrap();
+    startup(&mut client);
+    read_until_ready(&mut client);
+    send_query(&mut client, "SET extra_float_digits = -15");
+    assert!(read_query_rows(&mut client).is_empty());
+
+    let float8 = 1.234_567_890_123_456_7_f64.to_be_bytes().to_vec();
+    let float4 = 1.234567_8_f32.to_be_bytes().to_vec();
+    let zero8 = (-0.0_f64).to_be_bytes().to_vec();
+    let zero4 = (-0.0_f32).to_be_bytes().to_vec();
+    let array = binary_array_payload(701, &[Some(&float8), Some(&zero8), None]);
+    let expected = vec![float8, float4, zero8, zero4, array];
+    let oids = [701, 700, 701, 700, 1022];
+    let parameters = expected
+        .iter()
+        .map(|bytes| (1, bytes.clone()))
+        .collect::<Vec<_>>();
+
+    send_parse(
+        &mut client,
+        "exact_floats",
+        "SELECT $1::float8, $2::float4, $3::float8, $4::float4, $5::float8[]",
+        &oids,
+    );
+    send_bind_binary(&mut client, "", "exact_floats", &parameters, &[1]);
+    send_describe_portal(&mut client, "");
+    send_execute(&mut client, "");
+    send_sync(&mut client);
+    let (actual_oids, formats, rows, status) = read_binary_query_result_with_oids(&mut client);
+    assert_eq!(status, b'I');
+    assert_eq!(actual_oids, oids);
+    assert_eq!(formats, vec![1; oids.len()]);
+    assert_eq!(rows, vec![expected.clone()]);
+
+    send_query(
+        &mut client,
+        "CREATE TABLE float_input (f double precision, z double precision)",
+    );
+    assert!(read_query_rows(&mut client).is_empty());
+    send_query(&mut client, "COPY float_input FROM STDIN BINARY");
+    let (tag, payload) = read_message(&mut client);
+    assert_eq!(tag, b'G', "{payload:?}");
+    let mut copy = b"PGCOPY\n\xff\r\n\0".to_vec();
+    copy.extend_from_slice(&[0; 8]);
+    put_i16(&mut copy, 2);
+    for bytes in [&expected[0], &expected[2]] {
+        put_i32(&mut copy, bytes.len() as i32);
+        copy.extend_from_slice(bytes);
+    }
+    put_i16(&mut copy, -1);
+    send_message(&mut client, b'd', &copy);
+    send_message(&mut client, b'c', &[]);
+    assert!(read_query_rows(&mut client).is_empty());
+    send_parse(
+        &mut client,
+        "copy_bits",
+        "SELECT f, z FROM float_input",
+        &[],
+    );
+    send_bind_binary(&mut client, "", "copy_bits", &[], &[1]);
+    send_describe_portal(&mut client, "");
+    send_execute(&mut client, "");
+    send_sync(&mut client);
+    let (actual_oids, formats, rows, status) = read_binary_query_result_with_oids(&mut client);
+    assert_eq!(status, b'I');
+    assert_eq!(actual_oids, [701, 701]);
+    assert_eq!(formats, [1, 1]);
+    assert_eq!(rows, vec![vec![expected[0].clone(), expected[2].clone()]]);
+
+    send_query(&mut client, "SELECT 1.2345678901234567::float8");
+    assert_eq!(read_query_rows(&mut client), vec![vec!["1".to_string()]]);
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn extended_query_binary_array_matrix_covers_every_registered_scalar_codec() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -14463,6 +15042,522 @@ fn listen_notify_delivers_across_connections() {
     notifier_conn.write_all(b"X\0\0\0\x04").unwrap();
     server.request_shutdown();
     server_thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn listen_unlisten_and_delivery_follow_transaction_boundaries() {
+    fn result(stream: &mut TcpStream) -> (u8, usize, Vec<(String, String)>) {
+        let mut errors = 0;
+        let mut notifications = Vec::new();
+        loop {
+            let (tag, payload) = read_message(stream);
+            match tag {
+                b'E' => errors += 1,
+                b'A' => {
+                    let fields = payload[4..].split(|byte| *byte == 0).collect::<Vec<_>>();
+                    assert_eq!(fields.len(), 3);
+                    notifications.push((
+                        String::from_utf8(fields[0].to_vec()).unwrap(),
+                        String::from_utf8(fields[1].to_vec()).unwrap(),
+                    ));
+                }
+                b'Z' => return (payload[0], errors, notifications),
+                _ => {}
+            }
+        }
+    }
+
+    fn query(stream: &mut TcpStream, sql: &str) -> (u8, usize, Vec<(String, String)>) {
+        send_query(stream, sql);
+        result(stream)
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = PgWireServer::open(directory.path(), PgWireConfig::default()).unwrap();
+    let serving = server.clone();
+    let task = thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let connect = || {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        startup(&mut stream);
+        read_until_ready(&mut stream);
+        stream
+    };
+    let mut a = connect();
+    let mut b = connect();
+    let idle = (b'I', 0, Vec::new());
+    let busy = (b'T', 0, Vec::new());
+    let event =
+        |channel: &str, payload: &str| (b'I', 0, vec![(channel.to_string(), payload.to_string())]);
+
+    assert_eq!(query(&mut a, "BEGIN; LISTEN public_events"), busy);
+    assert_eq!(
+        query(&mut b, "NOTIFY public_events, 'before registration'"),
+        idle
+    );
+    assert_eq!(query(&mut a, "COMMIT"), idle);
+
+    assert_eq!(query(&mut a, "BEGIN"), busy);
+    assert_eq!(query(&mut b, "NOTIFY public_events, 'busy listener'"), idle);
+    assert_eq!(query(&mut a, "SELECT 1"), busy);
+    assert_eq!(
+        query(&mut a, "COMMIT"),
+        event("public_events", "busy listener")
+    );
+
+    assert_eq!(query(&mut a, "BEGIN; UNLISTEN public_events"), busy);
+    assert_eq!(
+        query(&mut b, "NOTIFY public_events, 'rollback removal'"),
+        idle
+    );
+    assert_eq!(query(&mut a, "SELECT 1"), busy);
+    assert_eq!(
+        query(&mut a, "ROLLBACK"),
+        event("public_events", "rollback removal")
+    );
+
+    assert_eq!(
+        query(&mut a, "BEGIN; SAVEPOINT s; UNLISTEN *; LISTEN rolled_back; NOTIFY public_events, 'rolled back'; ROLLBACK TO s; COMMIT"),
+        idle,
+    );
+    assert_eq!(
+        query(
+            &mut b,
+            "NOTIFY rolled_back; NOTIFY public_events, 'still listening'"
+        ),
+        idle
+    );
+    assert_eq!(
+        query(&mut a, "SELECT 1"),
+        event("public_events", "still listening")
+    );
+
+    assert_eq!(
+        query(&mut a, "NOTIFY self_events, 'own'; LISTEN self_events"),
+        event("self_events", "own"),
+    );
+    assert_eq!(
+        query(
+            &mut a,
+            "NOTIFY self_events, 'excluded'; UNLISTEN self_events"
+        ),
+        idle
+    );
+
+    assert_eq!(query(&mut a, "BEGIN; UNLISTEN public_events"), busy);
+    assert_eq!(
+        query(&mut b, "NOTIFY public_events, 'removal committed'"),
+        idle
+    );
+    assert_eq!(query(&mut a, "COMMIT"), idle);
+
+    assert_eq!(
+        query(&mut a, "LISTEN rejected; SELECT 1 / 0"),
+        (b'I', 1, Vec::new())
+    );
+    assert_eq!(query(&mut b, "NOTIFY rejected, 'failed batch'"), idle);
+    assert_eq!(query(&mut a, "SELECT 1"), idle);
+
+    assert_eq!(query(&mut a, "BEGIN"), busy);
+    send_parse(&mut a, "register_listener", "LISTEN extended_events", &[]);
+    send_bind(&mut a, "", "register_listener", &[]);
+    send_execute(&mut a, "");
+    a.write_all(b"S\0\0\0\x04").unwrap();
+    assert_eq!(result(&mut a), busy);
+    assert_eq!(
+        query(&mut b, "NOTIFY extended_events, 'uncommitted portal'"),
+        idle
+    );
+    assert_eq!(query(&mut a, "COMMIT"), idle);
+    assert_eq!(
+        query(&mut b, "NOTIFY extended_events, 'committed portal'"),
+        idle
+    );
+    assert_eq!(
+        query(&mut a, "SELECT 1"),
+        event("extended_events", "committed portal")
+    );
+
+    assert_eq!(
+        query(
+            &mut a,
+            "BEGIN; LISTEN not_preparable; PREPARE TRANSACTION 'subscription_can_not_prepare'"
+        ),
+        (b'I', 1, Vec::new()),
+    );
+    assert_eq!(
+        query(&mut b, "NOTIFY not_preparable, 'rolled back prepare'"),
+        idle
+    );
+    assert_eq!(query(&mut a, "SELECT 1"), idle);
+
+    a.write_all(b"X\0\0\0\x04").unwrap();
+    b.write_all(b"X\0\0\0\x04").unwrap();
+    server.request_shutdown();
+    task.join().unwrap().unwrap();
+}
+
+#[test]
+fn discard_all_resets_connection_listeners_and_session_advisory_locks() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = PgWireServer::open(directory.path(), PgWireConfig::default()).unwrap();
+    let serving = server.clone();
+    let task = thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let connect = || {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        startup(&mut stream);
+        read_until_ready(&mut stream);
+        stream
+    };
+    let mut owner = connect();
+    let mut other = connect();
+    let listeners = "SELECT * FROM pg_listening_channels()";
+    let try_lock = "SELECT pg_try_advisory_lock(9317::bigint)";
+
+    let query = |stream: &mut TcpStream, sql: &str| {
+        send_query(stream, sql);
+        read_query_rows(stream)
+    };
+
+    query(&mut owner, "LISTEN discard_probe");
+    query(&mut owner, "SELECT pg_advisory_lock(9317::bigint)");
+    query(&mut owner, "PREPARE before_discard AS SELECT 1");
+    query(&mut owner, "RESET ALL");
+    assert_eq!(query(&mut owner, listeners), vec![vec!["discard_probe"]]);
+    assert_eq!(query(&mut other, try_lock), vec![vec!["f"]]);
+
+    query(&mut owner, "BEGIN");
+    send_query(&mut owner, "DISCARD ALL");
+    let (error, status) = read_error_response_with_status(&mut owner);
+    assert!(error.contains("C25001\0"), "{error:?}");
+    assert_eq!(status, b'E');
+    query(&mut owner, "ROLLBACK");
+    send_query(&mut owner, "SELECT 1; DISCARD ALL");
+    let (error, status) = read_error_response_with_status(&mut owner);
+    assert!(error.contains("C25001\0"), "{error:?}");
+    assert_eq!(status, b'I');
+    assert_eq!(query(&mut owner, listeners), vec![vec!["discard_probe"]]);
+    assert_eq!(query(&mut other, try_lock), vec![vec!["f"]]);
+
+    query(&mut owner, "DISCARD /* reset pooled session */ ALL");
+    assert!(query(&mut owner, listeners).is_empty());
+    assert_eq!(query(&mut other, try_lock), vec![vec!["t"]]);
+    assert_eq!(
+        query(&mut other, "SELECT pg_advisory_unlock(9317::bigint)"),
+        vec![vec!["t"]]
+    );
+    send_query(&mut owner, "EXECUTE before_discard");
+    assert!(read_error_response(&mut owner).contains("C26000\0"));
+
+    query(&mut owner, "LISTEN discard_probe");
+    query(&mut owner, "SELECT pg_advisory_lock(9317::bigint)");
+    send_parse(&mut owner, "discard_session", "DISCARD ALL", &[]);
+    send_bind(&mut owner, "", "discard_session", &[]);
+    send_execute(&mut owner, "");
+    owner.write_all(b"S\0\0\0\x04").unwrap();
+    let (tags, status) = read_tags_until_ready(&mut owner);
+    assert!(!tags.contains(&b'E'), "{tags:?}");
+    assert!(tags.contains(&b'C'), "{tags:?}");
+    assert_eq!(status, b'I');
+    assert!(query(&mut owner, listeners).is_empty());
+    assert_eq!(query(&mut other, try_lock), vec![vec!["t"]]);
+
+    owner.write_all(b"X\0\0\0\x04").unwrap();
+    other.write_all(b"X\0\0\0\x04").unwrap();
+    server.request_shutdown();
+    task.join().unwrap().unwrap();
+}
+
+#[test]
+fn listening_channels_are_local_ordered_and_typed() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = PgWireServer::open(dir.path(), PgWireConfig::default()).unwrap();
+    let server_for_thread = server.clone();
+    let server_thread =
+        thread::spawn(move || bicdb_pgwire::serve_existing_listener(server_for_thread, listener));
+
+    let mut owner = TcpStream::connect(address).unwrap();
+    startup(&mut owner);
+    read_until_ready(&mut owner);
+    let mut other = TcpStream::connect(address).unwrap();
+    startup(&mut other);
+    read_until_ready(&mut other);
+    for sql in ["LISTEN ordered_z", "LISTEN ordered_a", "LISTEN ordered_z"] {
+        send_query(&mut owner, sql);
+        read_tags_until_ready(&mut owner);
+    }
+    send_query(&mut owner, "SELECT pg_listening_channels()");
+    let (rows, oids) = read_query_rows_and_oids(&mut owner);
+    assert_eq!(rows, vec![vec!["ordered_z"], vec!["ordered_a"]]);
+    assert_eq!(oids, vec![25]);
+    send_query(
+        &mut owner,
+        "SELECT channel, position FROM pg_catalog.pg_listening_channels() WITH ORDINALITY AS l(channel,position)",
+    );
+    let (rows, oids) = read_query_rows_and_oids(&mut owner);
+    assert_eq!(rows, vec![vec!["ordered_z", "1"], vec!["ordered_a", "2"]]);
+    assert_eq!(oids, vec![25, 20]);
+    send_query(&mut other, "SELECT * FROM pg_listening_channels()");
+    let (rows, oids) = read_query_rows_and_oids(&mut other);
+    assert!(rows.is_empty());
+    assert_eq!(oids, vec![25]);
+    send_query(
+        &mut owner,
+        "SELECT oid::bigint, proretset, prorettype::regtype::text FROM pg_proc WHERE oid='pg_listening_channels()'::regprocedure",
+    );
+    assert_eq!(read_query_rows(&mut owner), vec![vec!["3035", "t", "text"]]);
+
+    for sql in ["UNLISTEN ordered_z", "LISTEN ordered_z"] {
+        send_query(&mut owner, sql);
+        read_tags_until_ready(&mut owner);
+    }
+    send_query(&mut owner, "SELECT pg_listening_channels()");
+    assert_eq!(
+        read_query_rows(&mut owner),
+        vec![vec!["ordered_a"], vec!["ordered_z"]]
+    );
+
+    owner.write_all(b"X\0\0\0\x04").unwrap();
+    other.write_all(b"X\0\0\0\x04").unwrap();
+    server.request_shutdown();
+    server_thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn escapes_and_identifier_tokens_round_trip_through_notifications() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = PgWireServer::open(dir.path(), PgWireConfig::default()).unwrap();
+    let server_for_thread = server.clone();
+    let server_thread =
+        thread::spawn(move || bicdb_pgwire::serve_existing_listener(server_for_thread, listener));
+
+    let mut receiving = TcpStream::connect(address).unwrap();
+    startup(&mut receiving);
+    read_until_ready(&mut receiving);
+    receiving
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut sending = TcpStream::connect(address).unwrap();
+    startup(&mut sending);
+    read_until_ready(&mut sending);
+    for (listen, notify, channel, payload) in [
+        (
+            "LISTEN MiXeD",
+            r"NOTIFY mixed, E'line\nnext'",
+            "mixed",
+            "line\nnext",
+        ),
+        (
+            r#"LISTEN"comma, and "" quote""#,
+            r#"NOTIFY "comma, and "" quote", $body$'quoted', data$body$"#,
+            "comma, and \" quote",
+            "'quoted', data",
+        ),
+        (
+            r#"LISTEN U&"c!03BB" UESCAPE '!'"#,
+            r#"NOTIFY U&"c!03BB" UESCAPE '!', U&'snow!2603' UESCAPE '!'"#,
+            "cλ",
+            "snow☃",
+        ),
+    ] {
+        send_query(&mut receiving, listen);
+        assert!(read_tags_until_ready(&mut receiving).0.contains(&b'C'));
+        send_query(&mut sending, notify);
+        assert!(read_tags_until_ready(&mut sending).0.contains(&b'C'));
+        assert_eq!(
+            read_notification(&mut receiving),
+            (channel.into(), payload.into())
+        );
+    }
+    let long_channel = format!("{}éz", "a".repeat(62));
+    send_query(&mut receiving, &format!("LISTEN \"{long_channel}\""));
+    assert!(read_tags_until_ready(&mut receiving).0.contains(&b'N'));
+    send_query(
+        &mut sending,
+        &format!("NOTIFY {}, 'truncated'", "a".repeat(62)),
+    );
+    assert!(read_tags_until_ready(&mut sending).0.contains(&b'C'));
+    assert_eq!(
+        read_notification(&mut receiving),
+        ("a".repeat(62), "truncated".into())
+    );
+
+    send_query(&mut sending, "LISTEN select");
+    assert!(read_error_response(&mut sending).contains("C42601"));
+    send_query(
+        &mut sending,
+        &format!("NOTIFY mixed, '{}'", "é".repeat(4000)),
+    );
+    assert!(read_error_response(&mut sending).contains("C22023"));
+
+    receiving.write_all(b"X\0\0\0\x04").unwrap();
+    sending.write_all(b"X\0\0\0\x04").unwrap();
+    server.request_shutdown();
+    server_thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn trigger_notifications_follow_statement_and_commit_outcomes() {
+    fn read_events(stream: &mut TcpStream) -> (u8, Vec<String>, Vec<String>) {
+        let mut errors = Vec::new();
+        let mut events = Vec::new();
+        loop {
+            let (tag, payload) = read_message(stream);
+            match tag {
+                b'E' => errors.push(String::from_utf8(payload).unwrap()),
+                b'A' => {
+                    let mut fields = payload[4..].split(|byte| *byte == 0);
+                    assert_eq!(fields.next(), Some(b"post_commit_probe".as_slice()));
+                    events.push(String::from_utf8(fields.next().unwrap().to_vec()).unwrap());
+                }
+                b'Z' => return (payload[0], errors, events),
+                _ => {}
+            }
+        }
+    }
+
+    fn check(stream: &mut TcpStream, sql: &str, status: u8, events: &[&str]) {
+        send_query(stream, sql);
+        let (actual_status, errors, actual_events) = read_events(stream);
+        assert!(errors.is_empty(), "{sql}: {errors:?}");
+        assert_eq!(actual_status, status, "{sql}");
+        assert_eq!(actual_events.as_slice(), events, "{sql}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = PgWireServer::open(dir.path(), PgWireConfig::default()).unwrap();
+    let serving = server.clone();
+    let worker = thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let mut client = TcpStream::connect(address).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    startup(&mut client);
+    read_until_ready(&mut client);
+    check(
+        &mut client,
+        "CREATE TABLE notification_rows (id int PRIMARY KEY);
+         CREATE FUNCTION notification_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.id = 3 THEN
+                 BEGIN
+                     PERFORM pg_notify('post_commit_probe', 'discarded subtransaction');
+                     RAISE EXCEPTION 'caught';
+                 EXCEPTION WHEN raise_exception THEN NULL;
+                 END;
+             END IF;
+             PERFORM pg_notify('post_commit_probe', NEW.id::text);
+             IF NEW.id = 5 THEN RAISE EXCEPTION 'deferred trigger refused'; END IF;
+             RETURN NEW;
+         END $$;
+         CREATE CONSTRAINT TRIGGER notification_deferred
+         AFTER INSERT ON notification_rows DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW EXECUTE FUNCTION notification_at_commit();
+         CREATE FUNCTION notification_on_copy_row() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.id = 6 THEN PERFORM pg_notify('post_commit_probe', 'copy immediate'); END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER notification_immediate AFTER INSERT ON notification_rows
+         FOR EACH ROW EXECUTE FUNCTION notification_on_copy_row();
+         LISTEN post_commit_probe",
+        b'I',
+        &[],
+    );
+
+    check(
+        &mut client,
+        "SELECT pg_notify('post_commit_probe', 'write-free')",
+        b'I',
+        &["write-free"],
+    );
+    check(
+        &mut client,
+        "INSERT INTO notification_rows VALUES (1)",
+        b'I',
+        &["1"],
+    );
+    check(
+        &mut client,
+        "BEGIN; INSERT INTO notification_rows VALUES (2); SAVEPOINT s;
+         INSERT INTO notification_rows VALUES (3); ROLLBACK TO s",
+        b'T',
+        &[],
+    );
+    check(&mut client, "COMMIT", b'I', &["2"]);
+    check(
+        &mut client,
+        "BEGIN; INSERT INTO notification_rows VALUES (3); ROLLBACK",
+        b'I',
+        &[],
+    );
+    check(
+        &mut client,
+        "INSERT INTO notification_rows VALUES (3)",
+        b'I',
+        &["3"],
+    );
+
+    check(
+        &mut client,
+        "BEGIN; INSERT INTO notification_rows VALUES (4)",
+        b'T',
+        &[],
+    );
+    send_query(
+        &mut client,
+        "PREPARE TRANSACTION 'notify_from_deferred_trigger'",
+    );
+    let (status, errors, events) = read_events(&mut client);
+    assert_eq!(status, b'I');
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("C0A000"), "{errors:?}");
+    assert!(
+        errors[0].contains("has executed LISTEN, UNLISTEN, or NOTIFY"),
+        "{errors:?}"
+    );
+    assert!(events.is_empty());
+    send_query(
+        &mut client,
+        "SELECT count(*) FROM notification_rows WHERE id = 4",
+    );
+    assert_eq!(read_query_rows(&mut client), vec![vec!["0".to_string()]]);
+
+    check(&mut client, "BEGIN; NOTIFY post_commit_probe, 'also rolled back'; INSERT INTO notification_rows VALUES (5)", b'T', &[]);
+    send_query(&mut client, "COMMIT");
+    let (status, errors, events) = read_events(&mut client);
+    assert_eq!(status, b'I');
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("deferred trigger refused"), "{errors:?}");
+    assert!(events.is_empty());
+
+    send_query(&mut client, "COPY notification_rows FROM STDIN");
+    assert_eq!(read_message(&mut client).0, b'G');
+    send_message(&mut client, b'd', b"6\n");
+    send_message(&mut client, b'c', &[]);
+    let (status, errors, events) = read_events(&mut client);
+    assert_eq!(status, b'I');
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(events, vec!["copy immediate".to_string(), "6".to_string()]);
+
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    server.request_shutdown();
+    worker.join().unwrap().unwrap();
 }
 
 /// NOTIFY and pg_notify() inside a transaction block are delivered when it

@@ -3837,6 +3837,12 @@ pub(crate) const PG_BUILTIN_PROC_ROWS: &[(i64, &str, i64, i64)] = &[
     (1002, "version", 25, 0),
     (1023, "bicdb_version", 25, 0),
     (1003, "now", 1184, 0),
+    (3035, crate::runtime::LISTENING_CHANNELS, 25, 0),
+    (1686, crate::pg_keywords::NAME, 2249, 0),
+    (6221, "date_add", 1184, 2),
+    (6222, "date_add", 1184, 3),
+    (6223, "date_subtract", 1184, 2),
+    (6273, "date_subtract", 1184, 3),
     (1598, "random", 701, 0),
     (1599, "setseed", 2278, 1),
     (6212, "random_normal", 701, 2),
@@ -4021,6 +4027,61 @@ fn pg_proc_rows_uncached(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> 
                 row.insert("proisstrict".into(), SqlValue::Bool(true));
                 row.insert("provolatile".into(), SqlValue::String("v".into()));
                 row.insert("proparallel".into(), SqlValue::String("u".into()));
+            }
+            if oid == 1686 {
+                row.insert("prolang".into(), SqlValue::Int(12));
+                row.insert("procost".into(), SqlValue::Float(10.0));
+                row.insert("prorows".into(), SqlValue::Float(500.0));
+                row.insert("proisstrict".into(), SqlValue::Bool(true));
+                row.insert("proretset".into(), SqlValue::Bool(true));
+                let names = crate::pg_keywords::COLUMNS
+                    .iter()
+                    .map(|(column, _)| *column)
+                    .collect::<Vec<_>>();
+                let types = crate::pg_keywords::COLUMNS
+                    .iter()
+                    .map(|(_, kind)| pg_type_oid_by_name(kind).expect("registered keyword column"))
+                    .collect::<Vec<_>>();
+                row.insert(
+                    "proargnames".into(),
+                    SqlValue::json(serde_json::json!(names)),
+                );
+                row.insert(
+                    "proallargtypes".into(),
+                    SqlValue::json(serde_json::json!(types)),
+                );
+                row.insert(
+                    "proargmodes".into(),
+                    SqlValue::json(serde_json::json!(vec!["o"; names.len()])),
+                );
+            }
+            if matches!(oid, 6221 | 6222 | 6223 | 6273) {
+                row.insert("prolang".into(), SqlValue::Int(12));
+                row.insert("proisstrict".into(), SqlValue::Bool(true));
+                let source = match oid {
+                    6221 => "timestamptz_pl_interval",
+                    6222 => "timestamptz_pl_interval_at_zone",
+                    6223 => "timestamptz_mi_interval",
+                    6273 => "timestamptz_mi_interval_at_zone",
+                    _ => unreachable!("timestamp calendar procedure"),
+                };
+                row.insert("prosrc".into(), SqlValue::String(source.into()));
+                if nargs == 3 {
+                    row.insert(
+                        "proargtypes".into(),
+                        SqlValue::String("1184 1186 25".into()),
+                    );
+                    row.insert("provolatile".into(), SqlValue::String("i".into()));
+                } else {
+                    row.insert("proargtypes".into(), SqlValue::String("1184 1186".into()));
+                }
+            }
+            if oid == 3035 {
+                row.insert("prolang".into(), SqlValue::Int(12));
+                row.insert("prorows".into(), SqlValue::Float(10.0));
+                row.insert("proisstrict".into(), SqlValue::Bool(true));
+                row.insert("proretset".into(), SqlValue::Bool(true));
+                row.insert("proparallel".into(), SqlValue::String("r".into()));
             }
             if oid == 2272 {
                 row.insert("proargtypes".into(), SqlValue::String("25 25".into()));
@@ -5144,8 +5205,61 @@ pub(crate) fn pg_settings_row(
     ])
 }
 
-pub(crate) fn pg_roles_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
-    Ok(list_roles(db)?
+fn pg_setting_array(settings: &BTreeMap<String, String>) -> SqlValue {
+    if settings.is_empty() {
+        return SqlValue::Null;
+    }
+    let entries = settings
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>();
+    sql_string_array_value(&entries)
+}
+
+pub(crate) fn pg_db_role_setting_rows(
+    db: &BicDb,
+    tx: Option<&Transaction>,
+) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    let databases = list_catalog_databases(db, tx)?;
+    let roles = list_catalog_roles(db, tx)?;
+    let row = |database, role, settings: &BTreeMap<String, String>| {
+        virtual_row([
+            ("setdatabase", SqlValue::Int(database)),
+            ("setrole", SqlValue::Int(role)),
+            ("setconfig", pg_setting_array(settings)),
+        ])
+    };
+    let mut rows = Vec::new();
+    for role in &roles {
+        if role.name == BOOTSTRAP_ROLE_NAME && !role.global_settings.is_empty() {
+            rows.push(row(0, 0, &role.global_settings));
+        }
+        if !role.settings.is_empty() {
+            rows.push(row(0, role_oid(&role.name), &role.settings));
+        }
+    }
+    // Use the same database identities as pg_database for catalog joins.
+    for (index, database) in databases.into_iter().enumerate() {
+        let oid = 1 + index as i64;
+        if !database.settings.is_empty() {
+            rows.push(row(oid, 0, &database.settings));
+        }
+        for role in &roles {
+            if let Some(settings) = role.database_settings.get(&database.name) {
+                if !settings.is_empty() {
+                    rows.push(row(oid, role_oid(&role.name), settings));
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
+
+pub(crate) fn pg_roles_rows(
+    db: &BicDb,
+    tx: Option<&Transaction>,
+) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    Ok(list_catalog_roles(db, tx)?
         .into_iter()
         .map(|role| {
             // Authorization treats the bootstrap administrator as superuser
@@ -5170,7 +5284,7 @@ pub(crate) fn pg_roles_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>
                         .map(SqlValue::String)
                         .unwrap_or(SqlValue::Null),
                 ),
-                ("rolconfig", SqlValue::Null),
+                ("rolconfig", pg_setting_array(&role.settings)),
             ])
         })
         .chain(std::iter::once(pg_database_owner_role_row()))
@@ -5197,8 +5311,11 @@ fn pg_database_owner_role_row() -> BTreeMap<String, SqlValue> {
     ])
 }
 
-pub(crate) fn pg_user_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
-    Ok(list_roles(db)?
+pub(crate) fn pg_user_rows(
+    db: &BicDb,
+    tx: Option<&Transaction>,
+) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    Ok(list_catalog_roles(db, tx)?
         .into_iter()
         .filter(|role| role.can_login)
         .map(|role| {
@@ -5217,7 +5334,7 @@ pub(crate) fn pg_user_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>
                         .map(SqlValue::String)
                         .unwrap_or(SqlValue::Null),
                 ),
-                ("useconfig", SqlValue::Null),
+                ("useconfig", pg_setting_array(&role.settings)),
             ])
         })
         .collect())

@@ -428,7 +428,15 @@ pub(crate) fn raw_routine_language(sql: &str) -> Result<Option<Ident>> {
     };
     Parser::new(&PostgreSqlDialect {})
         .try_with_sql(&sql[language_idx + "LANGUAGE".len()..])
-        .and_then(|mut parser| parser.parse_identifier())
+        .and_then(|mut parser| match parser.peek_token().token {
+            // Like an ordinary quoted language string, these spellings keep
+            // the decoded value's case. Only unquoted words fold later.
+            Token::EscapedStringLiteral(value) | Token::UnicodeStringLiteral(value) => {
+                Ok(Ident::with_quote('\'', value))
+            }
+            Token::DollarQuotedString(literal) => Ok(Ident::with_quote('\'', literal.value)),
+            _ => parser.parse_identifier(),
+        })
         .map(Some)
         .map_err(|error| SqlError::InvalidSql(error.to_string()))
 }
@@ -3473,8 +3481,17 @@ pub(crate) fn array_projection_field(index_name: &str) -> String {
     format!("$bicdb_array_{index_name}")
 }
 
+// Projections using the original prefix may contain coordinates rounded
+// before the scalar reached storage. Only this prefix can supply candidates
+// for predicates that read canonical coordinates.
+pub(crate) const EXACT_GEOMETRIC_PROJECTION_PREFIX: &str = "$bicdb_geometric-v2_";
+
 pub(crate) fn geometric_projection_field(index_name: &str, position: usize) -> String {
-    format!("$bicdb_geometric_{index_name}_{position}")
+    format!("{EXACT_GEOMETRIC_PROJECTION_PREFIX}{index_name}_{position}")
+}
+
+pub(crate) fn is_geometric_projection_field(name: &str) -> bool {
+    name.starts_with("$bicdb_geometric_") || name.starts_with(EXACT_GEOMETRIC_PROJECTION_PREFIX)
 }
 
 pub(crate) fn geometric_internal_index_name(index_name: &str, position: usize) -> String {
@@ -3905,10 +3922,11 @@ pub(crate) fn estimate_generate_series_rows(args: &TableFunctionArgs) -> Result<
         .iter()
         .map(|arg| projected_expr_pg_type(arg, None))
         .collect::<Vec<_>>();
+    validate_zoned_generate_series_types(&types)?;
     match GenerateSeriesKind::resolve(&types, values.first().unwrap_or(&SqlValue::Null)) {
         GenerateSeriesKind::Numeric => Ok(NumericSeries::new(&values)?.map_or(0, |s| s.rows)),
         kind @ (GenerateSeriesKind::Timestamp | GenerateSeriesKind::Timestamptz)
-            if values.len() == 3 =>
+            if matches!(values.len(), 3 | 4) =>
         {
             estimate_generate_series_timestamp_rows(kind, &values)
         }
@@ -3996,7 +4014,7 @@ impl GenerateSeriesKind {
                 .take(2)
                 .any(|pg_type| pg_type.as_deref() == Some(name))
         };
-        if declared("timestamptz") {
+        if bound_types.len() == 4 || declared("timestamptz") {
             return Self::Timestamptz;
         }
         if declared("timestamp") {
@@ -4033,6 +4051,37 @@ impl GenerateSeriesKind {
             Self::Timestamptz => Some("timestamptz"),
         }
     }
+}
+
+/// The fourth argument exists only on the timestamptz overload.
+pub(crate) fn validate_zoned_generate_series_types(types: &[Option<String>]) -> Result<()> {
+    let [start, stop, step, zone] = types else {
+        return Ok(());
+    };
+    let timestamp = |pg_type: &Option<String>| {
+        matches!(
+            pg_type.as_deref(),
+            None | Some("unknown" | "date" | "timestamp" | "timestamptz")
+        )
+    };
+    if timestamp(start)
+        && timestamp(stop)
+        && matches!(step.as_deref(), None | Some("unknown" | "interval"))
+        && matches!(
+            zone.as_deref(),
+            None | Some("unknown" | "text" | "varchar" | "bpchar" | "name" | "citext")
+        )
+    {
+        return Ok(());
+    }
+    let types = types
+        .iter()
+        .map(|kind| common_type_display(kind.as_deref().unwrap_or("unknown")))
+        .collect::<Vec<_>>();
+    Err(SqlError::undefined_function(format!(
+        "function generate_series({}) does not exist",
+        types.join(", ")
+    )))
 }
 
 struct NumericSeries {
@@ -4148,14 +4197,19 @@ fn generate_series_step(step: &SqlValue) -> Result<(PgInterval, i128)> {
             "invalid input syntax for type interval: \"{text}\""
         ))
     })?;
+    if !interval.is_finite() {
+        return Err(SqlError::invalid_parameter_value(
+            "step size cannot be infinite",
+        ));
+    }
     // Interval comparison as PostgreSQL does it: a month is 30 days, a day 24 hours.
     const MICROS_PER_DAY: i128 = 86_400_000_000;
     let span = i128::from(interval.months) * 30 * MICROS_PER_DAY
         + i128::from(interval.days) * MICROS_PER_DAY
         + i128::from(interval.micros);
     if span == 0 {
-        return Err(SqlError::InvalidSql(
-            "generate_series step size cannot equal zero".to_string(),
+        return Err(SqlError::invalid_parameter_value(
+            "step size cannot equal zero",
         ));
     }
     Ok((interval, span))
@@ -4175,6 +4229,9 @@ pub(crate) fn estimate_generate_series_timestamp_rows(
     let stop = generate_series_timestamp(kind, &values[1])?
         .finite_micros()
         .unwrap_or(0);
+    if values.len() == 4 {
+        timestamp_calendar_timezone(values.get(3))?;
+    }
     let (_, span) = generate_series_step(&values[2])?;
     let distance = i128::from(stop) - i128::from(start);
     if distance != 0 && (distance > 0) != (span > 0) {
@@ -4191,59 +4248,51 @@ pub(crate) fn generate_series_timestamp_values(
     values: &[SqlValue],
     mut check: impl FnMut(usize) -> Result<()>,
 ) -> Result<Vec<SqlValue>> {
-    let [start, stop, step] = values else {
+    let [start, stop, step, timezone @ ..] = values else {
+        return Err(SqlError::InvalidSql(
+            "generate_series expects start, stop, and interval".to_string(),
+        ));
+    };
+    if timezone.len() > usize::from(kind == GenerateSeriesKind::Timestamptz) {
         return Err(SqlError::InvalidSql(format!(
-            "generate_series expects 3 arguments for timestamps, got {}",
+            "invalid number of arguments to generate_series: {}",
             values.len()
         )));
-    };
-    if [start, stop, step]
-        .iter()
-        .any(|value| matches!(value, SqlValue::Null))
-    {
+    }
+    if values.iter().any(|value| matches!(value, SqlValue::Null)) {
         return Ok(Vec::new());
     }
-    let (_, span) = generate_series_step(step)?;
+    let timezone = timestamp_calendar_timezone(timezone.first())?;
+    let (step, span) = generate_series_step(step)?;
     let stop = generate_series_timestamp(kind, stop)?
         .finite_micros()
-        .unwrap_or(0);
-    let render = |timestamp: PgTimestamp| {
-        SqlValue::String(if kind == GenerateSeriesKind::Timestamptz {
-            render_timestamptz(timestamp)
-        } else {
-            timestamp.to_iso_text(false)
-        })
-    };
+        .expect("finite generate_series stop");
     let mut timestamp = generate_series_timestamp(kind, start)?;
-    let mut current = render(timestamp);
     let mut series = Vec::new();
     loop {
-        let micros = timestamp.finite_micros().unwrap_or(0);
+        let micros = timestamp
+            .finite_micros()
+            .expect("finite generate_series value");
         if (span > 0 && micros > stop) || (span < 0 && micros < stop) {
             return Ok(series);
         }
         check(series.len())?;
         let next = if kind == GenerateSeriesKind::Timestamptz {
-            eval_typed_timestamptz_arithmetic(
-                &current,
-                &BinaryOperator::Plus,
-                step,
-                Some("timestamptz"),
-                Some("interval"),
-            )?
+            shift_timestamptz_finite_interval(timestamp, step, &timezone)?
         } else {
-            eval_typed_timestamp_arithmetic(
-                &current,
-                &BinaryOperator::Plus,
-                step,
-                Some("timestamp"),
-                Some("interval"),
-            )?
-        }
-        .unwrap_or(SqlValue::Null);
-        series.push(current);
-        timestamp = generate_series_timestamp(kind, &next)?;
-        current = next;
+            timestamp
+                .checked_add_interval(step)
+                .map_err(|_| SqlError::data_exception("22008", "timestamp out of range", None))?
+        };
+        series.push(SqlValue::String(
+            if kind == GenerateSeriesKind::Timestamptz {
+                // Explicit stepping zone does not change the session display zone.
+                render_timestamptz(timestamp)
+            } else {
+                timestamp.to_iso_text(false)
+            },
+        ));
+        timestamp = next;
     }
 }
 
@@ -6638,6 +6687,7 @@ pub(crate) fn index_value_from_sql(value: SqlValue) -> Result<IndexValue> {
             }
         },
         SqlValue::Geometry(value) => IndexValue::String(value.to_wkt()),
+        SqlValue::PgGeometric(value) => IndexValue::String(value.to_postgres_text()),
         SqlValue::Composite(value) => {
             return Err(SqlError::Unsupported(format!(
                 "composite type {} requires a typed composite index key",

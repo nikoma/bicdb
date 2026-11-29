@@ -2883,29 +2883,8 @@ pub(crate) fn eval_session_function_value(
                 ));
             };
             let key = setting.to_ascii_lowercase();
-            if crate::timeout_guc::is_timeout(&key) {
-                return Ok(Some(SqlValue::String(crate::timeout_guc::display_setting(
-                    session_gucs.get(&key).map(String::as_str),
-                ))));
-            }
-            if let Some(value) = session_gucs.get(&key) {
-                return Ok(Some(SqlValue::String(value.clone())));
-            }
-            if key == "transaction_isolation" {
-                return Ok(Some(SqlValue::String(
-                    session_gucs
-                        .get("default_transaction_isolation")
-                        .cloned()
-                        .unwrap_or_else(|| "read committed".into()),
-                )));
-            }
-            if key == "max_prepared_transactions" {
-                return Ok(Some(SqlValue::String(
-                    bicdb_core::configured_max_prepared_transactions().to_string(),
-                )));
-            }
-            if let Some(value) = default_session_guc(&key) {
-                return Ok(Some(SqlValue::String(value.to_string())));
+            if let Some(value) = current_setting_value(&key, session_gucs) {
+                return Ok(Some(SqlValue::String(value)));
             }
             let missing_ok = args
                 .get(1)
@@ -3518,13 +3497,35 @@ pub(crate) fn relation_comment_by_oid(
     })
 }
 
+pub(crate) fn current_setting_value(key: &str, gucs: &HashMap<String, String>) -> Option<String> {
+    if crate::timeout_guc::is_timeout(key) {
+        return Some(crate::timeout_guc::display_setting(
+            gucs.get(key).map(String::as_str),
+        ));
+    }
+    if let Some(value) = gucs.get(key) {
+        return Some(value.clone());
+    }
+    match key {
+        "transaction_isolation" => Some(
+            gucs.get("default_transaction_isolation")
+                .cloned()
+                .unwrap_or_else(|| "read committed".into()),
+        ),
+        "max_prepared_transactions" => {
+            Some(bicdb_core::configured_max_prepared_transactions().to_string())
+        }
+        _ => default_session_guc(key).map(str::to_string),
+    }
+}
+
 pub(crate) fn default_session_guc(name: &str) -> Option<&'static str> {
     match name {
         "bicdb_version" => Some(BICDB_VERSION),
         "server_version" => Some(POSTGRES_COMPATIBILITY_VERSION),
         "server_version_num" => Some(POSTGRES_COMPATIBILITY_VERSION_NUM),
         "server_encoding" => Some("UTF8"),
-        "application_name" => Some("bicdb"),
+        "application_name" => Some(""),
         "client_encoding" => Some("UTF8"),
         "client_min_messages" => Some("notice"),
         "datestyle" => Some("ISO, MDY"),
@@ -3534,7 +3535,7 @@ pub(crate) fn default_session_guc(name: &str) -> Option<&'static str> {
         "xmloption" => Some("content"),
         "intervalstyle" => Some("postgres"),
         "jit" => Some("off"),
-        "search_path" => Some("public"),
+        "search_path" => Some(crate::search_path::DEFAULT_SEARCH_PATH),
         "default_transaction_isolation" => Some("read committed"),
         "transaction_deferrable" => Some("off"),
         "standard_conforming_strings" => Some("on"),

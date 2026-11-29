@@ -36,16 +36,21 @@ pub(crate) fn decode_binary_catalog_vector_parameter(
 }
 
 pub(crate) fn decode_binary_float_parameter_text(bytes: &[u8], oid: i32) -> Result<String> {
+    // These strings are parsed as input again by Bind or binary COPY.
+    // SQL spells NaN canonically; finite values and signed zero round trip.
     match oid {
         700 => {
             expect_binary_len(bytes, oid, 4)?;
             let value = f32::from_be_bytes(bytes.try_into().unwrap());
-            Ok(bicdb_sql::postgres_float_text(f64::from(value), "float4"))
+            Ok(bicdb_sql::postgres_float_roundtrip_text(
+                f64::from(value),
+                "float4",
+            ))
         }
         701 => {
             expect_binary_len(bytes, oid, 8)?;
             let value = f64::from_be_bytes(bytes.try_into().unwrap());
-            Ok(bicdb_sql::postgres_float_text(value, "float8"))
+            Ok(bicdb_sql::postgres_float_roundtrip_text(value, "float8"))
         }
         _ => Err(PgWireError::Protocol(format!(
             "binary float decoder does not support oid {oid}"
@@ -260,20 +265,12 @@ pub(crate) fn decode_binary_geometric_parameter(bytes: &[u8], oid: i32) -> Resul
             start: read_binary_geometric_point(bytes, &mut index, oid)?,
             end: read_binary_geometric_point(bytes, &mut index, oid)?,
         },
-        603 => {
-            let first = read_binary_geometric_point(bytes, &mut index, oid)?;
-            let second = read_binary_geometric_point(bytes, &mut index, oid)?;
-            PgGeometric::Box {
-                high: PgPoint {
-                    x: PgFloat8::from_value(first.x.to_value().max(second.x.to_value())),
-                    y: PgFloat8::from_value(first.y.to_value().max(second.y.to_value())),
-                },
-                low: PgPoint {
-                    x: PgFloat8::from_value(first.x.to_value().min(second.x.to_value())),
-                    y: PgFloat8::from_value(first.y.to_value().min(second.y.to_value())),
-                },
-            }
-        }
+        // The wire order is high followed by low. Keep the supplied bits;
+        // the box input parser applies its own corner ordering.
+        603 => PgGeometric::Box {
+            high: read_binary_geometric_point(bytes, &mut index, oid)?,
+            low: read_binary_geometric_point(bytes, &mut index, oid)?,
+        },
         628 => {
             let a = read_binary_geometric_float(bytes, &mut index, oid)?;
             let b = read_binary_geometric_float(bytes, &mut index, oid)?;
@@ -335,7 +332,7 @@ pub(crate) fn decode_binary_geometric_parameter(bytes: &[u8], oid: i32) -> Resul
             bytes.len() - index
         )));
     }
-    Ok(quote_sql_string(&value.to_postgres_text()))
+    Ok(quote_sql_string(&value.to_postgres_roundtrip_text()))
 }
 
 pub(crate) fn decode_binary_snapshot_parameter(bytes: &[u8], oid: i32) -> Result<String> {
@@ -1887,13 +1884,14 @@ pub(crate) fn read_i32(payload: &[u8], idx: &mut usize) -> Result<i32> {
 pub(crate) struct StartupState {
     pub(crate) user: String,
     pub(crate) database: String,
+    pub(crate) data_server: Arc<PgWireServer>,
     pub(crate) session_gucs: HashMap<String, String>,
     pub(crate) security_context: Option<SecurityContext>,
 }
 
 pub(crate) fn startup(
     stream: &mut ClientStream,
-    server: &PgWireServer,
+    server: &Arc<PgWireServer>,
     process_id: i32,
     secret_key: i32,
 ) -> Result<Option<StartupState>> {
@@ -1987,7 +1985,6 @@ pub(crate) fn startup(
                     } else {
                         "bicdb".to_string()
                     };
-                let session_gucs = startup_session_gucs(&params);
                 let authentication_snapshot = if server.config.require_auth {
                     load_user_catalog(&server.auth_path)?
                         .users
@@ -2025,12 +2022,16 @@ pub(crate) fn startup(
                         }
                     }
                 }
-                if let Some(cluster) = server.cluster.as_ref().and_then(Weak::upgrade) {
-                    if let Err(error) = cluster.server_for_database(&database) {
-                        error_response_for_error(stream, &error)?;
-                        return Err(error);
-                    }
-                }
+                let data_server = match server.cluster.as_ref().and_then(Weak::upgrade) {
+                    Some(cluster) => match cluster.server_for_database(&database) {
+                        Ok(server) => server,
+                        Err(error) => {
+                            error_response_for_error(stream, &error)?;
+                            return Err(error);
+                        }
+                    },
+                    None => server.clone(),
+                };
                 // A credential/identity change during authentication must not
                 // combine an old proof with a newly assigned principal, including
                 // revocation followed by reuse of the same login name.
@@ -2071,6 +2072,14 @@ pub(crate) fn startup(
                     error_response_for_error(stream, &error)?;
                     return Err(error);
                 }
+                let session_gucs = match resolve_login_gucs(&data_server, &database, &user, &params)
+                {
+                    Ok(gucs) => gucs,
+                    Err(error) => {
+                        error_response_for_error(stream, &error)?;
+                        return Err(error);
+                    }
+                };
                 authentication_ok(stream)?;
                 parameter_status(
                     stream,
@@ -2103,14 +2112,35 @@ pub(crate) fn startup(
                         .map(String::as_str)
                         .unwrap_or("postgres"),
                 )?;
+                parameter_status(
+                    stream,
+                    "application_name",
+                    session_gucs
+                        .get("application_name")
+                        .map_or("", String::as_str),
+                )?;
+                parameter_status(
+                    stream,
+                    "search_path",
+                    session_gucs
+                        .get("search_path")
+                        .map_or(bicdb_sql::search_path::DEFAULT_SEARCH_PATH, String::as_str),
+                )?;
                 parameter_status(stream, "integer_datetimes", "on")?;
-                parameter_status(stream, "standard_conforming_strings", "on")?;
+                parameter_status(
+                    stream,
+                    "standard_conforming_strings",
+                    session_gucs
+                        .get("standard_conforming_strings")
+                        .map_or("on", String::as_str),
+                )?;
                 parameter_status(stream, "bicdb_sql_profile", configured_profile)?;
                 backend_key_data(stream, process_id, secret_key)?;
                 ready_for_query(stream)?;
                 return Ok(Some(StartupState {
                     user,
                     database,
+                    data_server,
                     session_gucs,
                     security_context,
                 }));
@@ -2125,33 +2155,54 @@ pub(crate) fn startup(
     }
 }
 
-pub(crate) fn startup_session_gucs(params: &HashMap<String, String>) -> HashMap<String, String> {
-    let mut gucs = HashMap::new();
-    if let Some(path) = params.get("search_path") {
-        gucs.insert("search_path".to_string(), path.clone());
-    }
-    // libpq sends PGDATESTYLE / PGTZ as startup parameters.
-    for name in ["datestyle", "timezone", "intervalstyle"] {
-        if let Some((key, value)) = params
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .and_then(|(key, value)| {
-                bicdb_sql::datestyle_output::normalize_startup_temporal_setting(key, value)
-            })
-        {
-            gucs.insert(
-                format!(
-                    "{}{key}",
-                    bicdb_sql::datestyle_output::STARTUP_DEFAULT_PREFIX
-                ),
-                value.clone(),
-            );
-            gucs.insert(key, value);
-        }
-    }
-    let Some(options) = params.get("options") else {
-        return gucs;
+/// Capture catalog defaults from the selected store before reporting settings to the client.
+fn resolve_login_gucs(
+    server: &PgWireServer,
+    database: &str,
+    user: &str,
+    params: &HashMap<String, String>,
+) -> Result<HashMap<String, String>> {
+    let catalog_defaults = {
+        let db = server.read_db()?;
+        bicdb_sql::login_session_defaults(&db, database, user)?
     };
+    let mut gucs = HashMap::new();
+    for (key, value) in catalog_defaults {
+        if bicdb_sql::is_protected_security_setting(&key)
+            || matches!(
+                key.as_str(),
+                "database"
+                    | "session_authorization"
+                    | "role"
+                    | "bicdb.initial_session_authorization"
+                    | "bicdb.connection_client_address"
+                    | "bicdb.connection_client_host"
+                    | "bicdb.rls_check_as"
+                    | "bicdb.sql_profile"
+                    | "bicdb.postgres_version_banner"
+                    | "bicdb_version"
+                    | "server_version"
+                    | "server_version_num"
+            )
+        {
+            continue;
+        }
+        // Existing catalogs may contain values accepted before validation.
+        let value = match normalize_startup_setting(&key, &value) {
+            Ok(Some(normalized)) => normalized,
+            Ok(None) | Err(_) => value,
+        };
+        gucs.insert(key, value);
+    }
+    gucs.extend(startup_session_gucs(params)?);
+    Ok(gucs)
+}
+
+pub(crate) fn startup_session_gucs(
+    params: &HashMap<String, String>,
+) -> Result<HashMap<String, String>> {
+    let mut gucs = HashMap::new();
+    let options = params.get("options").map_or("", String::as_str);
 
     // libpq startup options use backslash escaping, rather than shell quotes.
     let mut words = Vec::new();
@@ -2183,50 +2234,59 @@ pub(crate) fn startup_session_gucs(params: &HashMap<String, String>) -> HashMap<
         let Some((key, value)) = assignment.and_then(|value| value.split_once('=')) else {
             continue;
         };
-        let key = key.to_ascii_lowercase();
-        if key == "search_path" {
-            gucs.insert(key, value.replace("%2C", ","));
-            continue;
-        }
-        if let Some((key, value)) =
-            bicdb_sql::datestyle_output::normalize_startup_temporal_setting(&key, value)
-        {
-            gucs.insert(
-                format!(
-                    "{}{key}",
-                    bicdb_sql::datestyle_output::STARTUP_DEFAULT_PREFIX
-                ),
-                value.clone(),
-            );
-            gucs.insert(key, value);
-            continue;
-        }
-        // Native/Carrier identity and host controls are never client options.
-        // Ordinary application namespaces may carry lookup keys or preferences.
-        let namespace = key.split('.').next().unwrap_or("");
-        if key.len() <= 255
-            && value.len() <= 16384
-            && gucs.len() < 128
-            && key.contains('.')
-            && !matches!(
-                namespace,
-                "bicdb" | "carrier" | "pg_catalog" | "information_schema"
-            )
-            && !namespace.starts_with("pg_")
-            && key.split('.').all(|part| {
-                !part.is_empty()
-                    && part
-                        .bytes()
-                        .next()
-                        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-                    && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            })
-            && !bicdb_sql::is_protected_security_setting(&key)
-        {
-            gucs.insert(key, value.to_string());
-        }
+        apply_startup_setting(&mut gucs, key, value)?;
     }
-    gucs
+    // PostgreSQL applies individual startup fields after command-line options.
+    for (key, value) in params {
+        apply_startup_setting(&mut gucs, key, value)?;
+    }
+    Ok(gucs)
+}
+
+fn apply_startup_setting(gucs: &mut HashMap<String, String>, key: &str, value: &str) -> Result<()> {
+    let key = key.to_ascii_lowercase();
+    if let Some(value) = normalize_startup_setting(&key, value)? {
+        gucs.insert(key, value);
+        return Ok(());
+    }
+    // Native/Carrier identity and host controls are never client options.
+    // Ordinary application namespaces may carry lookup keys or preferences.
+    let namespace = key.split('.').next().unwrap_or("");
+    if key.len() <= 255
+        && value.len() <= 16384
+        && (gucs.len() < 128 || gucs.contains_key(&key))
+        && key.contains('.')
+        && !matches!(
+            namespace,
+            "bicdb" | "carrier" | "pg_catalog" | "information_schema"
+        )
+        && !namespace.starts_with("pg_")
+        && key.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+        && !bicdb_sql::is_protected_security_setting(&key)
+    {
+        gucs.insert(key, value.to_string());
+    }
+    Ok(())
+}
+
+fn normalize_startup_setting(key: &str, value: &str) -> Result<Option<String>> {
+    if let Some((_, value)) =
+        bicdb_sql::datestyle_output::normalize_startup_temporal_setting(key, value)
+    {
+        return Ok(Some(value));
+    }
+    match key {
+        "application_name" => Ok(Some(bicdb_sql::postgres_application_name(value))),
+        "search_path" => Ok(Some(value.replace("%2C", ","))),
+        _ => Ok(bicdb_sql::normalize_startup_timeout(key, value)?),
+    }
 }
 
 fn startup_sql_profile(params: &HashMap<String, String>) -> Result<Option<String>> {
@@ -2596,122 +2656,48 @@ pub(crate) fn memoized_element_oid(
     }
 }
 
-/// Handles LISTEN / UNLISTEN / NOTIFY when the query is a single such
-/// statement; returns the CommandComplete tag. Channel names follow the
-/// stream-name charset (letters, digits, '_', '-', '.', ':'), optionally
-/// double-quoted; NOTIFY takes an optional single-quoted payload.
+/// Applies one parsed LISTEN, UNLISTEN, or NOTIFY command.
 pub(crate) fn try_listen_notify_statement(
     server: &PgWireServer,
     state: &mut ConnectionState,
     query: &str,
-) -> Result<Option<&'static str>> {
-    // Only LISTEN / UNLISTEN / NOTIFY statements are handled here; decide
-    // that from the first word before splitting and upper-casing the text.
-    let first_word_len = query
-        .trim_start()
-        .bytes()
-        .take_while(|byte| byte.is_ascii_alphabetic())
-        .count();
-    let first_word = &query.trim_start()[..first_word_len];
-    if !(first_word.eq_ignore_ascii_case("listen")
-        || first_word.eq_ignore_ascii_case("unlisten")
-        || first_word.eq_ignore_ascii_case("notify"))
-    {
+    normalized: &str,
+) -> Result<Option<SqlResult>> {
+    use bicdb_sql::pg_notification::{
+        notification_command_tag, parse_notification_statement, NotificationCommand,
+    };
+
+    if notification_command_tag(normalized).is_none() {
         return Ok(None);
     }
-    let statements = split_sql_statements(query);
-    let [statement] = statements.as_slice() else {
-        return Ok(None);
-    };
-    let trimmed = statement.trim().trim_end_matches(';').trim();
-    let upper = trimmed.to_ascii_uppercase();
-    let parse_channel = |raw: &str| -> Result<String> {
-        let raw = raw.trim();
-        let name = raw
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-            .unwrap_or(raw);
-        if name.is_empty()
-            || !name.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric()
-                    || byte == b'_'
-                    || byte == b'-'
-                    || byte == b'.'
-                    || byte == b':'
-            })
-        {
-            return Err(PgWireError::Protocol(format!(
-                "invalid notification channel name `{raw}`"
-            )));
-        }
-        Ok(name.to_string())
-    };
-    if let Some(rest) = upper
-        .strip_prefix("LISTEN ")
-        .map(|_| trimmed["LISTEN ".len()..].trim())
-    {
-        let channel = parse_channel(rest)?;
-        if let Ok(mut bus) = server.notifications.lock() {
-            bus.listen(state.connection_id, &channel);
-        }
-        state.tx_listen_changed |= state.in_transaction;
-        return Ok(Some("LISTEN"));
-    }
-    if upper == "UNLISTEN *" {
-        if let Ok(mut bus) = server.notifications.lock() {
-            bus.unlisten(state.connection_id, None);
-        }
-        state.tx_listen_changed |= state.in_transaction;
-        return Ok(Some("UNLISTEN"));
-    }
-    if let Some(rest) = upper
-        .strip_prefix("UNLISTEN ")
-        .map(|_| trimmed["UNLISTEN ".len()..].trim())
-    {
-        let channel = parse_channel(rest)?;
-        if let Ok(mut bus) = server.notifications.lock() {
-            bus.unlisten(state.connection_id, Some(&channel));
-        }
-        state.tx_listen_changed |= state.in_transaction;
-        return Ok(Some("UNLISTEN"));
-    }
-    if upper.starts_with("NOTIFY ") {
-        let rest = trimmed["NOTIFY ".len()..].trim();
-        let (channel_raw, payload) = match rest.split_once(',') {
-            Some((channel, payload)) => {
-                let payload = payload.trim();
-                let payload = payload
-                    .strip_prefix('\'')
-                    .and_then(|inner| inner.strip_suffix('\''))
-                    .ok_or_else(|| {
-                        PgWireError::Protocol(
-                            "NOTIFY payload must be a single-quoted string".to_string(),
-                        )
-                    })?;
-                (channel, payload.replace("''", "'"))
+    let (command, result) = parse_notification_statement(query)?;
+    let change = match command {
+        NotificationCommand::Listen(channel) => SubscriptionChange::Listen(channel),
+        NotificationCommand::Unlisten(channel) => SubscriptionChange::Unlisten(channel),
+        NotificationCommand::Notify { channel, payload } => {
+            if state.in_transaction {
+                state.tx_notifications.push((channel, payload));
+            } else {
+                deliver_notifications(server, state.connection_id, vec![(channel, payload)]);
             }
-            None => (rest, String::new()),
-        };
-        let channel = parse_channel(channel_raw)?;
-        // As in PostgreSQL, a notification sent inside a transaction block is
-        // delivered when the transaction commits and dropped on rollback.
-        if state.in_transaction {
-            state.tx_notifications.push((channel, payload));
-        } else {
-            crate::deliver_notifications(server, state.connection_id, vec![(channel, payload)]);
+            return Ok(Some(result));
         }
-        return Ok(Some("NOTIFY"));
+    };
+    if state.in_transaction {
+        state.tx_subscription_changes.push(change);
+    } else {
+        publish_notification_transaction(server, state.connection_id, vec![change], Vec::new());
     }
-    Ok(None)
+    Ok(Some(result))
 }
 
 /// Writes any queued NotificationResponse ('A') messages for the connection.
 pub(crate) fn flush_notifications(
     stream: &mut ClientStream,
     server: &PgWireServer,
-    connection_id: u64,
+    state: &ConnectionState,
 ) -> Result<()> {
-    let pending = drain_checked_notifications(server, connection_id)?;
+    let pending = drain_checked_notifications(server, state.connection_id, state.in_transaction)?;
     if pending.is_empty() {
         return Ok(());
     }
@@ -2727,4 +2713,74 @@ pub(crate) fn flush_notifications(
     }
     stream.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod binary_numeric_and_geometric_input_tests {
+    use super::*;
+
+    #[test]
+    fn binary_copy_field_text_preserves_float_bits_at_low_display_precision() {
+        let _digits = bicdb_sql::ExtraFloatDigitsScope::enter(-15);
+        for value in [1.234567_8_f32, -0.0, f32::from_bits(1), f32::INFINITY] {
+            let bytes = value.to_be_bytes();
+            let field = decode_binary_nested_value_text(&bytes, 700, None).unwrap();
+            assert_eq!(field.parse::<f32>().unwrap().to_bits(), value.to_bits());
+            assert_eq!(
+                decode_binary_parameter(&bytes, 700).unwrap(),
+                format!("CAST('{field}' AS float4)")
+            );
+        }
+        for value in [
+            1.234_567_890_123_456_7_f64,
+            -0.0,
+            f64::from_bits(1),
+            f64::NEG_INFINITY,
+        ] {
+            let bytes = value.to_be_bytes();
+            let field = decode_binary_nested_value_text(&bytes, 701, None).unwrap();
+            assert_eq!(field.parse::<f64>().unwrap().to_bits(), value.to_bits());
+            assert_eq!(
+                decode_binary_parameter(&bytes, 701).unwrap(),
+                format!("CAST('{field}' AS float8)")
+            );
+        }
+        assert_eq!(bicdb_sql::postgres_float_text(1.23456789, "float8"), "1");
+    }
+
+    #[test]
+    fn binary_geometric_input_keeps_exact_coordinates_in_its_sql_literal() {
+        let _digits = bicdb_sql::ExtraFloatDigitsScope::enter(-15);
+        let x = -0.0_f64;
+        let y = 1.234_567_890_123_456_7_f64;
+        let point = [x.to_be_bytes(), y.to_be_bytes()].concat();
+        let field = decode_binary_nested_value_text(&point, 600, None).unwrap();
+        assert_eq!(field, "(-0,1.2345678901234567)");
+        let Some(PgCanonicalValue::Geometric(PgGeometric::Point(decoded))) =
+            bicdb_sql::parse_pg_canonical_special("point", &field).unwrap()
+        else {
+            panic!("binary point literal did not parse as a point");
+        };
+        assert_eq!(decoded.x.bits(), x.to_bits());
+        assert_eq!(decoded.y.bits(), y.to_bits());
+        assert_eq!(PgGeometric::Point(decoded).to_postgres_text(), "(-0,1)");
+
+        let mut array = Vec::new();
+        // One dimension, NULL present, two elements beginning at subscript 2.
+        for word in [1, 1, 600, 2, 2, point.len() as i32] {
+            array.extend_from_slice(&word.to_be_bytes());
+        }
+        array.extend_from_slice(&point);
+        array.extend_from_slice(&(-1_i32).to_be_bytes());
+        assert_eq!(
+            decode_binary_parameter(&array, 1017).unwrap(),
+            r#"'[2:3]={"(-0,1.2345678901234567)",NULL}'"#
+        );
+
+        let low = [0.0_f64.to_be_bytes(), (-0.0_f64).to_be_bytes()].concat();
+        assert_eq!(
+            decode_binary_geometric_parameter(&[point, low].concat(), 603).unwrap(),
+            "'(-0,1.2345678901234567),(0,-0)'"
+        );
+    }
 }

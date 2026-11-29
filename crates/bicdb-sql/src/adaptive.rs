@@ -144,6 +144,7 @@ pub fn value_type_tag(v: &SqlValue) -> u8 {
         SqlValue::Geometry(_) => 6,
         SqlValue::Composite(_) => 8,
         SqlValue::OracleLob(_) => 9,
+        SqlValue::PgGeometric(_) => 10,
     }
 }
 

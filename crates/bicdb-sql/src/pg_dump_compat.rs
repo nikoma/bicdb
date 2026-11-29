@@ -971,10 +971,11 @@ pub(crate) fn pg_dump_constraint_inventory_result_rows(
     schemas: &[TableSchema],
     table_oids: &BTreeMap<String, i64>,
     conrelids: &BTreeSet<i64>,
+    oracle: bool,
 ) -> Vec<Vec<SqlValue>> {
     match kind {
         PgDumpConstraintInventoryKind::Check => {
-            pg_dump_check_constraint_inventory_rows(schemas, table_oids, conrelids)
+            pg_dump_check_constraint_inventory_rows(schemas, table_oids, conrelids, oracle)
         }
         PgDumpConstraintInventoryKind::ForeignKey => {
             pg_dump_foreign_key_constraint_inventory_rows(schemas, table_oids, conrelids)
@@ -1080,6 +1081,7 @@ pub(crate) fn pg_dump_check_constraint_inventory_rows(
     schemas: &[TableSchema],
     table_oids: &BTreeMap<String, i64>,
     conrelids: &BTreeSet<i64>,
+    oracle: bool,
 ) -> Vec<Vec<SqlValue>> {
     let mut rows = Vec::new();
     for schema in schemas {
@@ -1101,12 +1103,25 @@ pub(crate) fn pg_dump_check_constraint_inventory_rows(
                     expression,
                     validated,
                 } => {
+                    let definition = if oracle {
+                        pg_check_constraint_definition(expression)
+                    } else {
+                        let definition = typed_check_comparison_definition(expression, schema)
+                            .unwrap_or_else(|| pg_check_constraint_definition(expression));
+                        pg_format_check_definition(
+                            definition,
+                            false,
+                            false,
+                            schema.no_inherit_constraints.contains(name),
+                            *validated,
+                        )
+                    };
                     rows.push(vec![
                         SqlValue::Int(PG_CONSTRAINT_CATALOG_OID),
                         SqlValue::Int(pg_constraint_oid(table_oid, constraint_slot)),
                         SqlValue::Int(table_oid),
                         SqlValue::String(name.clone()),
-                        SqlValue::String(pg_check_constraint_definition(expression)),
+                        SqlValue::String(definition),
                         SqlValue::Bool(true),
                         SqlValue::Bool(*validated),
                     ]);

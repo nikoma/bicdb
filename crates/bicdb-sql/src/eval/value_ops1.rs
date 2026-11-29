@@ -4347,6 +4347,61 @@ pub(crate) fn eval_bytea_function_value(
     }
 }
 
+/// The integer overloads of pg_catalog.float8 use the same conversions as
+/// explicit casts. Leave resolution of a shadowing routine to the caller.
+pub(crate) fn integer_float8_call_argument<'a>(
+    function: &'a Function,
+    name: &str,
+) -> Option<&'a Expr> {
+    if !matches!(name, "float8" | "pg_catalog.float8") || oracle::simple_case::enabled() {
+        return None;
+    }
+    let path = object_name_parts(&function.name);
+    match path.as_slice() {
+        [name] if name == "float8" => {}
+        [namespace, name] if namespace == "pg_catalog" && name == "float8" => {}
+        _ => return None,
+    }
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    if function.uses_odbc_syntax
+        || !matches!(function.parameters, FunctionArguments::None)
+        || function.filter.is_some()
+        || function.over.is_some()
+        || function.null_treatment.is_some()
+        || !function.within_group.is_empty()
+        || list.duplicate_treatment.is_some()
+        || !list.clauses.is_empty()
+    {
+        return None;
+    }
+    match list.args.as_slice() {
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] => Some(arg),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_integer_float8_input(pg_type: &str) -> bool {
+    matches!(pg_type, "int2" | "int4" | "int8")
+}
+
+pub(crate) fn eval_integer_float8_call(
+    function: &Function,
+    name: &str,
+    args: &[SqlValue],
+    arg_types: &[Option<String>],
+) -> Result<Option<SqlValue>> {
+    if let ([value], [Some(pg_type)]) = (args, arg_types) {
+        if is_integer_float8_input(pg_type)
+            && integer_float8_call_argument(function, name).is_some()
+        {
+            return cast_value_to_pg_type(value.clone(), "float8").map(Some);
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn eval_compatibility_function_value_with_db(
     db: &BicDb,
     name: &str,

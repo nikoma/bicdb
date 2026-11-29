@@ -64,6 +64,25 @@ impl NativeJointWriterDomain {
         store: &crate::distribution_range_consensus::RangeWriteStore,
         range: &RangeDescriptor,
     ) -> Result<()> {
+        self.require_current_with_scope(db, store, range, None)
+    }
+
+    pub(crate) fn require_current_in_open_scope(
+        &self,
+        scope: &crate::db::NativeJointBridgeReadScope<'_>,
+        store: &crate::distribution_range_consensus::RangeWriteStore,
+        range: &RangeDescriptor,
+    ) -> Result<()> {
+        self.require_current_with_scope(scope.database(), store, range, Some(scope))
+    }
+
+    fn require_current_with_scope(
+        &self,
+        db: &BicDb,
+        store: &crate::distribution_range_consensus::RangeWriteStore,
+        range: &RangeDescriptor,
+        _scope: Option<&crate::db::NativeJointBridgeReadScope<'_>>,
+    ) -> Result<()> {
         #[cfg(feature = "tls-replication")]
         if let Self::Registered(owner) = self {
             let owner = owner
@@ -104,7 +123,7 @@ impl NativeJointWriterDomain {
             Self::Registered(_) => unreachable!("handled original actual receiver above"),
             #[cfg(feature = "tls-replication")]
             Self::Closed(c) => {
-                c.require_current_for_store(db, store, range)?;
+                c.require_current_for_store_with_scope(db, store, range, _scope)?;
             }
         }
         self.require_lifetime(db.data_path(), store.native_writer_store_open_id(), range)

@@ -289,6 +289,15 @@ fn require_closed_record_current(
     writer: &NativeWriterHostState,
     record: &ClosedDomainRecord,
 ) -> Result<()> {
+    require_closed_record_current_with_scope(db, writer, record, None)
+}
+
+fn require_closed_record_current_with_scope(
+    db: &BicDb,
+    writer: &NativeWriterHostState,
+    record: &ClosedDomainRecord,
+    scope: Option<&crate::db::NativeJointBridgeReadScope<'_>>,
+) -> Result<()> {
     record.validate(&writer.record)?;
     require_original_metadata_store(db, record)?;
     if !crate::format::native_writer_data_domain_active(db.data_path())? {
@@ -320,19 +329,31 @@ fn require_closed_record_current(
         &facts.local_node_id,
         facts.local_incarnation,
     )?;
-    let decision = db.read_native_joint_decision(
-        &native,
-        record.decision.old_range().id,
-        record.decision.checksum_sha256(),
-    )?;
-    if decision.data() != &record.decision
-        || decision.checksum_sha256() != record.local.local_decision_sha256
-    {
-        return Err(invalid(
-            "writer CLOSED audit changed protected joint decision",
-        ));
-    }
-    let actual = db.current_native_range_source_lineage(record.decision.old_range().id)?;
+    let standalone_lineage;
+    let actual = if let Some(scope) = scope {
+        scope.closed_writer_lineage(
+            db,
+            &native,
+            &record.decision,
+            &record.local.local_decision_sha256,
+        )?
+    } else {
+        let decision = db.read_native_joint_decision(
+            &native,
+            record.decision.old_range().id,
+            record.decision.checksum_sha256(),
+        )?;
+        if decision.data() != &record.decision
+            || decision.checksum_sha256() != record.local.local_decision_sha256
+        {
+            return Err(invalid(
+                "writer CLOSED audit changed protected joint decision",
+            ));
+        }
+        standalone_lineage =
+            db.current_native_range_source_lineage(record.decision.old_range().id)?;
+        &standalone_lineage
+    };
     let point = &record.local;
     if actual.base.checksum_sha256 != point.physical_base_sha256
         || actual.base.local_namespace_ids != point.namespace_ids
@@ -386,7 +407,7 @@ fn require_closed_record_current(
         db.require_closed_writer_old_archive(
             &native,
             &record.decision,
-            &actual,
+            actual,
             point.local_promise.as_ref(),
             expected,
         )?;

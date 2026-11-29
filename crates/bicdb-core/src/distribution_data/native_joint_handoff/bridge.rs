@@ -114,12 +114,17 @@ impl ActualServiceNativeJointPreparedEvidence {
         database: &BicDb,
         store: &crate::distribution_range_consensus::RangeWriteStore,
     ) -> Result<crate::db::NativeJointPhaseOwner> {
+        self.require_original_phase_owner_with(|domain| {
+            domain.require_current(database, store, self.committed.data().activation_range())
+        })
+    }
+
+    fn require_original_phase_owner_with(
+        &self,
+        proof: impl FnOnce(&crate::db::NativeJointWriterDomain) -> Result<()>,
+    ) -> Result<crate::db::NativeJointPhaseOwner> {
         self.require_original_writer_lifetime()?;
-        self.writer_domain.require_current(
-            database,
-            store,
-            self.committed.data().activation_range(),
-        )?;
+        proof(&self.writer_domain)?;
         if !self.writer.same_actual(&self.writer_domain.phase_owner()) {
             return Err(data_error(
                 "joint preparation changed original actual phase owner",
@@ -411,7 +416,16 @@ impl ActualServiceNativeJointPreparedEvidence {
         bridge: Arc<crate::db::NativeJointServingBridgeReceipt>,
         history: PreparedHistory<'_>,
     ) -> Result<crate::db::NativeJointPhaseOwner> {
-        self.require_original_phase_owner(scope.database(), store)?;
+        let require_owner = || {
+            self.require_original_phase_owner_with(|domain| {
+                domain.require_current_in_open_scope(
+                    scope,
+                    store,
+                    self.committed.data().activation_range(),
+                )
+            })
+        };
+        require_owner()?;
         history.require_open_scope(self, scope)?;
         fresh.require_current_with_native_read_scope(scope)?;
         let old = self.committed.metadata_anchor();
@@ -447,9 +461,9 @@ impl ActualServiceNativeJointPreparedEvidence {
                 self.lease.try_frozen()?,
             )?;
         } else {
-            self.catalogue.require_current(
+            self.catalogue.require_current_in_open_scope(
                 store,
-                scope.database(),
+                scope,
                 fresh,
                 self.lease.image(),
                 self.lease.try_frozen()?,
@@ -471,7 +485,7 @@ impl ActualServiceNativeJointPreparedEvidence {
                 .range_mutation_gate()
                 .validate_quiescent_frozen(fresh.data().old_range().id, self.lease.try_frozen()?)?;
         }
-        self.require_original_phase_owner(scope.database(), store)
+        require_owner()
     }
     pub(crate) fn require_local_publication_scope(
         &self,

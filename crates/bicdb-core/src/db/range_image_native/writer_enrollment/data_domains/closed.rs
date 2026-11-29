@@ -263,6 +263,7 @@ impl NativeClosedWriterDomain {
         store: &crate::distribution_range_consensus::RangeWriteStore,
         data: &NativeJointDecisionData,
         frozen: &crate::distribution_range_mutation::FrozenRangeMutationPermit,
+        scope: Option<&crate::db::NativeJointBridgeReadScope<'_>>,
     ) -> Result<()> {
         if self.data() != data
             || self
@@ -280,7 +281,7 @@ impl NativeClosedWriterDomain {
                 "CLOSED historical catalogue changed original owner/decision/Store/freeze",
             ));
         }
-        self.require_current_for_store(db, store, data.activation_range())?;
+        self.require_current_for_store_with_scope(db, store, data.activation_range(), scope)?;
         // Identity of the freeze only. Quiescence is the caller's check: the
         // bridge publisher re-reads this catalogue in its postcondition while
         // it still holds its own Controlled token, and that token, not an
@@ -295,10 +296,20 @@ impl NativeClosedWriterDomain {
         store: &crate::distribution_range_consensus::RangeWriteStore,
         range: &RangeDescriptor,
     ) -> Result<()> {
+        self.require_current_for_store_with_scope(db, store, range, None)
+    }
+
+    pub(in crate::db::range_image_native::writer_enrollment) fn require_current_for_store_with_scope(
+        &self,
+        db: &BicDb,
+        store: &crate::distribution_range_consensus::RangeWriteStore,
+        range: &RangeDescriptor,
+        scope: Option<&crate::db::NativeJointBridgeReadScope<'_>>,
+    ) -> Result<()> {
         if crate::distribution_native_read::canonical_range(range) != *self.range() {
             return Err(invalid("CLOSED writer changed its selected range"));
         }
-        self.require_current(db)?;
+        self.require_current_with_scope(db, scope)?;
         store.require_closed_writer_promise(
             self.data(),
             &self.record.local.local_promise,
@@ -306,12 +317,20 @@ impl NativeClosedWriterDomain {
         )
     }
     pub(crate) fn require_current(&self, db: &BicDb) -> Result<()> {
+        self.require_current_with_scope(db, None)
+    }
+
+    fn require_current_with_scope(
+        &self,
+        db: &BicDb,
+        scope: Option<&crate::db::NativeJointBridgeReadScope<'_>>,
+    ) -> Result<()> {
         self.require_lifetime()?;
         self.open.require_database(db)?;
         self.writer.require_original_identity_database(db)?;
         self.writer.require_verified_registry_database(db)?;
         self.record.validate(&self.writer.record)?;
-        require_closed_record_current(db, &self.writer, &self.record)?;
+        require_closed_record_current_with_scope(db, &self.writer, &self.record, scope)?;
         self.require_lifetime()
     }
 }

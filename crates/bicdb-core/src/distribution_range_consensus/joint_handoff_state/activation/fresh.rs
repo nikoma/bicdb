@@ -219,7 +219,7 @@ impl RangeWriteStore {
         gate.validate_quiescent_frozen(range, frozen)?;
         let controlled = gate.try_controlled_mutation(frozen)?;
         gate.validate(range, &RangeMutationAuthority::Controlled(&controlled))?;
-        writer_domain.require_current(database, self, data.activation_range())?;
+        writer_domain.require_current_in_open_scope(&scope, self, data.activation_range())?;
         admission
             .committed()
             .require_native_publication_metadata(database, self)?;

@@ -367,6 +367,42 @@ pub(crate) struct NativeJointBridgeReadScope<'a> {
     lineage: NativeJointScopeLineage<'a>,
 }
 impl NativeJointBridgeReadScope<'_> {
+    /// The journal already validated this member's decision CURRENT, archive,
+    /// provenance and lineage. A CLOSED audit may borrow that exact point
+    /// while it independently proves its own audit, metadata Store and prefix.
+    #[cfg(feature = "tls-replication")]
+    pub(in crate::db::range_image_native) fn closed_writer_lineage(
+        &self,
+        database: &BicDb,
+        native: &NativeRecoveryAdmission,
+        decision: &NativeJointDecisionData,
+        local_decision_sha256: &str,
+    ) -> Result<&SourceRangeImageLineage> {
+        self.journal.require_database(database)?;
+        let bridge_native = &self.native.native;
+        if !std::ptr::eq(database, self.database)
+            || self.native.data() != decision
+            || self.native.record.prepared.local_decision_sha256 != local_decision_sha256
+            || native.database_incarnation() != bridge_native.database_incarnation()
+            || native.cluster_id() != bridge_native.cluster_id()
+            || native.bootstrap_id() != bridge_native.bootstrap_id()
+            || native.local_node_id() != bridge_native.local_node_id()
+            || native.local_member_incarnation() != bridge_native.local_member_incarnation()
+            || native.birth_id() != bridge_native.birth_id()
+            || native.birth_sha256() != bridge_native.birth_sha256()
+            || native.abort_protocol_version() != bridge_native.abort_protocol_version()
+            || native.writer_enforcement_version() != bridge_native.writer_enforcement_version()
+            || native.metadata_initialization_version()
+                != bridge_native.metadata_initialization_version()
+            || native.restore_activation() != bridge_native.restore_activation()
+        {
+            return Err(invalid(
+                "joint open scope changed CLOSED writer decision/native point",
+            ));
+        }
+        Ok(&self.lineage)
+    }
+
     pub(crate) fn current_range_index(&self) -> u64 {
         self.lineage.range_index()
     }

@@ -458,8 +458,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build projection chaos helper
-        run: cargo build --config 'profile.dev.package."*".opt-level=2' -p bicdb-core --example chaos_child --locked
+      - name: Select the Core library test profile
+        shell: bash
+        run: |
+          # The list and execution must use the same profile so Cargo
+          # links the library test executable only once.
+          case "$BICDB_CORE_TEST_FILTER" in
+            *distribution_native_host*|*rf3_fixture*|*native_registered_fifth*|*hot_policy_tests*|*learner_enrollment_tests*|*registered_image_baseline*|*fifth_data_path*)
+              printf '%s\n' 'CARGO_PROFILE_DEV_OPT_LEVEL=1' 'RUST_TEST_THREADS=1' >> "$GITHUB_ENV" ;;
+          esac
       - name: Record source and list selected Core library tests
         shell: bash
         run: |
@@ -487,18 +494,7 @@ jobs:
           export BICDB_TEST_EVIDENCE_ROOT="$RUNNER_TEMP/native-core-evidence/fault-state"
           export BICDB_TEST_SOURCE_SHA="$GITHUB_SHA"
           mkdir -p "$BICDB_TEST_EVIDENCE_ROOT"
-          # Multi-node fixtures are qualified one at a time, as in the serial job.
-          # They also build the workspace crates lightly optimized, as the
-          # serial job does: their phase budgets are wall-clock bounds sized
-          # for product builds, and unoptimized record validation exceeds them.
-          threads=4
-          opt=()
-          case "$BICDB_CORE_TEST_FILTER" in
-            *distribution_native_host*|*rf3_fixture*|*native_registered_fifth*|*hot_policy_tests*|*learner_enrollment_tests*|*registered_image_baseline*|*fifth_data_path*)
-              threads=1
-              opt=(--config profile.dev.opt-level=1) ;;
-          esac
-          cargo test --config 'profile.dev.package."*".opt-level=2' "${opt[@]}" -p bicdb-core --lib --locked "$BICDB_CORE_TEST_FILTER" -- --test-threads="$threads" --show-output \
+          cargo test --config 'profile.dev.package."*".opt-level=2' -p bicdb-core --lib --locked "$BICDB_CORE_TEST_FILTER" -- --test-threads="$RUST_TEST_THREADS" --show-output \
             2>&1 | tee "$RUNNER_TEMP/native-core-evidence/tests.log"
       - name: Retain focused source, log and opted-in fault-state evidence
         if: always()

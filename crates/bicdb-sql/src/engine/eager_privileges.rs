@@ -100,7 +100,7 @@ impl SqlEngine<'_> {
                     return Ok(());
                 }
                 // A CTE bound by an enclosing statement (view or routine).
-                if self.cte(&name).is_some() || is_virtual_table(&name) {
+                if self.cte(&name).is_some() || is_bound_virtual_table(self.db_ref(), &name) {
                     return Ok(());
                 }
                 if let Some(view) = load_view(self.db_ref(), &name)? {

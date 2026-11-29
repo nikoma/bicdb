@@ -7,7 +7,8 @@ use sqlparser::ast::{
     WildcardAdditionalOptions,
 };
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::tokenizer::Token;
+use sqlparser::keywords::Keyword;
+use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UpdateMatchPolicy {
@@ -34,6 +35,15 @@ impl SqlSession<'_> {
     pub(super) fn execute_merge(&mut self, merge: &Merge) -> Result<SqlResult> {
         let _overriding = super::insert_overriding::MergeScope::enter();
         let oracle = oracle::preview_routine_language_enabled(self.db_ref())?;
+        let joined = if !oracle && matches!(merge.source, TableFactor::NestedJoin { .. }) {
+            Some(prepare_joined_merge(&self.sql_engine(), merge)?)
+        } else {
+            None
+        };
+        let _temporary_types = joined
+            .as_ref()
+            .map(|_| crate::eval::suspend_expr_type_scope());
+        let merge = joined.as_ref().unwrap_or(merge);
         if !oracle && !is_single_matched_update(merge) {
             let owned = std::mem::replace(&mut self.ir_owned_statement, false);
             let result = self.execute_postgres_merge(merge);
@@ -415,6 +425,308 @@ fn merge_source_qualifier(source: &TableFactor) -> Result<String> {
     }
 }
 
+struct MergeJoinRelation {
+    qualifiers: Vec<Vec<String>>,
+    columns: Vec<(String, Option<String>)>,
+}
+
+fn merge_join_relation(engine: &SqlEngine<'_>, factor: &TableFactor) -> Result<MergeJoinRelation> {
+    let qualifiers = match factor {
+        TableFactor::Table {
+            name,
+            alias: None,
+            args: None,
+            ..
+        } => {
+            let full = object_name_parts(name);
+            let short = vec![full
+                .last()
+                .cloned()
+                .ok_or_else(|| SqlError::InvalidSql("empty MERGE relation name".into()))?];
+            if full == short {
+                vec![full]
+            } else {
+                vec![full, short]
+            }
+        }
+        TableFactor::Table {
+            alias: Some(alias),
+            args: None,
+            ..
+        }
+        | TableFactor::Derived {
+            alias: Some(alias),
+            lateral: false,
+            ..
+        } => {
+            vec![vec![ident_value(&alias.name)]]
+        }
+        _ => {
+            return Err(SqlError::Unsupported(
+                "joined MERGE requires table or aliased subquery inputs".into(),
+            ))
+        }
+    };
+    let mut relations = Vec::new();
+    let _ = engine.collect_relation_columns(factor, &mut relations);
+    let [relation] = relations.as_slice() else {
+        return Err(SqlError::Unsupported(
+            "could not describe a joined MERGE input".into(),
+        ));
+    };
+    Ok(MergeJoinRelation {
+        qualifiers,
+        columns: relation.columns.clone(),
+    })
+}
+
+fn bind_merge_join_expr(
+    expr: &mut Expr,
+    visible: &[&MergeJoinRelation],
+    null_qualified: &[&MergeJoinRelation],
+    qualify_bare: bool,
+) -> Result<()> {
+    if expr_contains_subquery(expr) {
+        return Err(SqlError::Unsupported(
+            "subqueries in joined MERGE expressions are not supported".into(),
+        ));
+    }
+    use std::ops::ControlFlow;
+    let flow = sqlparser::ast::visit_expressions_mut(expr, |expr| {
+        let parts = match expr {
+            Expr::Identifier(ident) => vec![ident_value(ident)],
+            Expr::CompoundIdentifier(parts) => parts.iter().map(ident_value).collect(),
+            Expr::QualifiedWildcard(..) | Expr::Wildcard(_) => {
+                return ControlFlow::Break(SqlError::Unsupported(
+                    "whole-row references in joined MERGE expressions are not supported".into(),
+                ));
+            }
+            _ => return ControlFlow::Continue(()),
+        };
+        let Some((name, qualifier)) = parts.split_last() else {
+            return ControlFlow::Continue(());
+        };
+        let mut matches = visible
+            .iter()
+            .copied()
+            .map(|relation| (relation, false))
+            .chain(
+                null_qualified
+                    .iter()
+                    .copied()
+                    .filter(|_| !qualifier.is_empty())
+                    .map(|relation| (relation, true)),
+            )
+            .filter(|(relation, _)| {
+                qualifier.is_empty()
+                    || relation
+                        .qualifiers
+                        .iter()
+                        .any(|q| q.as_slice() == qualifier)
+            })
+            .flat_map(|(relation, null)| {
+                relation
+                    .columns
+                    .iter()
+                    .filter(move |(column, _)| column == name)
+                    .map(move |(_, kind)| (relation, kind, null))
+            });
+        let Some((relation, kind, null)) = matches.next() else {
+            let known_relation = visible.iter().chain(null_qualified).any(|relation| {
+                relation
+                    .qualifiers
+                    .iter()
+                    .any(|name| name.as_slice() == qualifier)
+            });
+            let missing_column = qualifier.is_empty() || known_relation;
+            let message = if missing_column {
+                format!("column \"{name}\" does not exist")
+            } else {
+                format!(
+                    "invalid reference to FROM-clause entry for table \"{}\"",
+                    qualifier.join(".")
+                )
+            };
+            return ControlFlow::Break(SqlError::data_exception(
+                if missing_column { "42703" } else { "42P01" },
+                message,
+                None,
+            ));
+        };
+        if matches.next().is_some() {
+            return ControlFlow::Break(SqlError::data_exception(
+                "42702",
+                format!("column reference \"{name}\" is ambiguous"),
+                None,
+            ));
+        }
+        if null {
+            let Some(data_type) = kind
+                .as_deref()
+                .and_then(|kind| crate::pg_operators::parse_sql_data_type(kind).ok())
+            else {
+                return ControlFlow::Break(SqlError::Unsupported(
+                    "type of a null-extended MERGE source column is unknown".into(),
+                ));
+            };
+            *expr = Expr::Cast {
+                kind: sqlparser::ast::CastKind::Cast,
+                expr: Box::new(Expr::Value(Value::Null.into())),
+                data_type,
+                array: false,
+                format: None,
+            };
+        } else if qualify_bare && qualifier.is_empty() {
+            let alias = relation
+                .qualifiers
+                .last()
+                .and_then(|name| name.last())
+                .expect("visible relation alias");
+            *expr = Expr::CompoundIdentifier(vec![
+                Ident::with_quote('"', alias),
+                Ident::with_quote('"', name),
+            ]);
+        }
+        ControlFlow::Continue(())
+    });
+    match flow {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(error) => Err(error),
+    }
+}
+
+fn collect_joined_merge_inputs(
+    engine: &SqlEngine<'_>,
+    source: &mut TableFactor,
+    inputs: &mut Vec<MergeJoinRelation>,
+) -> Result<()> {
+    let TableFactor::NestedJoin {
+        table_with_joins,
+        alias,
+    } = source
+    else {
+        match source {
+            TableFactor::Table {
+                name, args: None, ..
+            } => {
+                let table =
+                    resolve_session_relation_name_if_exists(engine.db_ref(), &relation_name(name)?);
+                engine.require_relation_privilege(&table, "SELECT")?;
+            }
+            TableFactor::Derived { subquery, .. } => engine.authorize_read_relations(subquery)?,
+            _ => {}
+        }
+        inputs.push(merge_join_relation(engine, source)?);
+        return Ok(());
+    };
+    if alias.is_some() {
+        return Err(SqlError::Unsupported(
+            "aliases on nested joins are not supported".into(),
+        ));
+    }
+    let first = inputs.len();
+    collect_joined_merge_inputs(engine, &mut table_with_joins.relation, inputs)?;
+    for join in &mut table_with_joins.joins {
+        collect_joined_merge_inputs(engine, &mut join.relation, inputs)?;
+        let Some(JoinConstraint::On(predicate)) = merge_join_constraint(&mut join.join_operator)
+        else {
+            return Err(SqlError::Unsupported(
+                "joined MERGE requires explicit JOIN ON conditions".into(),
+            ));
+        };
+        let visible = inputs[first..].iter().collect::<Vec<_>>();
+        bind_merge_join_expr(predicate, &visible, &[], false)?;
+    }
+    Ok(())
+}
+
+fn merge_join_constraint(operator: &mut JoinOperator) -> Option<&mut JoinConstraint> {
+    match operator {
+        JoinOperator::Join(constraint)
+        | JoinOperator::Inner(constraint)
+        | JoinOperator::Left(constraint)
+        | JoinOperator::LeftOuter(constraint)
+        | JoinOperator::Right(constraint)
+        | JoinOperator::RightOuter(constraint)
+        | JoinOperator::FullOuter(constraint) => Some(constraint),
+        _ => None,
+    }
+}
+
+fn prepare_joined_merge(engine: &SqlEngine<'_>, merge: &Merge) -> Result<Merge> {
+    let mut bound = merge.clone();
+    let target = merge_join_relation(engine, &bound.table)?;
+    let mut source = Vec::new();
+    collect_joined_merge_inputs(engine, &mut bound.source, &mut source)?;
+    let source_visible = source.iter().collect::<Vec<_>>();
+    let both = std::iter::once(&target)
+        .chain(source.iter())
+        .collect::<Vec<_>>();
+    let mut qualifiers = BTreeSet::new();
+    for relation in &both {
+        let alias = relation.qualifiers.last().expect("visible relation alias");
+        if !qualifiers.insert(alias) {
+            return Err(SqlError::data_exception(
+                "42712",
+                format!(
+                    "table name \"{}\" specified more than once",
+                    alias.join(".")
+                ),
+                None,
+            ));
+        }
+    }
+    let only_target = [&target];
+    bind_merge_join_expr(&mut bound.on, &both, &[], false)?;
+    for clause in &mut bound.clauses {
+        let (visible, null_qualified, qualify_bare): (
+            &[&MergeJoinRelation],
+            &[&MergeJoinRelation],
+            _,
+        ) = match clause.clause_kind {
+            MergeClauseKind::Matched => (&both, &[], false),
+            MergeClauseKind::NotMatched | MergeClauseKind::NotMatchedByTarget => {
+                (&source_visible, &[], true)
+            }
+            MergeClauseKind::NotMatchedBySource => (&only_target, &source_visible, true),
+        };
+        let bind =
+            |expr: &mut Expr| bind_merge_join_expr(expr, visible, null_qualified, qualify_bare);
+        if let Some(predicate) = &mut clause.predicate {
+            bind(predicate)?;
+        }
+        match &mut clause.action {
+            MergeAction::Update(update) if !is_do_nothing_update(update) => {
+                for assignment in &mut update.assignments {
+                    bind(&mut assignment.value)?;
+                }
+            }
+            MergeAction::Insert(insert) if insert_placeholder(insert).is_none() => {
+                if let MergeInsertKind::Values(values) = &mut insert.kind {
+                    for row in &mut values.rows {
+                        for value in row.iter_mut().filter(|value| !expr_is_default(value)) {
+                            bind(value)?;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(OutputClause::Returning { select_items, .. }) = &mut bound.output {
+        for item in select_items {
+            let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item
+            else {
+                return Err(SqlError::Unsupported(
+                    "wildcards in joined MERGE RETURNING are not supported".into(),
+                ));
+            };
+            bind_merge_join_expr(expr, &both, &[], false)?;
+        }
+    }
+    Ok(bound)
+}
+
 /// PostgreSQL scopes each WHEN clause: NOT MATCHED [BY TARGET] sees only the
 /// source, NOT MATCHED BY SOURCE only the target.
 fn reject_hidden_relation_reference(expr: &Expr, hidden: &str) -> Result<()> {
@@ -557,8 +869,13 @@ impl SqlSession<'_> {
                 MergeStep::Nothing => {}
             }
         }
-        let source_qualifier = merge_source_qualifier(&merge.source)?;
-        if source_qualifier == alias {
+        let joined_source = matches!(merge.source, TableFactor::NestedJoin { alias: None, .. });
+        let source_qualifier = if joined_source {
+            SOURCE_CTE.to_string()
+        } else {
+            merge_source_qualifier(&merge.source)?
+        };
+        if !joined_source && source_qualifier == alias {
             return Err(SqlError::data_exception(
                 "42712",
                 format!("table name \"{alias}\" specified more than once"),
@@ -569,6 +886,7 @@ impl SqlSession<'_> {
             let hidden = match clause.when {
                 MergeWhen::Matched => continue,
                 MergeWhen::NotMatchedByTarget => &alias,
+                MergeWhen::NotMatchedBySource if joined_source => continue,
                 MergeWhen::NotMatchedBySource => &source_qualifier,
             };
             if let Some(predicate) = clause.predicate {
@@ -667,7 +985,15 @@ impl SqlSession<'_> {
         // condition holds. A target row may be changed only once.
         let engine = self.sql_engine_with_ctes(ctes.clone());
         let (_pair_scope, pair_context) = engine.bound_row_context(pair_columns.as_ref());
-        let (_source_scope, source_context) = engine.bound_row_context(&source.columns);
+        let (source_scope, source_context) = engine.bound_row_context(&source.columns);
+        let joined_cte = joined_source.then(|| {
+            (
+                source_scope,
+                engine
+                    .slot_column_types(&source.columns[..source_width])
+                    .to_vec(),
+            )
+        });
         let (_target_scope, target_context) = engine.bound_row_context(target_columns.as_ref());
         let choose = |when: MergeWhen, row: &SlotRow, context: &BoundRowContext| {
             for (index, clause) in clauses.iter().enumerate() {
@@ -803,7 +1129,21 @@ impl SqlSession<'_> {
                 }
                 row
             };
-        let source_cte = merge_source_cte(&source, source_width, &source_qualifier);
+        let source_cte = merge_source_cte(&source, source_width, &source_qualifier, joined_cte);
+        if joined_source {
+            for clause in &clauses {
+                if let MergeStep::Insert {
+                    values: Some(values),
+                    ..
+                } = &clause.step
+                {
+                    for value in values.iter().filter(|value| !expr_is_default(value)) {
+                        let mut expression = value.clone();
+                        source_cte.bind_joined_insert_expr(&mut expression)?;
+                    }
+                }
+            }
+        }
         let mut originals: HashMap<i64, SlotRow> = HashMap::new();
         let mut returned = Vec::new();
         let mut total = 0usize;
@@ -1010,7 +1350,9 @@ impl SqlSession<'_> {
                     continue;
                 }
                 insert_columns.push(name);
-                expressions.push(value.clone());
+                let mut expression = value.clone();
+                source.bind_joined_insert_expr(&mut expression)?;
+                expressions.push(expression);
             }
         }
         let returning_sql = if returning { " RETURNING *" } else { "" };
@@ -1066,7 +1408,8 @@ impl SqlSession<'_> {
                         .iter()
                         .map(|ordinal| source.rows[*ordinal].clone())
                         .collect(),
-                ),
+                )
+                .with_column_types(source.column_types.clone()),
             );
             if super::insert_overriding::merge_overriding()
                 == Some(super::insert_overriding::Overriding::System)
@@ -1094,9 +1437,59 @@ struct MergeSourceCte {
     slots: Vec<usize>,
     names: Vec<String>,
     rows: Vec<Vec<SqlValue>>,
+    column_types: Vec<Option<String>>,
+    joined_scope: Option<BoundExprScope>,
 }
 
-fn merge_source_cte(source: &RowSet, width: usize, qualifier: &str) -> MergeSourceCte {
+impl MergeSourceCte {
+    fn bind_joined_insert_expr(&self, expr: &mut Expr) -> Result<()> {
+        let Some(scope) = &self.joined_scope else {
+            return Ok(());
+        };
+        use std::ops::ControlFlow;
+        match sqlparser::ast::visit_expressions_mut(expr, |expr| {
+            let Expr::CompoundIdentifier(parts) = expr else {
+                return ControlFlow::Continue(());
+            };
+            let parts = parts.iter().map(ident_value).collect::<Vec<_>>();
+            let Some(name) = scope
+                .column_id(&parts)
+                .and_then(|column| self.names.get(column.0))
+            else {
+                return ControlFlow::Break(SqlError::Unsupported(format!(
+                    "could not bind MERGE source column {}",
+                    parts.join(".")
+                )));
+            };
+            *expr = Expr::Identifier(Ident::with_quote('"', name));
+            ControlFlow::Continue(())
+        }) {
+            ControlFlow::Continue(()) => Ok(()),
+            ControlFlow::Break(error) => Err(error),
+        }
+    }
+}
+
+fn merge_source_cte(
+    source: &RowSet,
+    width: usize,
+    qualifier: &str,
+    joined: Option<(BoundExprScope, Vec<Option<String>>)>,
+) -> MergeSourceCte {
+    if let Some((scope, column_types)) = joined {
+        return MergeSourceCte {
+            qualifier: qualifier.to_string(),
+            slots: (0..width).collect(),
+            names: (0..width).map(|slot| format!("slot {slot}")).collect(),
+            rows: source
+                .rows
+                .iter()
+                .map(|row| row[..width].to_vec())
+                .collect(),
+            column_types,
+            joined_scope: Some(scope),
+        };
+    }
     let mut slots = Vec::new();
     let mut names = Vec::new();
     for (slot, column) in source.columns[..width].iter().enumerate() {
@@ -1128,6 +1521,8 @@ fn merge_source_cte(source: &RowSet, width: usize, qualifier: &str) -> MergeSour
         slots,
         names,
         rows,
+        column_types: Vec::new(),
+        joined_scope: None,
     }
 }
 
@@ -1143,9 +1538,16 @@ pub(crate) fn rewrite_merge_parse_compat(input: &str) -> Option<String> {
             .windows(needle.len())
             .any(|window| window.eq_ignore_ascii_case(needle))
     };
-    if !contains(b"merge") || !(contains(b"nothing") || contains(b"default")) {
+    if !contains(b"merge") {
         return None;
     }
+    let joined = contains(b"join")
+        .then(|| wrap_merge_join_sources(input))
+        .flatten();
+    if !(contains(b"nothing") || contains(b"default")) {
+        return joined;
+    }
+    let input = joined.as_deref().unwrap_or(input);
     let source = tokens_with_source(&PostgreSqlDialect {}, input)?;
     let word = |index: usize| -> Option<String> {
         match source.get(index).map(|(token, _)| token) {
@@ -1223,7 +1625,86 @@ pub(crate) fn rewrite_merge_parse_compat(input: &str) -> Option<String> {
         out.push_str(source[index].1);
         index += 1;
     }
-    changed.then_some(out)
+    changed.then_some(out).or(joined)
+}
+
+/// sqlparser's MERGE stores one TableFactor. Its FROM parser can consume the
+/// entire joined source; the next token is the outer MERGE ON. Parentheses
+/// turn that exact source text into an unaliased NestedJoin in the MERGE AST.
+fn wrap_merge_join_sources(input: &str) -> Option<String> {
+    let source = tokens_with_source(&PostgreSqlDialect {}, input)?;
+    let mut first = 0;
+    let mut depth = 0i32;
+    let mut edits = Vec::new();
+    for (index, (token, _)) in source.iter().enumerate() {
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::SemiColon if depth == 0 => {
+                first = index + 1;
+                continue;
+            }
+            _ => {}
+        }
+        if first != index {
+            continue;
+        }
+        if matches!(token, Token::Whitespace(_)) {
+            first += 1;
+            continue;
+        }
+        let Token::Word(word) = token else {
+            continue;
+        };
+        if word.keyword != Keyword::MERGE {
+            continue;
+        }
+        let tokens = source[index..]
+            .iter()
+            .take_while(|(token, _)| !matches!(token, Token::SemiColon))
+            .enumerate()
+            .map(|(offset, (token, _))| {
+                let location = Location::new(1, (index + offset + 1) as u64);
+                TokenWithSpan::new(token.clone(), Span::new(location, location))
+            })
+            .collect();
+        let mut parser = sqlparser::parser::Parser::new(&PostgreSqlDialect {})
+            .with_tokens_with_locations(tokens);
+        parser.parse_keyword(Keyword::MERGE);
+        parser.parse_keyword(Keyword::INTO);
+        if parser.parse_table_factor().is_err() || !parser.parse_keyword(Keyword::USING) {
+            continue;
+        }
+        let start = parser.peek_token().span.start.column.saturating_sub(1) as usize;
+        let Ok(join) = parser.parse_table_and_joins() else {
+            continue;
+        };
+        let end = parser.peek_token().span.start.column.saturating_sub(1) as usize;
+        if !join.joins.is_empty()
+            && parser.parse_keyword(Keyword::ON)
+            && parser.parse_expr().is_ok()
+            && parser.parse_keyword(Keyword::WHEN)
+        {
+            edits.push((start, end));
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let mut output = String::with_capacity(input.len() + 3 * edits.len());
+    let mut edits = edits.into_iter().peekable();
+    for (index, (_, text)) in source.iter().enumerate() {
+        if let Some(&(start, end)) = edits.peek() {
+            if index == start {
+                output.push('(');
+            } else if index == end {
+                output.push_str(") ");
+                edits.next();
+            }
+        }
+        output.push_str(text);
+    }
+    Some(output)
 }
 
 #[cfg(test)]

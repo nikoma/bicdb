@@ -91,16 +91,17 @@ use bicdb_core::{
 use bicdb_sql::{
     copy_cluster_role_catalog, ensure_primary_key_indexes, ensure_unique_constraint_indexes,
     format_pg_lsn, infer_parameter_types, infer_query_result_column_metadata,
-    infer_query_result_columns_for_describe, infer_query_result_types, is_role_membership_ddl,
-    parse_database_ddl, parse_pg_canonical_special, parse_transaction_control_for_profile,
-    pg_type_from_data_type, postgres_jsonb_text, routine_exception_counts_snapshot,
-    split_sql_statements, DatabaseDdl, PgBinaryCodec, PgBitString, PgCanonicalValue, PgDate,
-    PgFloat8, PgGeometric, PgInterval, PgIpAddress, PgMacAddress, PgNetwork, PgNetworkKind,
-    PgNumeric, PgPoint, PgRange, PgRangeBound, PgSnapshot, PgTime, PgTimeTz, PgTimestamp,
-    PgTsQuery, PgTsVector, PreparedStatementCatalog, PreparedStatementCatalogEntry,
-    PreparedStatementCatalogScope, SqlError, SqlErrorField, SqlResult, SqlRowStream, SqlSession,
-    SqlSessionCatalogCache, SqlSessionDdlUndoLog, SqlSessionGucState, SqlSessionRuntime, SqlValue,
-    TransactionControl, POSTGRES_COMPATIBILITY_VERSION, POSTGRES_COMPATIBILITY_VERSION_NUM,
+    infer_query_result_columns_for_describe_with_session, infer_query_result_types,
+    is_role_membership_ddl, parse_database_ddl, parse_pg_canonical_special,
+    parse_transaction_control_for_profile, pg_type_from_data_type, postgres_jsonb_text,
+    routine_exception_counts_snapshot, split_sql_statements, DatabaseDdl, PgBinaryCodec,
+    PgBitString, PgCanonicalValue, PgDate, PgFloat8, PgGeometric, PgInterval, PgIpAddress,
+    PgMacAddress, PgNetwork, PgNetworkKind, PgNumeric, PgPoint, PgRange, PgRangeBound, PgSnapshot,
+    PgTime, PgTimeTz, PgTimestamp, PgTsQuery, PgTsVector, PreparedStatementCatalog,
+    PreparedStatementCatalogEntry, PreparedStatementCatalogScope, SqlBackendActivity, SqlError,
+    SqlErrorField, SqlResult, SqlRowStream, SqlSession, SqlSessionCatalogCache,
+    SqlSessionDdlUndoLog, SqlSessionGucState, SqlSessionRuntime, SqlValue, TransactionControl,
+    POSTGRES_COMPATIBILITY_VERSION, POSTGRES_COMPATIBILITY_VERSION_NUM,
 };
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
@@ -947,6 +948,45 @@ pub struct ServerConnectionSnapshot {
     pub in_transaction: bool,
 }
 
+fn truncate_activity_text(value: &str, max_bytes: usize) -> &str {
+    let mut end = value.len().min(max_bytes);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+/// Permanent disconnect state is separate from the one-shot query
+/// cancellation token, which the protocol loop may clear at a boundary.
+#[derive(Debug)]
+struct BackendTermination {
+    requested: AtomicBool,
+    cancel: Arc<AtomicBool>,
+    socket: Arc<TcpStream>,
+}
+
+impl BackendTermination {
+    fn request(&self) -> bool {
+        if self.requested.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.cancel.store(true, Ordering::Release);
+        self.socket.shutdown(std::net::Shutdown::Both).is_ok()
+    }
+}
+
+#[derive(Debug)]
+struct RegisteredConnectionSnapshot {
+    operational: ServerConnectionSnapshot,
+    database: Option<String>,
+    application_name: String,
+    failed_transaction: bool,
+    delegation_protected: bool,
+    termination: Option<Arc<BackendTermination>>,
+}
+
+type ConnectionRegistry = Arc<Mutex<HashMap<u64, RegisteredConnectionSnapshot>>>;
+
 #[derive(Debug)]
 pub struct PgWireServer {
     path: PathBuf,
@@ -990,7 +1030,7 @@ pub struct PgWireServer {
     /// A handle to each session's socket, so `DROP DATABASE ... WITH (FORCE)`
     /// can terminate the database's other sessions, including idle ones
     /// blocked in a read.
-    terminable_sessions: Mutex<HashMap<u64, TcpStream>>,
+    terminable_sessions: Mutex<HashMap<u64, Arc<TcpStream>>>,
     /// Status of the connectors this server runs.
     connectors: connectors::ConnectorRegistry,
     active_connections_by_ip: Mutex<HashMap<IpAddr, usize>>,
@@ -1059,7 +1099,7 @@ pub struct PgWireServer {
     cursor_memory_bytes: AtomicUsize,
     spilled_to_disk_bytes: AtomicU64,
     last_checkpoint: Mutex<Option<i64>>,
-    connections: Mutex<HashMap<u64, ServerConnectionSnapshot>>,
+    connections: ConnectionRegistry,
     cancel_tokens: Mutex<HashMap<(i32, i32), Arc<AtomicBool>>>,
     /// Open `SUBSCRIBE` statements.
     live_subscriptions: AtomicU64,
@@ -1863,7 +1903,7 @@ fn initialize_client_with_server_admitted(
     admission: ConnectionAdmission,
 ) -> Result<InitializedClient> {
     configure_accepted_socket(&stream);
-    let terminator = stream.try_clone().ok();
+    let terminator = stream.try_clone().ok().map(Arc::new);
     let mut stream = ClientStream::plain(stream);
     stream.set_nonblocking(false)?;
     let authentication_deadline = Instant::now() + server.config.authentication_timeout;
@@ -1906,6 +1946,7 @@ fn initialize_client_with_server_admitted(
         Some(peer_addr.to_string()),
         security_context,
     );
+    state.database = Some(startup.database.clone());
     state
         .session_state
         .insert_session_guc("database".to_string(), startup.database.clone());
@@ -1963,6 +2004,14 @@ fn initialize_client_with_server_admitted(
         peer_addr.ip().to_string(),
     );
     state.cancel_token = cancel_token;
+    state.backend_termination = terminator.as_ref().map(|socket| {
+        Arc::new(BackendTermination {
+            requested: AtomicBool::new(false),
+            cancel: Arc::clone(&state.cancel_token),
+            socket: Arc::clone(socket),
+        })
+    });
+
     data_server
         .connections
         .lock()
@@ -2241,6 +2290,10 @@ async fn handle_plain_client_async(
             let mut client_stream = ClientStream::plain(std_stream);
             let mut keep_open = true;
             for (tag, payload) in messages {
+                if message_state.termination_requested() {
+                    keep_open = false;
+                    break;
+                }
                 message_state.observe_request(payload.len());
                 enforce_connection_memory(&message_state, &server_for_message.config)?;
                 server_for_message
@@ -2504,7 +2557,7 @@ fn handle_client_loop(
 ) -> Result<()> {
     let mut last_activity = Instant::now();
     loop {
-        if server.is_shutdown_requested() {
+        if server.is_shutdown_requested() || state.termination_requested() {
             let _ = stream.flush();
             cleanup_portals(server, state);
             return Ok(());
@@ -2570,6 +2623,9 @@ fn handle_frontend_message(
     tag: u8,
     payload: Vec<u8>,
 ) -> Result<bool> {
+    if state.termination_requested() {
+        return Ok(false);
+    }
     // Float results are written with the connection's extra_float_digits
     // (a SET inside this message updates it for the rest of the message).
     let _float_digits = bicdb_sql::ExtraFloatDigitsScope::enter(
@@ -3249,8 +3305,12 @@ struct ConnectionState {
     replica_tx_watermark: Option<Instant>,
     delegation_challenge: Option<String>,
     delegated_identity: Option<delegation::DelegatedIdentity>,
+    /// A pooled connection may retain a delegate's session-level settings
+    /// after the transaction restores the gateway identity.
+    activity_delegation_protected: bool,
     connection_id: u64,
     user: String,
+    database: Option<String>,
     security_context: Option<SecurityContext>,
     peer_addr: Option<String>,
     connected_at: i64,
@@ -3300,6 +3360,7 @@ struct ConnectionState {
     /// protocol messages.
     copy_in_discarding: bool,
     cancel_token: Arc<AtomicBool>,
+    backend_termination: Option<Arc<BackendTermination>>,
     // Highest commit_seq this connection has committed. Used as the snapshot
     // floor for subsequent transactions so the connection reads — and does not
     // spuriously self-conflict against — its own writes while the contiguous
@@ -3392,8 +3453,10 @@ impl ConnectionState {
             replica_tx_watermark: None,
             delegation_challenge: None,
             delegated_identity: None,
+            activity_delegation_protected: false,
             connection_id,
             user,
+            database: None,
             security_context,
             peer_addr,
             connected_at: unix_timestamp(),
@@ -3430,21 +3493,36 @@ impl ConnectionState {
             pending_notices: Vec::new(),
             copy_in_discarding: false,
             cancel_token: Arc::new(AtomicBool::new(false)),
+            backend_termination: None,
             last_commit_seq: 0,
         }
     }
 
-    fn snapshot(&self) -> ServerConnectionSnapshot {
-        ServerConnectionSnapshot {
-            connection_id: self.connection_id,
-            user: self.user.clone(),
-            peer_addr: self.peer_addr.clone(),
-            connected_at: self.connected_at,
-            last_query_at: self.last_query_at,
-            active_query: self.active_query.clone(),
-            queries_executed: self.queries_executed,
-            failed_queries: self.failed_queries,
-            in_transaction: self.in_transaction,
+    fn snapshot(&self) -> RegisteredConnectionSnapshot {
+        RegisteredConnectionSnapshot {
+            operational: ServerConnectionSnapshot {
+                connection_id: self.connection_id,
+                user: self.user.clone(),
+                peer_addr: self.peer_addr.clone(),
+                connected_at: self.connected_at,
+                last_query_at: self.last_query_at,
+                active_query: self.active_query.clone(),
+                queries_executed: self.queries_executed,
+                failed_queries: self.failed_queries,
+                in_transaction: self.in_transaction,
+            },
+            database: self.database.clone(),
+            failed_transaction: self.failed_transaction,
+            delegation_protected: self.activity_delegation_protected,
+            termination: self.backend_termination.clone(),
+            application_name: truncate_activity_text(
+                self.session_state
+                    .session_gucs()
+                    .get("application_name")
+                    .map_or("", String::as_str),
+                63,
+            )
+            .to_owned(),
         }
     }
 
@@ -3545,6 +3623,12 @@ impl ConnectionState {
             .saturating_add(copy_in)
             .saturating_add(self.active_request_bytes)
             .saturating_add(self.catalog_cache.large_object_retained_bytes())
+    }
+
+    fn termination_requested(&self) -> bool {
+        self.backend_termination
+            .as_ref()
+            .is_some_and(|backend| backend.requested.load(Ordering::Acquire))
     }
 
     fn take_cancel_request(&self) -> bool {
@@ -4541,7 +4625,13 @@ fn register_sql_prepared_statement(
                     std::mem::take(&mut param_type_oids),
                     inferred,
                 )?;
-                Ok(prepared_catalog_result_oids(&db, bound, &param_type_oids))
+                Ok(prepared_catalog_result_oids(
+                    &db,
+                    bound,
+                    &param_type_oids,
+                    &state.session_state,
+                    Some(&temp_schema),
+                ))
             })?;
         state.prepared_catalog.insert(
             name.clone(),
@@ -4736,6 +4826,7 @@ fn execute_server_sql_for_describe(server: &Arc<PgWireServer>, sql: &str) -> Res
         &SqlSessionGucState::default(),
         None,
         &mut SqlSessionCatalogCache::default(),
+        None,
     )
 }
 
@@ -4745,6 +4836,24 @@ fn execute_server_sql_for_describe_with_session(
     session_state: &SqlSessionGucState,
     security_context: Option<&SecurityContext>,
     catalog_cache: &mut SqlSessionCatalogCache,
+) -> Result<SqlResult> {
+    execute_server_sql_for_describe_with_temp(
+        server,
+        sql,
+        session_state,
+        security_context,
+        catalog_cache,
+        None,
+    )
+}
+
+fn execute_server_sql_for_describe_with_temp(
+    server: &Arc<PgWireServer>,
+    sql: &str,
+    session_state: &SqlSessionGucState,
+    security_context: Option<&SecurityContext>,
+    catalog_cache: &mut SqlSessionCatalogCache,
+    temp_schema: Option<&str>,
 ) -> Result<SqlResult> {
     let user = session_state
         .session_gucs()
@@ -4770,6 +4879,7 @@ fn execute_server_sql_for_describe_with_session(
         session_state,
         security_context,
         catalog_cache,
+        temp_schema,
     )?;
     bicdb_core::query_budget::observe(result.memory_estimate());
     bicdb_core::query_budget::check()?;
@@ -4782,6 +4892,7 @@ fn execute_server_sql_for_describe_inner(
     session_state: &SqlSessionGucState,
     security_context: Option<&SecurityContext>,
     catalog_cache: &mut SqlSessionCatalogCache,
+    temp_schema: Option<&str>,
 ) -> Result<SqlResult> {
     let _description = bicdb_sql::SqlDescriptionScope::enter();
     if let Some(result) = delegation::delegation_description(sql)? {
@@ -4794,7 +4905,12 @@ fn execute_server_sql_for_describe_inner(
         let db = server.read_db_for_transaction_progress()?;
         let description =
             catalog_cache.with_schema_cache(&db, || -> Result<Option<SqlResult>> {
-                if let Some(columns) = infer_query_result_columns_for_describe(&db, sql)? {
+                if let Some(columns) = infer_query_result_columns_for_describe_with_session(
+                    &db,
+                    sql,
+                    session_state.session_gucs(),
+                    temp_schema,
+                )? {
                     let (names, types): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
                     let mut result = SqlResult::empty(names).with_column_types(types);
                     if let Some(metadata) = infer_query_result_column_metadata(&db, sql)? {
@@ -5499,7 +5615,14 @@ fn with_connection_guc_state<'db>(
         .with_runtime(Arc::new(PgWireSqlRuntime {
             connection_id: state.connection_id,
             in_transaction: state.in_transaction,
+            caller_delegated: state.delegated_identity.is_some(),
+            caller_delegation_protected: state.activity_delegation_protected,
+            authenticated_role: state.user.clone(),
+            authenticated_transport: state.backend_termination.is_some(),
+            auth_path: server.auth_path.clone(),
             advisory_locks: Arc::clone(&server.advisory_locks),
+            connections: Arc::clone(&server.connections),
+            cluster: server.cluster.clone(),
         }))
 }
 

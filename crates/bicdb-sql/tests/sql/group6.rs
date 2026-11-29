@@ -3178,6 +3178,32 @@ fn postgres_keyless_partitioned_tables_use_hidden_internal_row_id() {
 }
 
 #[test]
+fn postgres_partition_index_only_rejects_missing_keys_from_the_legacy_fixture() {
+    let (_dir, mut db) = empty_test_db();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute(
+            "CREATE TABLE analytics_cycle_analytics_issue_stage_events
+             (id bigint, partition_id bigint NOT NULL, PRIMARY KEY(id, partition_id))
+             PARTITION BY HASH (partition_id)",
+        )
+        .unwrap();
+    let error = session
+        .execute(
+            "CREATE INDEX index_issue_stage_events_project_duration
+             ON ONLY analytics_cycle_analytics_issue_stage_events USING btree (
+               stage_event_hash_id, project_id, end_event_timestamp, issue_id, start_event_timestamp
+             ) WHERE (end_event_timestamp IS NOT NULL)",
+        )
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "42703");
+    assert_eq!(
+        error.postgres_message(),
+        "column \"stage_event_hash_id\" does not exist"
+    );
+}
+
+#[test]
 fn postgres_attach_partition_is_metadata_only() {
     let (_dir, mut db) = empty_test_db();
     let mut session = SqlSession::new(&mut db);
@@ -3188,14 +3214,18 @@ fn postgres_attach_partition_is_metadata_only() {
     session
         .execute(
             "CREATE TABLE analytics_cycle_analytics_issue_stage_events \
-             (id bigint, partition_id bigint NOT NULL, PRIMARY KEY(id, partition_id)) \
+             (id bigint, partition_id bigint NOT NULL, stage_event_hash_id bigint, project_id bigint,
+              end_event_timestamp timestamp, issue_id bigint, start_event_timestamp timestamp,
+              PRIMARY KEY(id, partition_id)) \
              PARTITION BY HASH (partition_id)",
         )
         .unwrap();
     session
         .execute(
             "CREATE TABLE gitlab_partitions_static.analytics_cycle_analytics_issue_stage_events_00 \
-             (id bigint, partition_id bigint NOT NULL, PRIMARY KEY(id, partition_id))",
+             (id bigint, partition_id bigint NOT NULL, stage_event_hash_id bigint, project_id bigint,
+              end_event_timestamp timestamp, issue_id bigint, start_event_timestamp timestamp,
+              PRIMARY KEY(id, partition_id))",
         )
         .unwrap();
     assert_eq!(
@@ -3281,15 +3311,15 @@ fn postgres_attach_partition_is_metadata_only() {
     );
     let index_metadata = session
         .execute(
-            "SELECT indexprs
+            "SELECT indpred
              FROM pg_catalog.pg_index
-             WHERE indexprs IS NOT NULL",
+             WHERE indexrelid = 'index_issue_stage_events_project_duration'::regclass",
         )
         .unwrap();
-    assert!(index_metadata.rows.iter().any(|row| {
-        row[0].to_cell().contains("stage_event_hash_id")
-            && row[0].to_cell().contains("end_event_timestamp IS NOT NULL")
-    }));
+    assert!(index_metadata
+        .rows
+        .iter()
+        .any(|row| { row[0].to_cell().contains("end_event_timestamp IS NOT NULL") }));
 
     assert_eq!(
         session

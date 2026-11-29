@@ -443,6 +443,8 @@ impl BicDb {
     /// Moves one catalog entry, publishing the collection catalog (with
     /// `renamed_from`) before the index catalog.
     fn rename_collection_entry(&mut self, old: &str, new: &str) -> Result<()> {
+        self.cleanup_collection_paged_btree_reindexes(old)?;
+        self.cleanup_collection_paged_full_text_reindexes(old)?;
         let state = self
             .collections
             .remove(old)

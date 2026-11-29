@@ -183,9 +183,16 @@ fn catalog_alias_oid(
     schema: Option<&str>,
     name: &str,
     signature: Option<(Option<&str>, &str)>,
+    input: Option<&str>,
 ) -> Result<Option<i64>> {
     let path = schema.map_or_else(
-        || crate::search_path::current_schema_names(true),
+        || {
+            let path = crate::search_path::active_path();
+            crate::search_path::activity_lookup_path(path.as_deref())
+                .into_iter()
+                .filter(|schema| !crate::search_path::is_temp_schema(schema))
+                .collect()
+        },
         |schema| vec![schema.to_string()],
     );
     let authored = user_operators(db)?;
@@ -213,48 +220,240 @@ fn catalog_alias_oid(
     if let Some(signature) = signature {
         return Ok(visible.get(&signature).copied());
     }
+    if let Some(input) = input.filter(|_| visible.len() > 1) {
+        return Err(SqlError::data_exception_public(
+            "42725",
+            format!("more than one operator named {input}"),
+            None,
+        ));
+    }
     Ok((visible.len() == 1).then(|| *visible.values().next().expect("one visible operator")))
 }
 
-pub(crate) fn resolve_catalog_alias_oid(
-    db: &BicDb,
+type OperatorSignature = Option<(Option<String>, String)>;
+
+fn operator_reference_parts(
+    db: Option<&BicDb>,
     pg_type: &str,
     value: &str,
-) -> Result<Option<u32>> {
-    let (name, signature) = split_alias_signature(value);
-    let (schema, name) = alias_schema_and_name(name);
-    let signature = match (pg_type, signature.as_deref()) {
-        ("regoperator", Some([left, right])) => Some((
-            (!left.eq_ignore_ascii_case("NONE")).then_some(left.as_str()),
-            right.as_str(),
-        )),
-        ("regoper", None) => None,
-        _ => return Ok(None),
+) -> Result<(Option<String>, String, OperatorSignature)> {
+    let input_error = |message| SqlError::data_exception_public("22P02", message, None);
+    let mut quoted = false;
+    let open = value.char_indices().find_map(|(index, ch)| {
+        if ch == '"' {
+            quoted = !quoted;
+        }
+        (ch == '(' && !quoted).then_some(index)
+    });
+    let (name, args) = if pg_type == "regoperator" {
+        let open = open.ok_or_else(|| input_error("expected a left parenthesis"))?;
+        let args = value[open + 1..]
+            .trim_end()
+            .strip_suffix(')')
+            .ok_or_else(|| input_error("expected a right parenthesis"))?;
+        (&value[..open], Some(args))
+    } else {
+        (value, None)
     };
-    Ok(catalog_alias_oid(db, schema.as_deref(), &name, signature)?
-        .and_then(|oid| u32::try_from(oid).ok()))
+    let names = operator_reference_name_parts(name)?;
+    let (schema, name) = match names.as_slice() {
+        [name] if !name.is_empty() => (None, name.clone()),
+        [schema, name] if !schema.is_empty() && !name.is_empty() => {
+            (Some(schema.clone()), name.clone())
+        }
+        [] => return Err(invalid_operator_reference_name()),
+        [_, ..] if names.len() > 2 => {
+            return Err(SqlError::data_exception_public(
+                "0A000",
+                format!("cross-database references are not implemented: {name}"),
+                None,
+            ));
+        }
+        _ => return Err(invalid_operator_reference_name()),
+    };
+    let Some(args) = args else {
+        return Ok((schema, name, None));
+    };
+    let mut parser = Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(args)
+        .map_err(|_| input_error("improper type name"))?;
+    let mut types = Vec::new();
+    while parser.peek_token().token != Token::EOF {
+        let data_type = parser
+            .parse_data_type()
+            .map_err(|_| input_error("improper type name"))?;
+        let arg = data_type.to_string();
+        if arg.eq_ignore_ascii_case("none") {
+            types.push(None);
+        } else {
+            types.push(Some(operator_reference_type(db, &data_type, &arg)?));
+        }
+        if !parser.consume_token(&Token::Comma) {
+            parser
+                .expect_token(&Token::EOF)
+                .map_err(|_| input_error("improper type name"))?;
+            break;
+        }
+        if parser.peek_token().token == Token::EOF {
+            return Err(input_error("expected a type name"));
+        }
+    }
+    let signature = match types.as_mut_slice() {
+        [left, Some(right)] => Some((left.take(), std::mem::take(right))),
+        [_, None] => return Err(undefined_operator_alias(value)),
+        [_] => {
+            return Err(SqlError::coded(
+                "42P02",
+                "missing argument",
+                None,
+                Some("Use NONE to denote the missing argument of a unary operator.".into()),
+            ));
+        }
+        _ => {
+            return Err(SqlError::coded(
+                "54023",
+                "too many arguments",
+                None,
+                Some("Provide two argument types for operator.".into()),
+            ));
+        }
+    };
+    Ok((schema, name, signature))
+}
+
+fn invalid_operator_reference_name() -> SqlError {
+    SqlError::data_exception_public("42602", "invalid name syntax", None)
+}
+
+fn operator_reference_name_parts(name: &str) -> Result<Vec<String>> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    for (index, ch) in name.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            '.' if !quoted => {
+                parts.push(&name[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&name[start..]);
+    parts
+        .into_iter()
+        .map(|part| {
+            let part = part.trim();
+            if part.is_empty() || (!part.starts_with('"') && part.chars().any(char::is_whitespace))
+            {
+                return Err(invalid_operator_reference_name());
+            }
+            let entries =
+                sql_identifier_parts(part).map_err(|_| invalid_operator_reference_name())?;
+            let [entry] = entries.as_slice() else {
+                return Err(invalid_operator_reference_name());
+            };
+            Ok(entry.clone())
+        })
+        .collect()
+}
+
+fn operator_reference_type(db: Option<&BicDb>, data_type: &DataType, arg: &str) -> Result<String> {
+    let type_name = match data_type {
+        DataType::Custom(name, _) => name.to_string(),
+        _ => pg_type_from_data_type(data_type)
+            .map(|(name, _)| name)
+            .unwrap_or_else(|_| arg.to_string()),
+    };
+    let entry = if let Some(db) = db {
+        resolve_regtype_oid(db, &type_name)?
+    } else {
+        pg_type_regtype_name(&type_name).and_then(|kind| u32::try_from(pg_type_oid(&kind)).ok())
+    };
+    let Some(oid) = entry else {
+        return Err(SqlError::data_exception_public(
+            "42704",
+            format!("type \"{arg}\" does not exist"),
+            None,
+        ));
+    };
+    if matches!(data_type, DataType::Custom(_, modifiers) if !modifiers.is_empty()) {
+        return Err(SqlError::data_exception_public(
+            "42601",
+            format!("type modifier is not allowed for type \"{type_name}\""),
+            None,
+        ));
+    }
+    pg_type_modifier_from_data_type(data_type)?;
+    Ok(pg_type_name_by_oid(oid as i32)
+        .map(canonical_type)
+        .unwrap_or_else(|| canonical_type(&type_name)))
+}
+
+fn undefined_operator_alias(value: &str) -> SqlError {
+    SqlError::data_exception_public("42883", format!("operator does not exist: {value}"), None)
+}
+
+pub(crate) fn resolve_catalog_alias_oid(db: &BicDb, pg_type: &str, value: &str) -> Result<u32> {
+    let (schema, name, signature) = operator_reference_parts(Some(db), pg_type, value)?;
+    let signature = signature
+        .as_ref()
+        .map(|(left, right)| (left.as_deref(), right.as_str()));
+    catalog_alias_oid(db, schema.as_deref(), &name, signature, Some(value))?
+        .and_then(|oid| u32::try_from(oid).ok())
+        .ok_or_else(|| undefined_operator_alias(value))
+}
+
+pub(crate) fn resolve_builtin_operator_alias_oid(pg_type: &str, value: &str) -> Option<u32> {
+    let (schema, name, signature) = operator_reference_parts(None, pg_type, value).ok()?;
+    if schema
+        .as_deref()
+        .is_some_and(|schema| schema != "pg_catalog")
+    {
+        return None;
+    }
+    let mut matches = builtin_operators().iter().filter(|operator| {
+        operator.name == name
+            && signature.as_ref().is_none_or(|(left, right)| {
+                operator.left == left.as_deref() && operator.right == right.as_str()
+            })
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then(|| first.oid as u32)
 }
 
 pub(crate) fn render_catalog_alias(db: &BicDb, pg_type: &str, oid: i64) -> Result<Option<String>> {
     let operators = user_operators(db)?;
-    let Some(operator) = operators.iter().find(|operator| operator.oid() == oid) else {
+    let (schema, name, left, right) = if let Some(operator) = builtin_operators()
+        .iter()
+        .find(|operator| operator.oid == oid)
+    {
+        ("pg_catalog", operator.name, operator.left, operator.right)
+    } else if let Some(operator) = operators.iter().find(|operator| operator.oid() == oid) {
+        let id = &operator.id;
+        (
+            id.schema.as_str(),
+            id.name.as_str(),
+            id.left.as_deref(),
+            id.right.as_str(),
+        )
+    } else {
         return Ok(None);
     };
-    let id = &operator.id;
-    let signature = (id.left.as_deref(), id.right.as_str());
-    let visible = catalog_alias_oid(db, None, &id.name, Some(signature))? == Some(oid);
+    let signature = (pg_type == "regoperator").then_some((left, right));
+    let visible = catalog_alias_oid(db, None, name, signature, None)? == Some(oid);
     let name = if visible {
-        id.name.clone()
+        name.to_string()
     } else {
-        format!("{}.{}", pg_quote_ident(&id.schema), id.name)
+        format!("{}.{name}", pg_quote_ident(schema))
     };
     if pg_type == "regoper" {
         return Ok(Some(name));
     }
     Ok(Some(format!(
         "{name}({},{})",
-        id.left.as_deref().map(display_type).unwrap_or("NONE"),
-        display_type(&id.right)
+        left.map(display_type).unwrap_or("NONE"),
+        display_type(right)
     )))
 }
 

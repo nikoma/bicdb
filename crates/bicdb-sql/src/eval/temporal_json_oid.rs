@@ -113,41 +113,6 @@ pub(crate) fn split_alias_signature(value: &str) -> (&str, Option<Vec<String>>) 
     (&value[..open], Some(types))
 }
 
-pub(crate) fn resolve_regoperator_oid(pg_type: &str, value: &str) -> Result<Option<u32>> {
-    let (name, signature) = split_alias_signature(value);
-    if pg_type == "regoperator" && signature.is_none() {
-        return Ok(None);
-    }
-    let (schema, name) = alias_schema_and_name(name);
-    if !alias_schema_is(schema.as_deref(), "pg_catalog") {
-        return Ok(None);
-    }
-    let mut matches = REGOPERATOR_OBJECTS
-        .iter()
-        .filter(|(_, candidate, left, right)| {
-            *candidate == name
-                && signature.as_ref().is_none_or(|types| {
-                    types.as_slice() == [(*left).to_string(), (*right).to_string()]
-                })
-        });
-    let first = matches.next().map(|value| value.0);
-    if first.is_some() && matches.next().is_some() {
-        return Ok(None);
-    }
-    Ok(first)
-}
-
-pub(crate) fn resolve_regoperator_name(pg_type: &str, oid: i64) -> Option<String> {
-    let (_, name, left, right) = REGOPERATOR_OBJECTS
-        .iter()
-        .find(|(candidate, _, _, _)| i64::from(*candidate) == oid)?;
-    Some(if pg_type == "regoper" {
-        (*name).to_string()
-    } else {
-        format!("{name}({left},{right})")
-    })
-}
-
 pub(crate) fn undefined_oid_alias(pg_type: &str, value: &str) -> SqlError {
     let (state, object) = match pg_type {
         "regclass" => ("42P01", "relation"),

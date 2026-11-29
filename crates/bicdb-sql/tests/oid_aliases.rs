@@ -61,7 +61,7 @@ fn catalog_reference_aliases_resolve_store_and_render_as_oids() {
         ("regrole", "bicdb"),
         ("regconfig", "english"),
         ("regdictionary", "english_stem"),
-        ("regoperator", "+(int4,int4)"),
+        ("regoperator", "+(integer,integer)"),
     ]
     .into_iter()
     .enumerate()
@@ -125,7 +125,7 @@ fn signature_aliases_disambiguate_supported_overloads() {
     );
     assert_eq!(
         render_oid_alias_value(&db, "regoperator", &rows[0][2]).unwrap(),
-        "+(int4,int4)"
+        "+(integer,integer)"
     );
 }
 
@@ -362,4 +362,149 @@ fn regclass_defaults_track_renames_and_enforce_drop_dependencies() {
         .rows;
     assert_eq!(after_drop[0][0], SqlValue::Null);
     assert_eq!(after_drop[0][1], arrays[0][0]);
+}
+
+#[test]
+fn operator_references_use_catalog_oids_and_postgres_output() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    let statement = "SELECT '||/'::regoper AS unary, 'pg_catalog.+(integer,integer)'::regoperator AS binary,
+                            to_regoper('pg_catalog.||/') AS soft_unary,
+                            to_regoperator('pg_catalog.||/(NONE,double precision)') AS soft_signature,
+                            '0'::regoper, '4294967295'::regoperator, '551'::regoper";
+    let result = session.execute(statement).unwrap();
+    assert_eq!(
+        result.rows[0],
+        vec![
+            SqlValue::Int(597),
+            SqlValue::Int(551),
+            SqlValue::Int(597),
+            SqlValue::Int(597),
+            SqlValue::Int(0),
+            SqlValue::Int(4_294_967_295),
+            SqlValue::Int(551),
+        ]
+    );
+    let types = [
+        "regoper",
+        "regoperator",
+        "regoper",
+        "regoperator",
+        "regoper",
+        "regoperator",
+        "regoper",
+    ];
+    assert_eq!(
+        result.column_types,
+        types
+            .iter()
+            .map(|kind| Some(kind.to_string()))
+            .collect::<Vec<_>>(),
+    );
+    drop(session);
+    for (index, expected) in [
+        "||/",
+        "+(integer,integer)",
+        "||/",
+        "||/(NONE,double precision)",
+        "0",
+        "4294967295",
+        "pg_catalog.+",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            render_oid_alias_value(&db, types[index], &result.rows[0][index]).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn operator_reference_errors_and_soft_lookup_match_postgres_categories() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    for (input, target, expected) in [
+        ("+", "regoper", "42725"),
+        ("pg_catalog.+", "regoper", "42725"),
+        ("public.||/", "regoper", "42883"),
+        ("missing_schema.||/", "regoper", "42883"),
+        ("||/", "regoperator", "22P02"),
+        ("||/(float8)", "regoperator", "42P02"),
+        ("||/(NONE,float8,float8)", "regoperator", "54023"),
+        ("||/(NONE,no_such_type)", "regoperator", "42704"),
+        ("||/(float8,NONE)", "regoperator", "42883"),
+        ("4294967296", "regoper", "22003"),
+        (" 597 ", "regoper", "42883"),
+    ] {
+        let sql = format!("SELECT '{input}'::{target}");
+        assert_eq!(
+            session.execute(&sql).unwrap_err().sqlstate(),
+            expected,
+            "{sql}"
+        );
+        let sql = format!("SELECT to_{target}('{input}')");
+        assert_eq!(
+            session.execute(&sql).unwrap().rows[0][0],
+            SqlValue::Null,
+            "{sql}"
+        );
+    }
+    for sql in ["SELECT 'a.b.||/'::regoper", "SELECT to_regoper('a.b.||/')"] {
+        assert_eq!(
+            session.execute(sql).unwrap_err().sqlstate(),
+            "0A000",
+            "{sql}"
+        );
+    }
+    let result = session.execute(
+        "SELECT '\"pg_catalog\" . \"||/\"'::regoper::oid, 'pg_catalog.+(numeric(6,2),numeric)'::regoperator::oid"
+    ).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![SqlValue::Int(597), SqlValue::Int(1758)]]
+    );
+}
+
+#[test]
+fn operator_references_follow_explicit_catalog_search_order() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute(
+            "CREATE SCHEMA operator_scope;
+         CREATE OPERATOR operator_scope.||/ (RIGHTARG = float8, FUNCTION = pg_catalog.dcbrt);
+         SET search_path TO operator_scope, pg_catalog",
+        )
+        .unwrap();
+    let rows = session
+        .execute(
+            "SELECT '||/'::regoper::oid = 'operator_scope.||/'::regoper::oid,
+                'pg_catalog.||/(NONE,float8)'::regoperator::text,
+                '597'::regoper::text",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        vec![vec![
+            SqlValue::Bool(true),
+            SqlValue::String("pg_catalog.||/(NONE,double precision)".into()),
+            SqlValue::String("pg_catalog.||/".into()),
+        ]]
+    );
+    session
+        .execute("SET search_path TO pg_catalog, operator_scope")
+        .unwrap();
+    assert_eq!(
+        session
+            .execute("SELECT '||/'::regoper::oid, '597'::regoper::text")
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::Int(597), SqlValue::String("||/".into())]]
+    );
 }

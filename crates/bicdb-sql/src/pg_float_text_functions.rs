@@ -418,8 +418,30 @@ pub(crate) fn eval_pg_to_reg_function(
             type_modifier_of(&text)?.map_or(SqlValue::Null, SqlValue::Int),
         ));
     }
-    // Every input error is a NULL result, as PostgreSQL's soft input does.
-    let Ok(oid) = resolve_oid_alias_value(db, alias, SqlValue::String(text)) else {
+    let result = resolve_oid_alias_value(db, alias, SqlValue::String(text));
+    if matches!(alias, "regoper" | "regoperator") {
+        return match result {
+            Ok(oid) => Ok(Some(oid)),
+            Err(error)
+                if matches!(
+                    error.sqlstate(),
+                    "22P02"
+                        | "22003"
+                        | "42601"
+                        | "42602"
+                        | "42704"
+                        | "42725"
+                        | "42883"
+                        | "42P02"
+                        | "54023"
+                ) =>
+            {
+                Ok(Some(SqlValue::Null))
+            }
+            Err(error) => Err(error),
+        };
+    }
+    let Ok(oid) = result else {
         return Ok(Some(SqlValue::Null));
     };
     Ok(Some(

@@ -2623,6 +2623,7 @@ pub(crate) fn projected_value_pg_type(value: &SqlValue) -> &'static str {
         SqlValue::Bool(_) => "boolean",
         SqlValue::Int(_) => "bigint",
         SqlValue::Float(_) => "double precision",
+        SqlValue::PgGeometric(geometry) => geometry.pg_type(),
         SqlValue::Composite(_) => "record",
         SqlValue::Json(_) | SqlValue::JsonText(_) => "json",
         SqlValue::Null => "unknown",

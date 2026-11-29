@@ -2016,7 +2016,7 @@ impl<'db> SqlEngine<'db> {
             return Ok(value);
         }
         if let Some(value) =
-            eval_privilege_function_value(self.db_ref(), &name, &args, &self.session_gucs)?
+            eval_privilege_function_value(self.db_ref(), self.tx, &name, &args, &self.session_gucs)?
         {
             return Ok(value);
         }

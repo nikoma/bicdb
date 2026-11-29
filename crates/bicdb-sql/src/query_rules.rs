@@ -256,6 +256,12 @@ impl SqlSession<'_> {
             return Err(SqlError::InvalidCollection(rule.table));
         }
         self.require_table_ownership(&rule.table, "create a rule on it")?;
+        if load_schema(self.db_ref(), &rule.table)?
+            .as_ref()
+            .is_some_and(crate::citext::has_heap_columns)
+        {
+            return Err(crate::citext::unsupported_heap_use());
+        }
         let key = rule_key(&rule.table, &rule.name);
         let previous = load_rule(self.db_ref(), &key)?;
         if !or_replace && previous.is_some() {
@@ -415,7 +421,7 @@ impl SqlSession<'_> {
             let old = old_rows.get(index).map(Vec::as_slice);
             for rule in rules {
                 for action in &rule.actions {
-                    if let Some((channel, payload)) = rule_notify(action) {
+                    if let Some((channel, payload)) = rule_notify(action)? {
                         // Delivered on commit like a NOTIFY statement.
                         self.pending_notifications.push((channel, payload));
                         continue;
@@ -445,12 +451,7 @@ impl SqlSession<'_> {
                             }
                         }
                         Err(_) => {
-                            if let Some((channel, payload)) = rule_notify(action) {
-                                // Delivered on commit like a NOTIFY statement.
-                                self.pending_notifications.push((channel, payload));
-                            } else {
-                                self.execute(action)?;
-                            }
+                            self.execute(action)?;
                         }
                     }
                 }
@@ -637,24 +638,19 @@ pub(crate) fn take_rule_skip() -> bool {
 }
 
 /// `NOTIFY channel [, 'payload']` as a rule action.
-fn rule_notify(action: &str) -> Option<(String, String)> {
-    let rest = keyword(action.trim(), "NOTIFY")?
-        .trim()
-        .trim_end_matches(';')
-        .trim();
-    let (channel, payload) = match rest.split_once(',') {
-        Some((channel, payload)) => {
-            let payload = payload.trim();
-            let inner = payload.strip_prefix('\'')?.strip_suffix('\'')?;
-            (channel.trim(), inner.replace("''", "'"))
-        }
-        None => (rest, String::new()),
+fn rule_notify(action: &str) -> Result<Option<(String, String)>> {
+    use crate::pg_notification::{
+        notification_command_tag, parse_notification_statement, NotificationCommand,
     };
-    let channel = match channel.strip_prefix('"').and_then(|c| c.strip_suffix('"')) {
-        Some(quoted) => quoted.to_string(),
-        None => channel.to_ascii_lowercase(),
+    if notification_command_tag(action) != Some("NOTIFY") {
+        return Ok(None);
+    }
+    let (NotificationCommand::Notify { channel, payload }, _) =
+        parse_notification_statement(action)?
+    else {
+        return Ok(None);
     };
-    (!channel.is_empty() && !channel.contains(char::is_whitespace)).then_some((channel, payload))
+    Ok(Some((channel, payload)))
 }
 
 fn statement_event(statement: &Statement) -> Option<&'static str> {

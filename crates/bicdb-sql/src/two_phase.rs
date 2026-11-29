@@ -198,9 +198,14 @@ impl SqlSession<'_> {
             .as_ref()
             .is_some_and(Transaction::has_deferred_hooks)
         {
-            if let Err(error) = self.fire_deferred_row_triggers() {
+            let result = self.fire_deferred_row_triggers();
+            if result.is_err() || !self.pending_notifications.is_empty() {
+                // The earlier checks guarantee this journal was empty before
+                // firing deferred triggers. No rejected event survives PREPARE.
+                self.pending_notifications.clear();
                 self.rollback_current_transaction()?;
-                return Err(error);
+                result?;
+                return Err(cannot_prepare("has executed LISTEN, UNLISTEN, or NOTIFY"));
             }
         }
         let identity = match two_phase_identity(self.db_ref(), &self.session_gucs) {

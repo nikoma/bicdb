@@ -6,6 +6,59 @@
 use super::*;
 
 impl<'db> SqlSession<'db> {
+    pub(super) fn has_catalog_only_partition_indexes(&self, table: &str) -> Result<bool> {
+        Ok(load_schema(self.db_ref(), table)?
+            .is_some_and(|schema| schema.indexes.iter().any(|index| index.partition_only)))
+    }
+
+    pub(super) fn guard_indexed_partition_column_change(
+        &self,
+        schema: &TableSchema,
+        column: &str,
+        dropping: bool,
+    ) -> Result<()> {
+        if oracle::is_oracle_database(self.db_ref())? {
+            return Ok(());
+        }
+        let Some(existing) = schema.column(column) else {
+            return Ok(());
+        };
+        let column = existing.name.as_str();
+        if let Some(link) = &schema.partition_of {
+            if load_schema(self.db_ref(), &link.parent_table)?
+                .is_some_and(|parent| parent.column(column).is_some())
+            {
+                let operation = if dropping { "drop" } else { "rename" };
+                return Err(SqlError::data_exception_public(
+                    "42P16",
+                    format!("cannot {operation} inherited column \"{column}\""),
+                    None,
+                ));
+            }
+        }
+        if dropping
+            && schema.indexes.iter().any(|index| {
+                !index.partition_only
+                    && !index.included_columns.is_empty()
+                    && crate::ddl_alter::index_references_column(index, column)
+            })
+        {
+            return Err(SqlError::Unsupported(
+                "drop the dependent index with INCLUDE before dropping this column".into(),
+            ));
+        }
+        if schema.indexes.iter().any(|index| {
+            index.partition_only && crate::ddl_alter::index_references_column(index, column)
+        }) && !partition::children(self.db_ref(), schema)?.is_empty()
+        {
+            return Err(SqlError::Unsupported(
+                "changing this column requires rebinding a partitioned index and its descendants"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn execute_create_index(&mut self, create_index: &CreateIndex) -> Result<SqlResult> {
         let table = relation_name(&create_index.table_name)?;
         let Some(schema) = load_schema(self.db_ref(), &table)? else {
@@ -50,6 +103,143 @@ impl<'db> SqlSession<'db> {
         Ok(result)
     }
 
+    pub(super) fn execute_partition_index_only(
+        &mut self,
+        index: &CreateIndex,
+    ) -> Result<SqlResult> {
+        let table = relation_name(&index.table_name)?;
+        let schema = load_schema(self.db_ref(), &table)?
+            .ok_or_else(|| SqlError::InvalidCollection(table.clone()))?;
+        self.require_table_ownership(&table, "create an index on it")?;
+        if index.unique {
+            let columns = index
+                .columns
+                .iter()
+                .filter_map(|column| match &column.column.expr {
+                    Expr::Identifier(ident) => Some(ident_value(ident)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            partition::unique_covers_key(&schema, "UNIQUE", &columns)?;
+            return Err(SqlError::Unsupported(
+                "UNIQUE partitioned indexes ON ONLY require partitioned conflict arbitration"
+                    .into(),
+            ));
+        }
+        self.create_index_on_relation(index, true)
+    }
+
+    pub(super) fn execute_attach_partition_index(
+        &mut self,
+        parent: &ObjectName,
+        partition: &ObjectName,
+    ) -> Result<()> {
+        self.require_transaction_write()?;
+        let (parent_index, parent_table) =
+            self.resolve_index_for_ddl(parent)?.ok_or_else(|| {
+                SqlError::undefined_object(format!("index \"{parent}\" does not exist"))
+            })?;
+        let (child_index, child_table) =
+            self.resolve_index_for_ddl(partition)?.ok_or_else(|| {
+                SqlError::undefined_object(format!("index \"{partition}\" does not exist"))
+            })?;
+        self.require_table_ownership(&parent_table, "attach a partition index to it")?;
+        self.require_table_ownership(&child_table, "attach its index")?;
+        let parent = load_schema(self.db_ref(), &parent_table)?
+            .ok_or_else(|| SqlError::InvalidCollection(parent_table.clone()))?;
+        let mut child = load_schema(self.db_ref(), &child_table)?
+            .ok_or_else(|| SqlError::InvalidCollection(child_table.clone()))?;
+        if parent.partitioning.is_none() {
+            return Err(SqlError::data_exception_public(
+                "42809",
+                format!(
+                    "index \"{}\" is not a partitioned index",
+                    catalog_display_name(&parent_index)
+                ),
+                None,
+            ));
+        }
+        let failure = |code, detail: &str| {
+            SqlError::data_exception_public(
+                code,
+                format!(
+                    "cannot attach index \"{}\" as a partition of index \"{}\"",
+                    catalog_display_name(&child_index),
+                    catalog_display_name(&parent_index)
+                ),
+                None,
+            )
+            .with_error_detail(ErrorDetail::plain(Some(detail.to_string()), None))
+        };
+        if !child.partition_of.as_ref().is_some_and(|link| {
+            link.parent_table == parent.name && link.parent_schema == parent.schema_name
+        }) {
+            return Err(failure(
+                "55000",
+                "The index belongs to a relation that is not a partition of the parent table.",
+            ));
+        }
+        let parent_primary = primary_key_columns_for_schema(&parent);
+        if !parent_primary.is_empty() && parent.primary_key_constraint_name() == parent_index {
+            if child.primary_key_constraint_name() != child_index
+                || primary_key_columns_for_schema(&child) != parent_primary
+            {
+                return Err(failure("42P17", "The index definitions do not match."));
+            }
+            if let Some(link) = child.partition_of.as_mut() {
+                if link.primary_index_attached {
+                    return Ok(());
+                }
+                link.primary_index_attached = true;
+            }
+            return self.save_session_schema(&child);
+        }
+        let Some(parent_index_schema) = parent
+            .indexes
+            .iter()
+            .find(|index| index.name == parent_index)
+        else {
+            return Err(SqlError::Unsupported(
+                "attaching this type of partition index is not supported".into(),
+            ));
+        };
+        let Some(position) = child
+            .indexes
+            .iter()
+            .position(|index| index.name == child_index)
+        else {
+            return Err(failure("42P17", "The index definitions do not match."));
+        };
+        let definition = &child.indexes[position];
+        if let Some(attached) = definition.partition_parent.as_deref() {
+            if attached == parent_index {
+                return Ok(());
+            }
+            return Err(failure(
+                "55000",
+                "The index is already attached to another index.",
+            ));
+        }
+        if child
+            .indexes
+            .iter()
+            .any(|index| index.partition_parent.as_deref() == Some(&parent_index))
+        {
+            return Err(failure(
+                "55000",
+                "Another index is already attached for this partition.",
+            ));
+        }
+        if !partition_index_is_ready(self.db_ref(), &parent, parent_index_schema)
+            || !partition_index_keys_match(parent_index_schema, definition)
+            || !partition_index_is_ready(self.db_ref(), &child, definition)
+        {
+            return Err(failure("42P17", "The index definitions do not match."));
+        }
+        child.indexes[position].partition_parent = Some(parent_index);
+        self.save_session_schema(&child)
+    }
+
     /// Give a new or newly attached partition every index of its parent.
     pub(crate) fn inherit_partition_indexes(
         &mut self,
@@ -59,7 +249,7 @@ impl<'db> SqlSession<'db> {
         for index in parent
             .indexes
             .iter()
-            .filter(|index| !index.metadata_only)
+            .filter(|index| !index.metadata_only || index.partition_only)
             .cloned()
             .collect::<Vec<_>>()
         {
@@ -84,6 +274,10 @@ impl<'db> SqlSession<'db> {
                 && index.unique == parent_index.unique
                 && index.access_method == parent_index.access_method
                 && index.predicate == parent_index.predicate
+                && index.included_columns == parent_index.included_columns
+                && (!parent_index.partition_only
+                    || (partition_index_keys_match(parent_index, index)
+                        && partition_index_is_ready(self.db_ref(), child, index)))
         }) {
             let name = existing.name.clone();
             let mut updated = child.clone();
@@ -114,12 +308,13 @@ impl<'db> SqlSession<'db> {
         }
         let name = self.choose_partition_index_name(child, parent_index)?;
         let sql = format!(
-            "CREATE {}INDEX {} ON {} USING {} ({}){}",
+            "CREATE {}INDEX {} ON {} USING {} ({}){}{}",
             if parent_index.unique { "UNIQUE " } else { "" },
             quote_identifier_if_needed(&name),
             relation_sql_name(child),
             parent_index.access_method,
             parent_index.expression,
+            index_include_clause(&parent_index.included_columns),
             parent_index
                 .predicate
                 .as_ref()
@@ -136,11 +331,25 @@ impl<'db> SqlSession<'db> {
         self.execute_create_index(create_index)?;
         let mut updated = load_schema(self.db_ref(), &child.name)?
             .ok_or_else(|| SqlError::InvalidCollection(child.name.clone()))?;
-        for index in &mut updated.indexes {
-            if index.name == name {
-                index.partition_parent = Some(parent_index.name.clone());
-            }
+        let index = updated
+            .indexes
+            .iter()
+            .find(|index| index.name == name)
+            .ok_or_else(|| SqlError::InvalidSql("created partition index is missing".into()))?;
+        if parent_index.partition_only
+            && (!partition_index_keys_match(parent_index, index)
+                || !partition_index_is_ready(self.db_ref(), &updated, index))
+        {
+            return Err(SqlError::Unsupported(
+                "cannot build an equivalent partition index".into(),
+            ));
         }
+        updated
+            .indexes
+            .iter_mut()
+            .find(|index| index.name == name)
+            .expect("validated partition index")
+            .partition_parent = Some(parent_index.name.clone());
         self.save_session_schema(&updated)
     }
 
@@ -225,6 +434,107 @@ impl<'db> SqlSession<'db> {
         }
         Ok(out)
     }
+}
+
+fn partition_index_keys_match(parent: &IndexSchema, child: &IndexSchema) -> bool {
+    // PostgreSQL CompareIndexInfo matches B-tree keys, opfamilies and
+    // collations. Sort and NULL placement flags do not affect attachment.
+    fn key_expressions(index: &IndexSchema) -> Option<Vec<String>> {
+        let sql = format!(
+            "CREATE INDEX compare_index ON compare_table ({})",
+            index.expression
+        );
+        let statements = Parser::parse_sql(&PostgreSqlDialect {}, &sql).ok()?;
+        let [Statement::CreateIndex(index)] = statements.as_slice() else {
+            return None;
+        };
+        Some(
+            index
+                .columns
+                .iter()
+                .map(|key| crate::sql_text::sql_text(&key.column.expr))
+                .collect(),
+        )
+    }
+    let same_keys = parent.expression == child.expression
+        || key_expressions(parent)
+            .is_some_and(|keys| key_expressions(child).as_ref() == Some(&keys));
+    same_keys
+        && parent.unique == child.unique
+        && parent.access_method == child.access_method
+        && parent.predicate == child.predicate
+        && parent.included_columns == child.included_columns
+        && parent.operator_classes == child.operator_classes
+        && parent.collations == child.collations
+}
+
+fn partition_index_is_ready(db: &BicDb, schema: &TableSchema, index: &IndexSchema) -> bool {
+    if index.partition_only {
+        return schema.partitioning.is_some();
+    }
+    if index.metadata_only || index.access_method != "btree" {
+        return false;
+    }
+    let name = sql_index_storage_name(&schema.schema_name, &index.name);
+    index_definitions_shared(db).iter().any(|definition| {
+        definition.collection == schema.name
+            && definition.name == name
+            && definition.kind == IndexKind::BTree
+            && definition.unique == index.unique
+            && !definition.nulls_not_distinct
+            && definition.predicate.is_some() == index.predicate.is_some()
+            && definition.exclusion.is_none()
+    })
+}
+
+pub(crate) fn partition_index_tree_is_valid(
+    db: &BicDb,
+    schema: &TableSchema,
+    index: &IndexSchema,
+) -> Result<bool> {
+    fn valid(
+        db: &BicDb,
+        schema: &TableSchema,
+        index: &IndexSchema,
+        visited: &mut BTreeSet<String>,
+    ) -> Result<bool> {
+        if !partition_index_is_ready(db, schema, index) || !visited.insert(schema.name.clone()) {
+            return Ok(false);
+        }
+        if schema.partitioning.is_some() {
+            for child in partition::children(db, schema)? {
+                let mut attached = child
+                    .indexes
+                    .iter()
+                    .filter(|candidate| candidate.partition_parent.as_deref() == Some(&index.name));
+                let Some(child_index) = attached.next() else {
+                    return Ok(false);
+                };
+                if attached.next().is_some()
+                    || !partition_index_keys_match(index, child_index)
+                    || !valid(db, &child, child_index, visited)?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+    valid(db, schema, index, &mut BTreeSet::new())
+}
+
+pub(crate) fn index_include_clause(columns: &[String]) -> String {
+    if columns.is_empty() {
+        return String::new();
+    }
+    format!(
+        " INCLUDE ({})",
+        columns
+            .iter()
+            .map(|column| quote_identifier_if_needed(column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 fn normalize_ident(ident: &Ident) -> String {

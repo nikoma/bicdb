@@ -9,8 +9,8 @@
 //! that schema before execution, for statement text and for routine bodies
 //! (which PostgreSQL resolves with the caller's path at execution time).
 //!
-//! When the path names no existing schema other than `public`, nothing is
-//! rewritten and the previous behaviour is unchanged.
+//! The public-only path normally needs no rewriting. The activity view is
+//! explicitly qualified when its catalog namespace wins a name lookup.
 use crate::*;
 use std::sync::Arc;
 
@@ -93,23 +93,34 @@ thread_local! {
     /// The connected database of the statement executing on this thread:
     /// the catalog name information_schema reports (`table_catalog`, ...).
     static ACTIVE_CATALOG: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
+    static CATALOG_SEARCH_PATH: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }
 
-/// Publishes the session's database name to catalog row producers for one
-/// statement and restores the previous name when it ends.
-pub(crate) struct CatalogScope(Option<Arc<str>>);
+/// Publishes the connected database name and the configured search order
+/// for one statement, restoring both when it ends.
+pub(crate) struct CatalogScope {
+    previous_database: Option<Arc<str>>,
+    previous_search_path: Option<Vec<String>>,
+}
 
 impl CatalogScope {
     pub(crate) fn enter(gucs: &HashMap<String, String>) -> Self {
         let name: Arc<str> = crate::eval::current_database_from_gucs(gucs).into();
-        Self(ACTIVE_CATALOG.with(|active| active.borrow_mut().replace(name)))
+        let configured_path = gucs
+            .get("search_path")
+            .map(|path| parse_search_path(path, &current_user_from_gucs(gucs)));
+        Self {
+            previous_database: ACTIVE_CATALOG.with(|active| active.borrow_mut().replace(name)),
+            previous_search_path: CATALOG_SEARCH_PATH
+                .with(|active| std::mem::replace(&mut *active.borrow_mut(), configured_path)),
+        }
     }
 }
 
 impl Drop for CatalogScope {
     fn drop(&mut self) {
-        let previous = self.0.take();
-        ACTIVE_CATALOG.with(|active| *active.borrow_mut() = previous);
+        ACTIVE_CATALOG.with(|active| *active.borrow_mut() = self.previous_database.take());
+        CATALOG_SEARCH_PATH.with(|active| *active.borrow_mut() = self.previous_search_path.take());
     }
 }
 
@@ -128,6 +139,58 @@ pub(crate) fn current_catalog_name() -> String {
 pub(crate) fn current_catalog_value() -> SqlValue {
     SqlValue::String(current_catalog_name())
 }
+
+/// Lookup order for the activity view and its row type. The ordinary binder
+/// omits pg_catalog and elides the common public-only path.
+pub(crate) fn activity_lookup_path(path: Option<&[String]>) -> Vec<String> {
+    let mut path = path.map_or_else(|| vec!["public".into()], |path| path.to_vec());
+    let catalog_position = CATALOG_SEARCH_PATH.with(|configured| {
+        let configured = configured.borrow();
+        if let Some(configured) = configured.as_deref() {
+            if let Some(catalog) = configured.iter().position(|schema| schema == "pg_catalog") {
+                return path
+                    .iter()
+                    .position(|schema| {
+                        let name = if is_temp_schema(schema) {
+                            "pg_temp"
+                        } else {
+                            schema
+                        };
+                        configured
+                            .iter()
+                            .position(|candidate| candidate == name)
+                            .is_some_and(|position| position > catalog)
+                    })
+                    .unwrap_or(path.len());
+            }
+        }
+        // An implicit temporary schema precedes the implicit catalog. An
+        // explicit pg_temp stays at its configured position.
+        usize::from(
+            path.first().is_some_and(|schema| is_temp_schema(schema))
+                && !configured
+                    .as_deref()
+                    .is_some_and(|schemas| schemas.iter().any(|schema| schema == "pg_temp")),
+        )
+    });
+    path.insert(catalog_position, "pg_catalog".into());
+    path
+}
+
+pub(crate) fn activity_reference_schema(db: &BicDb, path: Option<&[String]>) -> String {
+    activity_lookup_path(path)
+        .into_iter()
+        .find(|schema| {
+            schema == "pg_catalog"
+                || relation_name_from_parts(&[schema.clone(), crate::stat_activity::NAME.into()])
+                    .ok()
+                    .is_some_and(|physical| relation_exists(db, &physical))
+        })
+        .expect("activity lookup path always includes pg_catalog")
+}
+
+/// PostgreSQL's configured search path when the session supplies no override.
+pub const DEFAULT_SEARCH_PATH: &str = "\"$user\", public";
 
 /// Schemas of a `search_path` value in order, with `$user` expanded and
 /// unquoted names folded to lower case.
@@ -219,7 +282,7 @@ pub(crate) fn binding_path_with_temp(
     let path = gucs
         .get("search_path")
         .map(String::as_str)
-        .unwrap_or("\"$user\", public");
+        .unwrap_or(DEFAULT_SEARCH_PATH);
     let user = current_user_from_gucs(gucs);
     let mut schemas = Vec::new();
     let mut other = false;
@@ -620,6 +683,32 @@ impl sqlparser::ast::VisitorMut for Binder<'_> {
         self.bind_reference(name, relation_exists);
         ControlFlow::Continue(())
     }
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        let TableFactor::Table {
+            name, args: None, ..
+        } = factor
+        else {
+            return ControlFlow::Continue(());
+        };
+        let [sqlparser::ast::ObjectNamePart::Identifier(ident)] = name.0.as_slice() else {
+            return ControlFlow::Continue(());
+        };
+        let activity = crate::stat_activity::NAME;
+        let matches = if ident.quote_style.is_some() {
+            ident.value == activity
+        } else {
+            ident.value.eq_ignore_ascii_case(activity)
+        };
+        if matches
+            && !self.is_cte(activity)
+            && matches!(oracle::is_oracle_database(self.db), Ok(false))
+        {
+            let schema = activity_reference_schema(self.db, Some(self.path));
+            self.qualify(name, &schema);
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// Binds a relation parsed by a raw-only PostgreSQL DDL handler.
@@ -707,6 +796,24 @@ fn insert_at_positions(
 /// before).
 pub(crate) fn bind_sql_text(db: &BicDb, sql: &str, path: &[String]) -> Result<Option<String>> {
     bind_sql_text_with_role(db, sql, path, None)
+}
+
+pub(crate) fn mentions_activity(sql: &str) -> bool {
+    sql.as_bytes()
+        .windows(crate::stat_activity::NAME.len())
+        .any(|window| window.eq_ignore_ascii_case(crate::stat_activity::NAME.as_bytes()))
+}
+
+pub(crate) fn bind_statement_sql(
+    db: &BicDb,
+    sql: &str,
+    path: Option<&[String]>,
+) -> Result<Option<String>> {
+    match path {
+        Some(path) => bind_sql_text(db, sql, path),
+        None if mentions_activity(sql) => bind_sql_text(db, sql, &["public".into()]),
+        None => Ok(None),
+    }
 }
 
 fn bind_sql_text_with_role(
@@ -1087,15 +1194,20 @@ pub fn bind_session_sql_with_temp(
     temp: Option<&str>,
 ) -> Result<Option<String>> {
     let _temp_scope = TempSchemaScope::enter(temp);
+    let _catalog_scope = CatalogScope::enter(gucs);
     let path = binding_path_with_temp(db, gucs, temp)?;
     let role = sql
         .contains('.')
         .then(|| namespace_usage_role(gucs))
         .flatten();
-    if path.is_none() && role.is_none() {
-        return Ok(None);
+    match (path.as_deref(), role.as_deref()) {
+        (Some(path), role) => bind_sql_text_with_role(db, sql, path, role),
+        (None, role) if mentions_activity(sql) => {
+            bind_sql_text_with_role(db, sql, &["public".into()], role)
+        }
+        (None, Some(role)) => bind_sql_text_with_role(db, sql, &[], Some(role)),
+        (None, None) => Ok(None),
     }
-    bind_sql_text_with_role(db, sql, path.as_deref().unwrap_or(&[]), role.as_deref())
 }
 
 /// `current_schema`: the first existing schema, or NULL for an empty path.

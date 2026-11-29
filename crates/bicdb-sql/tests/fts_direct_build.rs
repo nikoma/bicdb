@@ -37,6 +37,55 @@ fn config() -> DbConfig {
         .with_storage_mode(StorageMode::ServerPaged)
 }
 
+#[test]
+fn nullable_tsvectors_build_and_maintain_gin_postings_in_both_storage_modes() {
+    let _env = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let alpha = "SELECT id FROM nullable_docs WHERE doc @@ 'alpha'::tsquery ORDER BY id";
+    for mode in [StorageMode::EmbeddedMemory, StorageMode::ServerPaged] {
+        let directory = tempfile::tempdir().unwrap();
+        let config = DbConfig::default().with_storage_mode(mode);
+        let mut db = BicDb::open_with_config(directory.path(), config.clone()).unwrap();
+        {
+            let mut sql = SqlSession::new(&mut db);
+            sql.execute(
+                "CREATE TABLE nullable_docs(id integer PRIMARY KEY, doc tsvector);
+                 INSERT INTO nullable_docs VALUES (1,NULL), (2,'alpha:1');
+                 CREATE INDEX nullable_docs_search ON nullable_docs USING GIN(doc)",
+            )
+            .unwrap();
+            assert_eq!(sql.execute(alpha).unwrap().rows, [[SqlValue::Int(2)]]);
+            sql.execute(
+                "UPDATE nullable_docs SET doc = 'alpha:1' WHERE id=1;
+                 UPDATE nullable_docs SET doc = NULL WHERE id=2;
+                 INSERT INTO nullable_docs VALUES (3,NULL), (4,'beta:1')",
+            )
+            .unwrap();
+            assert_eq!(sql.execute(alpha).unwrap().rows, [[SqlValue::Int(1)]]);
+        }
+        assert!(db.verify_index("nullable_docs_search").unwrap().valid);
+        db.close().unwrap();
+        let mut db = BicDb::open_with_config(directory.path(), config).unwrap();
+        let mut sql = SqlSession::new(&mut db);
+        assert_eq!(sql.execute(alpha).unwrap().rows, [[SqlValue::Int(1)]]);
+        assert_eq!(
+            sql.execute(
+                "SELECT id FROM nullable_docs WHERE (doc @@ 'alpha'::tsquery) IS NULL ORDER BY id"
+            )
+            .unwrap()
+            .rows,
+            [[SqlValue::Int(2)], [SqlValue::Int(3)]]
+        );
+        assert_eq!(
+            sql.execute("SELECT id FROM nullable_docs WHERE doc @@ 'beta'::tsquery ORDER BY id")
+                .unwrap()
+                .rows,
+            [[SqlValue::Int(4)]]
+        );
+    }
+}
+
 /// Rows FIRST, index second — the direct-build trigger. Mixed term
 /// frequencies, a shared broad term, and a couple of pre-index deletes and
 /// updates so chain churn is part of the corpus.
@@ -700,6 +749,128 @@ fn interrupted_external_build_resumes_checkpoint_and_removes_partial_files() {
 }
 
 #[test]
+fn paged_build_workers_and_later_inserts_share_text_search_bindings() {
+    let _env = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let config = config()
+        .with_fts_build_memory_bytes(256 * 1024)
+        .with_fts_build_workers(4);
+    let mut db = BicDb::open_with_config(dir.path(), config.clone()).unwrap();
+    let mut sql = SqlSession::new(&mut db);
+    for statement in [
+        "CREATE SCHEMA \"Search Scope\"",
+        "CREATE TEXT SEARCH DICTIONARY \"Search Scope\".local_simple (TEMPLATE = pg_catalog.simple)",
+        "CREATE TEXT SEARCH CONFIGURATION \"Search Scope\".english (PARSER = pg_catalog.default)",
+        "ALTER TEXT SEARCH CONFIGURATION \"Search Scope\".english ADD MAPPING FOR asciiword WITH \"Search Scope\".local_simple",
+        "SET search_path TO \"Search Scope\", pg_catalog, public",
+        "SET default_text_search_config TO 'english'",
+        "CREATE TABLE public.worker_docs (id TEXT PRIMARY KEY, body TEXT)",
+        "INSERT INTO public.worker_docs VALUES ('a', 'running'), ('b', 'running'), ('c', 'running')",
+        "CREATE INDEX idx_worker_bound_config ON public.worker_docs USING GIN (to_tsvector('english'::regconfig, body))",
+        "CREATE INDEX idx_worker_default_config ON public.worker_docs USING GIN (to_tsvector(body))",
+        "INSERT INTO public.worker_docs VALUES ('d', 'running')",
+    ] {
+        sql.execute(statement).unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+    drop(sql);
+
+    for index in ["idx_worker_bound_config", "idx_worker_default_config"] {
+        assert_eq!(
+            db.lookup_full_text_term(index, "running", false)
+                .unwrap()
+                .len(),
+            4
+        );
+        assert!(db
+            .lookup_full_text_term(index, "run", false)
+            .unwrap()
+            .is_empty());
+    }
+    drop(db);
+    let db = BicDb::open_with_config(dir.path(), config).unwrap();
+    for index in ["idx_worker_bound_config", "idx_worker_default_config"] {
+        assert_eq!(
+            db.lookup_full_text_term(index, "running", false)
+                .unwrap()
+                .len(),
+            4
+        );
+        assert!(db
+            .lookup_full_text_term(index, "run", false)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[test]
+fn paged_sql_build_refuses_a_changed_default_without_consuming_the_checkpoint() {
+    let _env = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let config = config()
+        .with_fsync(true)
+        .with_fts_build_memory_bytes(128 * 1024)
+        .with_fts_build_workers(2);
+    let mut db = BicDb::open_with_config(dir.path(), config.clone()).unwrap();
+    let mut sql = SqlSession::new(&mut db);
+    sql.execute("CREATE TABLE bound_resume (id TEXT PRIMARY KEY, body TEXT)")
+        .unwrap();
+    let values = (0..65)
+        .map(|index| format!("('resume{index:02}', 'running')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    sql.execute(&format!("INSERT INTO bound_resume VALUES {values}"))
+        .unwrap();
+    sql.execute("SET default_text_search_config TO 'pg_catalog.simple'")
+        .unwrap();
+
+    const CREATE: &str =
+        "CREATE INDEX idx_default_resume ON bound_resume USING GIN (to_tsvector(body))";
+    std::env::set_var("BICDB_TEST_FTS_BUILD_ABORT_AFTER_PK", "resume63");
+    let interrupted = sql.execute(CREATE);
+    std::env::remove_var("BICDB_TEST_FTS_BUILD_ABORT_AFTER_PK");
+    assert!(interrupted
+        .unwrap_err()
+        .to_string()
+        .contains("after pk `resume63`"));
+    drop(sql);
+    drop(db);
+
+    let checkpoint = std::fs::read_dir(dir.path().join("fts-index-builds"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("checkpoint.json");
+    let before = std::fs::read(&checkpoint).unwrap();
+    let mut db = BicDb::open_with_config(dir.path(), config).unwrap();
+    let mut sql = SqlSession::new(&mut db);
+    // Reopen defaults to English. Resuming here would mix 64 `running`
+    // lexemes with a final `run` produced by the same expression.
+    let error = sql.execute(CREATE).unwrap_err();
+    assert!(error.to_string().contains("incompatible unfinished source"));
+    assert_eq!(std::fs::read(checkpoint).unwrap(), before);
+    sql.execute("SET default_text_search_config TO 'pg_catalog.simple'")
+        .unwrap();
+    sql.execute(CREATE).unwrap();
+    drop(sql);
+    assert_eq!(
+        db.lookup_full_text_term("idx_default_resume", "running", false)
+            .unwrap()
+            .len(),
+        65
+    );
+    assert!(db
+        .lookup_full_text_term("idx_default_resume", "run", false)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn resumed_external_build_skips_pathological_term_in_next_batch() {
     let _env = ENV_LOCK
         .lock()
@@ -841,6 +1012,249 @@ fn replacement_generation_does_not_hide_previous_valid_index() {
          @@ to_tsquery('english', 'ashwagandha')",
     );
     assert_eq!(after_discard, before);
+}
+
+#[test]
+fn reindex_repairs_stored_vectors_and_retries_only_a_fresh_heap_cut() {
+    let _env = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let directory = tempfile::tempdir().unwrap();
+    let config = config().with_fsync(true).with_fts_packed_segments(false);
+    const INDEX: &str = "stored_vectors_fts";
+    const REINDEX: &str = "REINDEX INDEX public.stored_vectors_fts";
+
+    let mut db = BicDb::open_with_config(directory.path(), config.clone()).unwrap();
+    {
+        let mut sql = SqlSession::new(&mut db);
+        for statement in [
+            "CREATE TABLE stored_vectors (id text PRIMARY KEY, body tsvector)",
+            "INSERT INTO stored_vectors VALUES ('a', 'alpha:1A'), ('null-row', NULL)",
+            "CREATE INDEX stored_vectors_fts ON stored_vectors USING GIN (body)",
+            "INSERT INTO stored_vectors VALUES ('b', 'alpha:2B')",
+        ] {
+            sql.execute(statement).unwrap();
+        }
+    }
+    let old = db.full_text_published_generation(INDEX).unwrap();
+    let paged = db.paged_records_handle().unwrap();
+    let (transaction, snapshot) = paged.begin();
+    let (term, last_document_id, _) = paged
+        .scan_all_numeric_posting_blocks(&snapshot, INDEX)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert!(paged
+        .delete_numeric_posting_block(transaction, INDEX, &term, last_document_id)
+        .unwrap());
+    paged.commit(transaction).unwrap();
+    drop(paged);
+    assert_eq!(
+        db.lookup_full_text_term(INDEX, "alpha", false).unwrap(),
+        ["b"]
+    );
+    drop(db);
+
+    let mut db = BicDb::open_with_config(directory.path(), config.clone()).unwrap();
+    std::env::set_var(
+        "BICDB_TEST_FTS_BUILD_ABORT_PHASE",
+        "stored_vectors_fts:reindex_before_alias_swap",
+    );
+    let result = SqlSession::new(&mut db).execute(REINDEX);
+    std::env::remove_var("BICDB_TEST_FTS_BUILD_ABORT_PHASE");
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("before alias swap"));
+    assert_eq!(
+        db.full_text_published_generation(INDEX)
+            .unwrap()
+            .physical_index,
+        old.physical_index
+    );
+    assert!(db.full_text_build_progress(INDEX).unwrap().is_none());
+    drop(db);
+
+    let mut db = BicDb::open_with_config(directory.path(), config.clone()).unwrap();
+    SqlSession::new(&mut db)
+        .execute("INSERT INTO stored_vectors VALUES ('late', 'gamma:1')")
+        .unwrap();
+    std::env::set_var(
+        "BICDB_TEST_FTS_BUILD_ABORT_PHASE",
+        "stored_vectors_fts:reindex_after_alias_swap",
+    );
+    let result = SqlSession::new(&mut db).execute(REINDEX);
+    std::env::remove_var("BICDB_TEST_FTS_BUILD_ABORT_PHASE");
+    assert!(result.unwrap_err().to_string().contains("after alias swap"));
+    let replacement = db.full_text_published_generation(INDEX).unwrap();
+    assert_ne!(replacement.physical_index, old.physical_index);
+    assert_eq!(
+        db.lookup_full_text_term(INDEX, "gamma", false).unwrap(),
+        ["late"]
+    );
+    drop(db);
+
+    let mut db = BicDb::open_with_config(directory.path(), config.clone()).unwrap();
+    SqlSession::new(&mut db).execute(REINDEX).unwrap();
+    assert_eq!(
+        db.full_text_published_generation(INDEX).unwrap(),
+        replacement
+    );
+    assert_eq!(
+        db.lookup_full_text_term(INDEX, "al", true).unwrap(),
+        ["a", "b"]
+    );
+    assert_eq!(db.full_text_doc_terms_count(INDEX).unwrap(), 1);
+    {
+        let mut sql = SqlSession::new(&mut db);
+        for statement in [
+            "UPDATE stored_vectors SET body = '' WHERE id = 'b'",
+            "UPDATE stored_vectors SET body = 'alpha:2B' WHERE id = 'b'",
+            "DELETE FROM stored_vectors WHERE id = 'a'",
+            "INSERT INTO stored_vectors VALUES ('a', 'beta:1')",
+            "UPDATE stored_vectors SET body = NULL WHERE id = 'late'",
+        ] {
+            sql.execute(statement).unwrap();
+        }
+    }
+    drop(db);
+
+    let db = BicDb::open_with_config(directory.path(), config).unwrap();
+    assert_eq!(
+        db.lookup_full_text_term(INDEX, "alpha", false).unwrap(),
+        ["b"]
+    );
+    assert_eq!(
+        db.lookup_full_text_term(INDEX, "beta", false).unwrap(),
+        ["a"]
+    );
+    assert!(db
+        .lookup_full_text_term(INDEX, "gamma", false)
+        .unwrap()
+        .is_empty());
+    assert_eq!(db.full_text_doc_terms_count(INDEX).unwrap(), 0);
+}
+
+#[test]
+fn replacement_interrupted_after_alias_swap_keeps_serving_and_retires_old_generation() {
+    check_interrupted_replacement(true, false);
+}
+
+#[test]
+fn empty_packed_replacement_resumes_after_its_empty_segment_is_removed() {
+    check_interrupted_replacement(false, false);
+}
+
+#[test]
+fn alias_directory_sync_failure_fences_discard_until_reopen() {
+    check_interrupted_replacement(true, true);
+}
+
+fn check_interrupted_replacement(with_term: bool, fail_alias_sync: bool) {
+    let _env = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let config = config().with_fsync(true).with_fts_packed_segments(true);
+    let mut db = BicDb::open_with_config(dir.path(), config.clone()).unwrap();
+    let index = "idx_docs_fts";
+    {
+        let mut sql = SqlSession::new(&mut db);
+        sql.execute(
+            "CREATE TABLE docs (id text PRIMARY KEY, body text);
+             INSERT INTO docs VALUES ('row', 'alpha')",
+        )
+        .unwrap();
+        create_index(&mut sql);
+    }
+    let original = db.full_text_published_generation(index).unwrap();
+    let original_segment = dir
+        .path()
+        .join("paged/fts-segments")
+        .join(&original.physical_index);
+    assert!(original_segment.is_dir());
+    assert_eq!(
+        db.lookup_full_text_term(index, "alpha", false).unwrap(),
+        ["row"]
+    );
+
+    db.prepare_full_text_build(index, "docs", "replacement-after-swap")
+        .unwrap();
+    let terms = if with_term {
+        vec![("alpha".to_string(), vec![1])]
+    } else {
+        Vec::new()
+    };
+    let count = terms.len() as u32;
+    let blob = BicDb::encode_fts_doc_terms(count, count, &terms);
+    db.append_full_text_build_batch(index, &[("row".into(), blob)])
+        .unwrap();
+    db.finish_full_text_tokenization(index).unwrap();
+    let pending = db
+        .full_text_build_lifecycle(index)
+        .unwrap()
+        .staged_physical_index
+        .unwrap();
+    if fail_alias_sync {
+        let fault = bicdb_page::test_faults::arm_io_failure(
+            "fts_generation_catalog.publish.dir_sync",
+            dir.path(),
+            1,
+            false,
+        );
+        let error = db.complete_prepared_full_text_build(index).unwrap_err();
+        drop(fault);
+        assert!(error
+            .to_string()
+            .contains("fts_generation_catalog.publish.dir_sync"));
+        assert!(db.check_recovery_state().is_err());
+        assert!(db.discard_full_text_build(index).is_err());
+    } else {
+        std::env::set_var(
+            "BICDB_TEST_FTS_BUILD_ABORT_PHASE",
+            "idx_docs_fts:after_alias_swap",
+        );
+        let result = db.complete_prepared_full_text_build(index);
+        std::env::remove_var("BICDB_TEST_FTS_BUILD_ABORT_PHASE");
+        assert!(result.unwrap_err().to_string().contains("after alias swap"));
+        assert_eq!(
+            db.full_text_published_generation(index)
+                .unwrap()
+                .physical_index,
+            pending
+        );
+    }
+    assert_ne!(pending, original.physical_index);
+    assert!(original_segment.is_dir());
+    drop(db);
+
+    let db = BicDb::open_with_config(dir.path(), config.clone()).unwrap();
+    let replacement = db.full_text_published_generation(index).unwrap();
+    assert_eq!(replacement.physical_index, pending);
+    assert_eq!(replacement.segment_manifest_sha256.is_some(), with_term);
+    let expected: Vec<_> = with_term.then_some("row".to_string()).into_iter().collect();
+    let error = db.discard_full_text_build(index).unwrap_err();
+    assert!(error.to_string().contains("serving full-text generation"));
+    assert!(db.full_text_build_progress(index).unwrap().is_some());
+    assert_eq!(
+        db.lookup_full_text_term(index, "al", true).unwrap(),
+        expected
+    );
+    db.complete_prepared_full_text_build(index).unwrap();
+    assert!(db.full_text_build_progress(index).unwrap().is_none());
+    assert!(!original_segment.exists());
+    drop(db);
+
+    let db = BicDb::open_with_config(dir.path(), config).unwrap();
+    assert_eq!(
+        db.full_text_published_generation(index).unwrap(),
+        replacement
+    );
+    assert_eq!(
+        db.lookup_full_text_term(index, "alpha", false).unwrap(),
+        expected
+    );
 }
 
 /// 0.9.63: bulk CREATE INDEX writes doc-terms blobs into the index keyspace

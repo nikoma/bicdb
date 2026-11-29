@@ -510,11 +510,94 @@ pub(crate) fn validate_xml_constructor_names(
     Ok(())
 }
 
+// Only duplicate declarations carry this marker through the SQL/XML rewrite.
+pub(crate) const XMLTABLE_DUPLICATE_NAMESPACE: &str = "bicdb_xmltable_duplicate_namespace";
+
+fn lowered_xmltable_call(
+    factor: &sqlparser::ast::TableFactor,
+) -> Option<&sqlparser::ast::Function> {
+    use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, TableFactor};
+
+    let TableFactor::Table {
+        name,
+        args: Some(arguments),
+        ..
+    } = factor
+    else {
+        return None;
+    };
+    if name.to_string() != "jsonb_to_recordset" {
+        return None;
+    }
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(call)))] =
+        arguments.args.as_slice()
+    else {
+        return None;
+    };
+    (call.name.to_string() == "bicdb_xmltable_json").then_some(call)
+}
+
+pub(crate) fn validate_xmltable_namespaces(statements: &[sqlparser::ast::Statement]) -> Result<()> {
+    use sqlparser::ast::{Expr, TableFactor, Value, Visit, Visitor};
+    use std::ops::ControlFlow;
+
+    fn string_literal(expr: &Expr) -> Option<&str> {
+        let Expr::Value(value) = expr else {
+            return None;
+        };
+        match &value.value {
+            Value::SingleQuotedString(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn duplicate_declaration(factor: &TableFactor) -> Option<String> {
+        let call = lowered_xmltable_call(factor)?;
+        let arguments = crate::positional_function_args(&call.args)?;
+        let Expr::Function(declarations) = arguments.get(3)? else {
+            return None;
+        };
+        if declarations.name.to_string() != "jsonb_build_array" {
+            return None;
+        }
+        let declarations = crate::positional_function_args(&declarations.args)?;
+        let [marker, label, ..] = declarations.as_slice() else {
+            return None;
+        };
+        if string_literal(marker)? != XMLTABLE_DUPLICATE_NAMESPACE {
+            return None;
+        }
+        let label = string_literal(label)?;
+        Some(if label.is_empty() {
+            "only one default namespace is allowed".into()
+        } else {
+            format!("namespace name \"{label}\" is not unique")
+        })
+    }
+
+    struct Namespaces;
+    impl Visitor for Namespaces {
+        type Break = String;
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<String> {
+            match duplicate_declaration(factor) {
+                Some(message) => ControlFlow::Break(message),
+                None => ControlFlow::Continue(()),
+            }
+        }
+    }
+
+    for statement in statements {
+        if let ControlFlow::Break(message) = statement.visit(&mut Namespaces) {
+            return Err(SqlError::data_exception_public("42601", message, None));
+        }
+    }
+    Ok(())
+}
+
 /// Validate XMLTABLE's projected aliases before evaluating XPath or reading rows.
 pub(crate) fn validate_xmltable_aliases(statements: &[sqlparser::ast::Statement]) -> Result<()> {
-    use sqlparser::ast::{
-        Expr, FunctionArg, FunctionArgExpr, SelectItem, TableFactor, Visit, Visitor,
-    };
+    use sqlparser::ast::{SelectItem, TableFactor, Visit, Visitor};
     use std::ops::ControlFlow;
 
     // The SQL/XML rewrite keeps the typed XMLTABLE columns on the inner
@@ -539,27 +622,17 @@ pub(crate) fn validate_xmltable_aliases(statements: &[sqlparser::ast::Statement]
             return None;
         };
         let TableFactor::Table {
-            name,
-            args: Some(arguments),
             alias: Some(inner_alias),
             ..
         } = &from.relation
         else {
             return None;
         };
-        if !from.joins.is_empty()
-            || name.to_string() != "jsonb_to_recordset"
-            || inner_alias.name.value != "xmltable"
-        {
+        if !from.joins.is_empty() || inner_alias.name.value != "xmltable" {
             return None;
         }
-        let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(call)))] =
-            arguments.args.as_slice()
-        else {
-            return None;
-        };
-        (call.name.to_string() == "bicdb_xmltable_json")
-            .then_some((inner_alias.columns.len(), alias.columns.len()))
+        lowered_xmltable_call(&from.relation)?;
+        Some((inner_alias.columns.len(), alias.columns.len()))
     }
 
     struct XmlTableAliases;
@@ -1302,6 +1375,34 @@ fn xml_table_rows(args: &[SqlValue]) -> Result<SqlValue> {
     if args.len() < 4 || matches!(args[0], SqlValue::Null) {
         return Ok(SqlValue::Null);
     }
+    let document = xml_text(&args[0]);
+    let package = parse_xpath_document(&document)?;
+    let namespaces = match &args[3] {
+        SqlValue::Json(value) => Some(value.as_ref()),
+        _ => None,
+    };
+    if let Some(JsonValue::Array(entries)) = namespaces {
+        // PostgreSQL installs each namespace before initializing XPath
+        // filters. A NULL URI fails before that entry's default-prefix check.
+        for entry in entries {
+            if let Some([JsonValue::String(prefix), uri]) = entry.as_array().map(Vec::as_slice) {
+                if uri.is_null() {
+                    return Err(SqlError::data_exception_public(
+                        "22004",
+                        "namespace URI must not be null",
+                        None,
+                    ));
+                }
+                if prefix.is_empty() {
+                    return Err(SqlError::data_exception_public(
+                        "0A000",
+                        "DEFAULT namespace is not supported",
+                        None,
+                    ));
+                }
+            }
+        }
+    }
     if matches!(args[1], SqlValue::Null) {
         return Err(SqlError::data_exception_public(
             "22004",
@@ -1309,36 +1410,16 @@ fn xml_table_rows(args: &[SqlValue]) -> Result<SqlValue> {
             None,
         ));
     }
-    let document = xml_text(&args[0]);
     let row_path = xml_text(&args[1]);
     require_xpath_expression(&row_path, "row path filter must not be empty string")?;
+    let xpath = compile_xpath(&row_path)?;
     let spec_json = match &args[2] {
         SqlValue::Json(value) => value.as_ref().clone(),
         value => serde_json::from_str::<JsonValue>(&value.to_cell())?,
     };
     let specs = spec_json.as_array().map_or(&[][..], Vec::as_slice);
-    let namespaces = match &args[3] {
-        SqlValue::Json(value) => Some(value.as_ref()),
-        _ => None,
-    };
-    if namespaces
-        .and_then(JsonValue::as_array)
-        .is_some_and(|entries| {
-            entries
-                .iter()
-                .any(|entry| entry.get(0).and_then(JsonValue::as_str) == Some(""))
-        })
-    {
-        return Err(SqlError::data_exception_public(
-            "0A000",
-            "DEFAULT namespace is not supported",
-            None,
-        ));
-    }
     let columns = xml_table_columns(specs, args)?;
-    let package = parse_xpath_document(&document)?;
     let context = xpath_context(namespaces);
-    let xpath = compile_xpath(&row_path)?;
     let XPathValue::Nodeset(rows) =
         evaluate_xpath(&xpath, &context, package.as_document().root().into())?
     else {

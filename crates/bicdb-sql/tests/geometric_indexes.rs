@@ -1,4 +1,4 @@
-use bicdb_core::BicDb;
+use bicdb_core::{BicDb, DbConfig, IndexField, IndexKind, StorageMode};
 use bicdb_sql::{SqlSession, SqlValue};
 
 fn plan_lines(session: &mut SqlSession<'_>, sql: &str) -> Vec<String> {
@@ -17,6 +17,174 @@ fn int_rows(values: &[i64]) -> Vec<Vec<SqlValue>> {
         .copied()
         .map(|value| vec![SqlValue::Int(value)])
         .collect()
+}
+
+#[test]
+fn postgres_index_on_only_builds_and_enforces_an_ordinary_index() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut db =
+        BicDb::open_with_config(directory.path(), DbConfig::default().with_fsync(false)).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute(
+            r#"CREATE SCHEMA "Codex.Data";
+               CREATE TABLE "Codex.Data"."Key.Example" (id integer, "Display.Value" text)"#,
+        )
+        .unwrap();
+    session
+        .execute(
+            r#"CREATE UNIQUE INDEX "Codex.Key" ON /* comment */ ONLY
+               "Codex.Data"."Key.Example" ("Display.Value")"#,
+        )
+        .unwrap();
+    let catalog = session
+        .execute(
+            r#"SELECT indisvalid, indisready, indisunique, indkey::text
+               FROM pg_catalog.pg_index
+               WHERE indexrelid = '"Codex.Data"."Codex.Key"'::regclass"#,
+        )
+        .unwrap();
+    assert_eq!(
+        catalog.rows,
+        vec![vec![
+            SqlValue::Bool(true),
+            SqlValue::Bool(true),
+            SqlValue::Bool(true),
+            SqlValue::String("2".into()),
+        ]],
+    );
+    session
+        .execute(r#"INSERT INTO "Codex.Data"."Key.Example" VALUES (1, 'alice')"#)
+        .unwrap();
+    let error = session
+        .execute(r#"INSERT INTO "Codex.Data"."Key.Example" VALUES (2, 'alice')"#)
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "23505");
+}
+
+#[test]
+fn geometry_expression_envelopes_do_not_filter_or_rank_under_a_different_float_setting() {
+    for storage_mode in [StorageMode::EmbeddedMemory, StorageMode::ServerPaged] {
+        let root = tempfile::tempdir().unwrap();
+        let config = DbConfig::default().with_storage_mode(storage_mode);
+        {
+            let mut db = BicDb::open_with_config(root.path(), config.clone()).unwrap();
+            let mut session = SqlSession::new(&mut db);
+            for table in ["expression_indexed", "expression_heap"] {
+                session
+                    .execute(&format!(
+                        "CREATE TABLE {table} (id int PRIMARY KEY, x float8, y float8)"
+                    ))
+                    .unwrap();
+                session
+                    .execute(&format!(
+                        "INSERT INTO {table} VALUES (1, 1.49, 0), (2, 1, 0.45)"
+                    ))
+                    .unwrap();
+            }
+            session.execute("SET extra_float_digits TO 1").unwrap();
+            session
+                .execute("CREATE INDEX expression_location ON expression_indexed USING gist (point(x, y))")
+                .unwrap();
+            session.execute("SET extra_float_digits TO -14").unwrap();
+            for table in ["expression_indexed", "expression_heap"] {
+                session
+                    .execute(&format!("INSERT INTO {table} VALUES (3, 2.49, 0)"))
+                    .unwrap();
+            }
+        }
+
+        let mut db = BicDb::open_with_config(root.path(), config).unwrap();
+        let mut session = SqlSession::new(&mut db);
+        for (digits, range, range_ids, nearest_id) in [
+            (-14, "'(1,0),(1,0)'::box", &[][..], 2),
+            (1, "'(2.49,0),(2.49,0)'::box", &[3][..], 2),
+        ] {
+            session
+                .execute(&format!("SET extra_float_digits TO {digits}"))
+                .unwrap();
+            for (suffix, expected_ids) in [
+                (
+                    format!("WHERE point(x, y) <@ {range} ORDER BY id"),
+                    range_ids.to_vec(),
+                ),
+                (
+                    "ORDER BY point(x, y) <-> point(1, 0) LIMIT 1".into(),
+                    vec![nearest_id],
+                ),
+            ] {
+                let indexed = format!("SELECT id FROM expression_indexed {suffix}");
+                let heap = format!("SELECT id FROM expression_heap {suffix}");
+                let actual = session.execute(&indexed).unwrap().rows;
+                assert_eq!(actual, session.execute(&heap).unwrap().rows, "{indexed}");
+                assert_eq!(actual, int_rows(&expected_ids), "{indexed}");
+                let plan = plan_lines(&mut session, &indexed);
+                assert!(
+                    !plan.iter().any(|line| line.contains("expression_location")),
+                    "{plan:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_bare_geometry_projection_falls_back_to_exact_heap_after_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(directory.path()).unwrap();
+    {
+        let mut sql = SqlSession::new(&mut db);
+        sql.execute(
+            "CREATE TABLE historical_points (id int PRIMARY KEY, location point);
+             SET extra_float_digits = -14;
+             INSERT INTO historical_points VALUES (1, '(1.49,0)'), (2, '(1,0.45)');
+             CREATE INDEX historical_location ON historical_points USING gist (location);",
+        )
+        .unwrap();
+        assert!(plan_lines(
+            &mut sql,
+            "SELECT id FROM historical_points WHERE location <@ '(1.49,0),(1.49,0)'::box",
+        )
+        .iter()
+        .any(|line| line.contains("historical_location")));
+    }
+
+    let mut index = db
+        .index_definitions()
+        .into_iter()
+        .find(|index| index.collection == "historical_points" && index.kind == IndexKind::Spatial)
+        .unwrap();
+    assert!(db.drop_index(&index.name).unwrap());
+    // Recreate the persisted projection produced from rounded scalar text.
+    let legacy_field = "$bicdb_geometric_historical_location_0";
+    for id in ["1", "2"] {
+        let mut record = (*db.get("historical_points", id).unwrap().unwrap()).clone();
+        record.metadata[legacy_field] =
+            serde_json::json!({"type": "Point", "coordinates": [1.0, 0.0]});
+        db.insert("historical_points", record).unwrap();
+    }
+    index.fields = vec![IndexField::MetadataPath(vec![legacy_field.into()])];
+    db.create_index(index).unwrap();
+    db.close().unwrap();
+
+    let mut db = BicDb::open(directory.path()).unwrap();
+    let mut sql = SqlSession::new(&mut db);
+    sql.execute("SET extra_float_digits = -14").unwrap();
+    for (query, expected) in [
+        (
+            "SELECT id FROM historical_points WHERE location <@ '(1.49,0),(1.49,0)'::box",
+            1,
+        ),
+        (
+            "SELECT id FROM historical_points ORDER BY location <-> point(1,0) LIMIT 1",
+            2,
+        ),
+    ] {
+        assert_eq!(sql.execute(query).unwrap().rows, int_rows(&[expected]));
+        assert!(!plan_lines(&mut sql, query)
+            .iter()
+            .any(|line| line.contains("historical_location")));
+    }
 }
 
 #[test]
@@ -506,6 +674,32 @@ fn create_index_concurrently_is_rejected_with_guidance() {
         error.contains("create-index-concurrently-design"),
         "rejection should cite the design doc: {error}"
     );
+    session
+        .execute(
+            "CREATE FUNCTION track_index() RETURNS event_trigger LANGUAGE plpgsql \
+             AS $$ BEGIN NULL; END $$; \
+             CREATE EVENT TRIGGER track_index ON ddl_command_end \
+             WHEN TAG IN ('CREATE INDEX') EXECUTE FUNCTION track_index()",
+        )
+        .unwrap();
+    let standalone = session
+        .execute("CREATE INDEX CONCURRENTLY t_name ON t (name)")
+        .unwrap_err();
+    assert_eq!(standalone.sqlstate(), "0A000");
+    for statement in [
+        "CREATE INDEX CONCURRENTLY t_name ON t (name)",
+        "CREATE INDEX CONCURRENTLY t_name ON ONLY t (name)",
+        "CREATE UNIQUE INDEX /* keep transaction context */ CONCURRENTLY\n t_name ON ONLY t (name)",
+    ] {
+        session.execute("BEGIN").unwrap();
+        let error = session.execute(statement).unwrap_err();
+        assert_eq!(error.sqlstate(), "25001");
+        assert_eq!(
+            error.to_string(),
+            "CREATE INDEX CONCURRENTLY cannot run inside a transaction block"
+        );
+        session.execute("ROLLBACK").unwrap();
+    }
     session.execute("CREATE INDEX t_name ON t (name)").unwrap();
     session.execute("DROP INDEX CONCURRENTLY t_name").unwrap();
 }

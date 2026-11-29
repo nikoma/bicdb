@@ -2165,6 +2165,12 @@ pub(crate) fn cast_value_to_column_type(
         return Ok(value);
     }
     if let Some(user_type) = &column.user_type {
+        if crate::citext::is_member(&user_type.kind) && !user_type.array {
+            return match value {
+                SqlValue::String(_) | SqlValue::Null => Ok(value),
+                _ => Err(crate::citext::unsupported_heap_use()),
+            };
+        }
         return cast_value_to_user_type(value, user_type);
     }
     cast_value_with_pg_modifier(value, &column.pg_type, column.type_modifier.as_ref(), false)
@@ -2193,6 +2199,11 @@ pub(crate) fn cast_value_to_user_type(
     value: SqlValue,
     user_type: &UserTypeColumnSchema,
 ) -> Result<SqlValue> {
+    if crate::citext::is_member(&user_type.kind)
+        && (user_type.array || !crate::citext::ScalarScope::allowed())
+    {
+        return Err(crate::citext::unsupported());
+    }
     match &user_type.kind {
         UserTypeKind::Shell => Err(SqlError::data_exception(
             "42704",
@@ -2612,6 +2623,7 @@ pub(crate) fn projected_value_pg_type(value: &SqlValue) -> &'static str {
         SqlValue::Bool(_) => "boolean",
         SqlValue::Int(_) => "bigint",
         SqlValue::Float(_) => "double precision",
+        SqlValue::PgGeometric(geometry) => geometry.pg_type(),
         SqlValue::Composite(_) => "record",
         SqlValue::Json(_) | SqlValue::JsonText(_) => "json",
         SqlValue::Null => "unknown",

@@ -1812,7 +1812,99 @@ pub(crate) fn rename_column_references(
         }
     }
     for index in &mut schema.indexes {
+        for column in &mut index.included_columns {
+            if column == old_column {
+                *column = new_column.to_owned();
+            }
+        }
+        if index.partition_only || index.partition_parent.is_some() {
+            rename_partition_index_column(index, old_column, new_column);
+            continue;
+        }
         index.expression = replace_identifier_token(&index.expression, old_column, new_column);
+    }
+}
+
+fn parse_index_key_columns(index: &IndexSchema) -> Option<CreateIndex> {
+    let sql = format!(
+        "CREATE INDEX rebind_index ON rebind_table ({})",
+        index.expression
+    );
+    let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, &sql).ok()?;
+    if statements.len() != 1 {
+        return None;
+    }
+    match statements.pop()? {
+        Statement::CreateIndex(index) => Some(index),
+        _ => None,
+    }
+}
+
+pub(crate) fn index_references_column(index: &IndexSchema, column: &str) -> bool {
+    if index.included_columns.iter().any(|name| name == column) {
+        return true;
+    }
+    let find = |expr: &Expr| {
+        let identifier = match expr {
+            Expr::Identifier(identifier) => Some(identifier),
+            Expr::CompoundIdentifier(parts) => parts.last(),
+            _ => None,
+        };
+        if identifier.is_some_and(|identifier| ident_value(identifier) == column) {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    };
+    // Refuse to mutate a dependency that cannot be verified from its catalog
+    // definition.
+    parse_index_key_columns(index)
+        .is_none_or(|parsed| sqlparser::ast::visit_expressions(&parsed.columns, find).is_break())
+        || index.predicate.as_ref().is_some_and(|predicate| {
+            Parser::new(&PostgreSqlDialect {})
+                .try_with_sql(predicate)
+                .and_then(|mut parser| parser.parse_expr())
+                .ok()
+                .is_none_or(|expr| sqlparser::ast::visit_expressions(&expr, find).is_break())
+        })
+}
+
+fn rename_partition_index_column(index: &mut IndexSchema, old: &str, new: &str) {
+    let rename = |expr: &mut Expr| {
+        let identifier = match expr {
+            Expr::Identifier(identifier) => Some(identifier),
+            Expr::CompoundIdentifier(parts) => parts.last_mut(),
+            _ => None,
+        };
+        if let Some(identifier) = identifier.filter(|identifier| ident_value(identifier) == old) {
+            *identifier = Ident::with_quote('"', new);
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    };
+    if let Some(mut parsed) = parse_index_key_columns(index) {
+        let _ = sqlparser::ast::visit_expressions_mut(&mut parsed.columns, rename);
+        index.expression = parsed
+            .columns
+            .iter()
+            .map(crate::sql_text::sql_text)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if index.partition_only {
+            index.source_expressions = parsed
+                .columns
+                .iter()
+                .map(|column| crate::sql_text::sql_text(&column.column.expr))
+                .collect();
+        }
+    }
+    if let Some(predicate) = &mut index.predicate {
+        if let Ok(mut parsed) = Parser::new(&PostgreSqlDialect {})
+            .try_with_sql(predicate)
+            .and_then(|mut parser| parser.parse_expr())
+        {
+            let _ = sqlparser::ast::visit_expressions_mut(&mut parsed, rename);
+            *predicate = crate::sql_text::sql_text(&parsed);
+        }
     }
 }
 
@@ -2020,6 +2112,21 @@ pub(crate) fn user_type_column_from_data_type(
     db: &BicDb,
     data_type: &DataType,
 ) -> Result<Option<UserTypeColumnSchema>> {
+    let user_type = lookup_user_type_column_from_data_type(db, data_type)?;
+    if user_type.as_ref().is_some_and(|user_type| {
+        crate::citext::is_member(&user_type.kind) && !crate::citext::ScalarScope::allowed()
+    }) {
+        return Err(crate::citext::unsupported());
+    }
+    Ok(user_type)
+}
+
+/// Type metadata only. Executable casts and stored declarations must use
+/// `user_type_column_from_data_type` to enforce their admission rules.
+pub(crate) fn lookup_user_type_column_from_data_type(
+    db: &BicDb,
+    data_type: &DataType,
+) -> Result<Option<UserTypeColumnSchema>> {
     if pg_type_from_data_type(data_type).is_ok() {
         return Ok(None);
     }
@@ -2045,7 +2152,17 @@ pub(crate) fn user_type_column_from_data_type(
             )));
         }
     };
-    if let Some(user_type) = load_user_type(db, &schema_name, &name)? {
+    let extension_lookup = if parts.len() == 1 && name == crate::citext::NAME {
+        crate::citext::resolve_unqualified(db, array)?
+    } else {
+        None
+    };
+    let used_extension_lookup = extension_lookup.is_some();
+    let resolved = match extension_lookup {
+        Some(resolved) => resolved,
+        None => load_user_type(db, &schema_name, &name)?.map(|ty| ty.column_type(array)),
+    };
+    if let Some(user_type) = resolved {
         if matches!(user_type.kind, UserTypeKind::Shell) {
             return Err(SqlError::data_exception(
                 "42704",
@@ -2053,10 +2170,12 @@ pub(crate) fn user_type_column_from_data_type(
                 Some(name),
             ));
         }
-        return Ok(Some(user_type.column_type(array)));
+        return Ok(Some(user_type));
     }
-    if let Some(schema) = relation_row_schema_by_type_name(db, &schema_name, &name)? {
-        return Ok(Some(table_row_type_column(&schema, array)));
+    if !used_extension_lookup {
+        if let Some(schema) = relation_row_schema_by_type_name(db, &schema_name, &name)? {
+            return Ok(Some(table_row_type_column(&schema, array)));
+        }
     }
     Err(SqlError::undefined_type(if schema_name == "public" {
         name
@@ -3988,26 +4107,33 @@ pub(crate) fn raw_partition_ddl_command_tag(sql: &str) -> Result<Option<&'static
         return Ok(Some("ALTER TABLE"));
     }
 
-    let Some(rest) = strip_prefix_ci(statement, "ALTER INDEX ") else {
+    raw_alter_index_partition_action(statement).map(|action| action.map(|_| "ALTER INDEX"))
+}
+
+pub(crate) fn raw_alter_index_partition_action(
+    sql: &str,
+) -> Result<Option<(ObjectName, ObjectName)>> {
+    let Some(rest) = strip_prefix_ci(trim_sql_statement(sql), "ALTER INDEX ") else {
         return Ok(None);
     };
-    let (parent, rest) = parse_leading_policy_identifier(rest)?;
+    let (parent, rest) = parse_leading_qualified_sql_identifier(rest)?;
     let Some(rest) = strip_prefix_ci(rest.trim_start(), "ATTACH PARTITION ") else {
         return Ok(None);
     };
-    let (partition, trailing) = parse_leading_policy_identifier(rest)?;
+    let (partition, trailing) = parse_leading_qualified_sql_identifier(rest)?;
     if !trailing.trim().is_empty() {
         return Err(SqlError::InvalidSql(format!(
             "unexpected trailing ALTER INDEX ATTACH PARTITION clause: {}",
             trailing.trim()
         )));
     }
-    if parent.trim().is_empty() || partition.trim().is_empty() {
-        return Err(SqlError::InvalidSql(
-            "ALTER INDEX ATTACH PARTITION expects parent and partition index names".to_string(),
-        ));
-    }
-    Ok(Some("ALTER INDEX"))
+    let name = |value: &str| {
+        Parser::new(&PostgreSqlDialect {})
+            .try_with_sql(value)
+            .and_then(|mut parser| parser.parse_object_name(false))
+            .map_err(|error| SqlError::InvalidSql(error.to_string()))
+    };
+    Ok(Some((name(&parent)?, name(&partition)?)))
 }
 
 pub(crate) fn raw_alter_table_exclusion_constraint(
@@ -4349,6 +4475,24 @@ fn database_setting_name(raw: &str) -> Result<String> {
     Ok(name)
 }
 
+pub(crate) fn setting_from_current(text: &str) -> Result<Option<String>> {
+    let mut words = text.split_ascii_whitespace();
+    let Some(name) = words.next() else {
+        return Ok(None);
+    };
+    let from_current = words
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("from"))
+        && words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("current"))
+        && words.next().is_none();
+    if from_current {
+        return database_setting_name(name).map(Some);
+    }
+    Ok(None)
+}
+
 /// `setting = value` / `setting TO value` / `setting TO DEFAULT` after `ALTER DATABASE name SET`.
 fn parse_database_setting_assignment(text: &str) -> Result<(String, Option<String>)> {
     let text = text.trim();
@@ -4367,8 +4511,8 @@ fn parse_database_setting_assignment(text: &str) -> Result<(String, Option<Strin
         return Ok((name, None));
     }
     if strip_prefix_ci(raw_value, "FROM CURRENT").is_some() {
-        return Err(SqlError::Unsupported(
-            "ALTER DATABASE ... SET ... FROM CURRENT is not supported".to_string(),
+        return Err(SqlError::InvalidSql(
+            "syntax error at or near \"FROM\"".to_string(),
         ));
     }
     if raw_value.is_empty() {
@@ -4395,7 +4539,13 @@ fn parse_database_setting_assignment(text: &str) -> Result<(String, Option<Strin
             }
         })
         .collect::<Vec<_>>();
-    Ok((name, Some(parts.join(", "))))
+    let value = parts.join(", ");
+    let value = if crate::timeout_guc::is_timeout(&name) {
+        crate::timeout_guc::normalize(&name, &value)?
+    } else {
+        value
+    };
+    Ok((name, Some(value)))
 }
 
 pub(crate) fn split_setting_list(value: &str) -> Vec<String> {
@@ -4574,6 +4724,12 @@ pub fn parse_database_ddl(sql: &str) -> Result<Option<DatabaseDdl>> {
             }));
         }
         if let Some(after_set) = strip_prefix_ci(rest, "SET ") {
+            if let Some(setting) = setting_from_current(after_set)? {
+                return Ok(Some(DatabaseDdl::SetSettingFromCurrent {
+                    name: normalize_database_name(&name),
+                    setting,
+                }));
+            }
             let (setting, value) = parse_database_setting_assignment(after_set)?;
             return Ok(Some(DatabaseDdl::SetSetting {
                 name: normalize_database_name(&name),
@@ -4773,7 +4929,14 @@ pub(crate) fn parse_raw_create_extension(sql: &str) -> Result<Option<(ExtensionS
         name: unquote_identifier_word(name_word),
         schema: "public".to_string(),
         version: None,
+        citext_type: None,
     };
+    if extension.name == crate::citext::NAME {
+        extension.schema = crate::search_path::current_schema_names(false)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+    }
     let mut idx = 1;
     while idx < words.len() {
         match words[idx].to_ascii_uppercase().as_str() {

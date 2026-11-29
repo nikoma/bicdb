@@ -258,14 +258,11 @@ fn pg_opclass_input(db: &BicDb, pg_type: &str) -> Result<Option<i32>> {
     if let Some(input) = builtin_opclass_input(canonical) {
         return Ok(Some(input));
     }
-    let (base, array) = canonical
-        .strip_suffix("[]")
-        .map_or((canonical, false), |base| (base, true));
-    let (schema_name, type_name) = base.rsplit_once('.').unwrap_or(("public", base));
-    Ok(load_user_type(db, schema_name, type_name)?
-        .map(|user_type| user_type.column_type(array))
-        .as_ref()
-        .and_then(user_type_opclass_input))
+    Ok(
+        crate::schema_meta::load_user_type_column_by_name(db, canonical)?
+            .as_ref()
+            .and_then(user_type_opclass_input),
+    )
 }
 
 pub(crate) fn pg_default_opclass(

@@ -74,6 +74,34 @@ fn create_function_leakproof_option(
 }
 
 impl<'db> SqlSession<'db> {
+    pub(super) fn routine_language_name(&self, language: Option<&Ident>) -> Result<String> {
+        let name = language.map_or_else(|| "sql".to_string(), ident_value);
+        if name.bytes().any(|byte| byte.is_ascii_uppercase())
+            && oracle::is_oracle_database(self.db_ref())?
+        {
+            return Ok(name.to_ascii_lowercase());
+        }
+        Ok(name)
+    }
+
+    pub(super) fn ensure_routine_language_supported(&self, language: &str) -> Result<()> {
+        if matches!(language, "sql" | "plpgsql")
+            || oracle::preview_routine_language_version(language).is_some()
+        {
+            return Ok(());
+        }
+        if matches!(language, "c" | "internal") || oracle::is_oracle_database(self.db_ref())? {
+            return Err(SqlError::Unsupported(format!(
+                "procedural language {language} is not supported"
+            )));
+        }
+        Err(SqlError::data_exception_public(
+            "42704",
+            format!("language \"{language}\" does not exist"),
+            None,
+        ))
+    }
+
     pub(crate) fn execute_raw_create_function(&mut self, sql: &str) -> Result<Option<SqlResult>> {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         let lower = trimmed.to_ascii_lowercase();
@@ -125,15 +153,8 @@ impl<'db> SqlSession<'db> {
         let (raw_function_schema, name) = routine_creation_schema_and_name(&rest[..name_end]);
         let (return_type, returns_set) = raw_routine_return_type(trimmed)?;
         let language = raw_routine_language(trimmed)?;
-        match language.as_str() {
-            "sql" | "plpgsql" => {}
-            other if oracle::preview_routine_language_version(other).is_some() => {}
-            other => {
-                return Err(SqlError::Unsupported(format!(
-                    "procedural language {other} is not supported"
-                )));
-            }
-        }
+        let language = self.routine_language_name(language.as_ref())?;
+        self.ensure_routine_language_supported(&language)?;
         let _lobs = oracle::lobs::Scope::new(
             oracle::preview_routine_language_version(&language).is_some_and(|v| v >= 29),
         );
@@ -396,7 +417,8 @@ impl<'db> SqlSession<'db> {
                 "CREATE OR ALTER PROCEDURE is not supported".to_string(),
             ));
         }
-        let language = routine_language(language, "void")?;
+        let language = self.routine_language_name(language)?;
+        self.ensure_routine_language_supported(&language)?;
         let _lobs = oracle::lobs::Scope::new(
             oracle::preview_routine_language_version(&language).is_some_and(|v| v >= 29),
         );
@@ -450,15 +472,8 @@ impl<'db> SqlSession<'db> {
         let raw_procedure_schema = relation_schema_name(&header.name);
         let name = normalize_object_name(&object_name(&header.name)?);
         let language = raw_routine_language(trimmed)?;
-        match language.as_str() {
-            "sql" | "plpgsql" => {}
-            other if oracle::preview_routine_language_version(other).is_some() => {}
-            other => {
-                return Err(SqlError::Unsupported(format!(
-                    "procedural language {other} is not supported"
-                )));
-            }
-        }
+        let language = self.routine_language_name(language.as_ref())?;
+        self.ensure_routine_language_supported(&language)?;
         let _lobs = oracle::lobs::Scope::new(
             oracle::preview_routine_language_version(&language).is_some_and(|v| v >= 29),
         );

@@ -10,7 +10,7 @@ pub(crate) fn oid_comparison_value(
     other_type: Option<&str>,
 ) -> Result<SqlValue> {
     let oid = match value_type {
-        Some("oid") => oid_value(value)?,
+        Some("oid" | "regclass") => oid_value(value)?,
         Some("int2" | "int4") => {
             let value = sql_value_i64(value).ok_or_else(|| {
                 SqlError::undefined_function("OID comparison requires an integer operand")

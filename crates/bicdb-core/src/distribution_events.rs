@@ -1,5 +1,6 @@
 //! Range-local, idempotent application events over the member-authenticated
 //! data plane. Events are immutable; reads are bounded and eventually consistent.
+pub(crate) mod append_trace;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

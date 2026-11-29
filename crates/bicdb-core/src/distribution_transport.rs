@@ -2348,16 +2348,41 @@ fn handle_cluster_data_connection(
                 .observe_native_completion(caller, &request, &token)
                 .map(|o| ClusterDataResponse::NativeCompletion(o.into_reply()));
         }
-        dispatch_cluster_data_request(
-            service,
-            control_store,
-            metadata_consensus,
-            metadata_distribution_store,
-            topology,
-            &caller_node_id,
-            request.request,
-            Some(&local_open),
-        )
+        let native_append_route = match &request.request {
+            ClusterDataRequest::ApplicationEvent(event)
+                if local_writer_enforcement_version == 1
+                    && matches!(
+                        &event.operation,
+                        crate::ClusterEventOperation::Append { .. }
+                    ) =>
+            {
+                Some((event.range_id, event.range_epoch))
+            }
+            _ => None,
+        };
+        let dispatch = || {
+            dispatch_cluster_data_request(
+                service,
+                control_store,
+                metadata_consensus,
+                metadata_distribution_store,
+                topology,
+                &caller_node_id,
+                request.request,
+                Some(&local_open),
+            )
+        };
+        if let Some((range, epoch)) = native_append_route {
+            crate::distribution_events::append_trace::observe(
+                &caller_node_id,
+                request_id,
+                range,
+                epoch,
+                dispatch,
+            )
+        } else {
+            dispatch()
+        }
     })();
     #[cfg(test)]
     if suppress_actual_completion_reply.get() {
@@ -2523,6 +2548,7 @@ fn require_local_schema_compatibility(
             return Ok(());
         };
         let node_id = service.lock().node_id().clone();
+        crate::distribution_events::append_trace::checkpoint("schema_identity_latch");
         let pending_target = topology
             .nodes
             .get(&range.leader)
@@ -2564,6 +2590,7 @@ fn require_local_schema_compatibility(
         )));
     }
     let service = service.lock();
+    crate::distribution_events::append_trace::checkpoint("schema_policy_latch");
     if !service.schema_compatibility_allows(&required, pending_target.as_deref()) {
         return Err(transport_error(format!(
             "range {range_id} schema fence rejected node {node_id}: required active {required}, pending {}, local verified {}",
@@ -2764,6 +2791,7 @@ fn dispatch_cluster_data_request(
 ) -> Result<ClusterDataResponse> {
     if let Some(range_id) = request.range_id_for_schema_fence() {
         require_local_schema_compatibility(service, published_topology, range_id)?;
+        crate::distribution_events::append_trace::checkpoint("schema_fence");
     }
     match request {
         ClusterDataRequest::Ping => Ok(ClusterDataResponse::Pong),
@@ -2805,6 +2833,7 @@ fn dispatch_cluster_data_request(
                     service.listener_open_guard(),
                 )
             };
+            crate::distribution_events::append_trace::checkpoint("service_latch");
             let range = {
                 let topology = published_topology.read_recursive();
                 topology
@@ -2817,6 +2846,7 @@ fn dispatch_cluster_data_request(
                         transport_error("event route is stale or this node is not its leader")
                     })?
             };
+            crate::distribution_events::append_trace::checkpoint("route");
             // Test span owns no DB/service guard and is declared BEFORE the
             // actual DB borrow so its Drop observes normal APP cleanup exit.
             #[cfg(test)]
@@ -2824,12 +2854,14 @@ fn dispatch_cluster_data_request(
                 .read()
                 .test_begin_native_origin_app_span(range.id, &request.operation);
             let database = db.read();
+            crate::distribution_events::append_trace::checkpoint("db_latch");
             actual_open.require_database(&database)?;
             let result = crate::distribution_events::execute_cluster_event(
                 &database,
                 &range,
                 request.operation,
             );
+            crate::distribution_events::append_trace::checkpoint("transaction");
             #[cfg(test)]
             if let Some(span) = &native_fault_span {
                 span.note_result(&result);

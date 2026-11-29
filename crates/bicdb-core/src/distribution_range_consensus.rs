@@ -3613,6 +3613,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         admission_rejection: &mut Option<NativeAdmissionRejection>,
     ) -> Result<CommitAdmissionTicket> {
         self.require_expected_native_database(database)?;
+        crate::distribution_events::append_trace::checkpoint("admission");
         let native_database = match (self.native_image_mode, database) {
             (false, None) => None,
             (false, Some(database)) if !database.native_range_image_birth_present() => None,
@@ -3800,6 +3801,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
             ));
         }
 
+        crate::distribution_events::append_trace::checkpoint("local_prepare");
         let quorum = voters.len() / 2 + 1;
         let mut prepared = 1usize;
         let mut prepared_nodes = Vec::new();
@@ -3893,6 +3895,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
             let outcome = contact(&voter);
             outcomes.push((voter, Some(outcome)));
         }
+        crate::distribution_events::append_trace::checkpoint("peer_repair_prepare");
         if prepared < quorum {
             if let Some(attempt) = native_abort_attempt {
                 self.recovered_epochs.lock().remove(&range.id);
@@ -3975,6 +3978,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
                     )
             }
         })();
+        crate::distribution_events::append_trace::checkpoint("local_commit");
         if let Err(error) = local_commit {
             if native_database.is_some() {
                 self.recovered_epochs.lock().remove(&range.id);
@@ -4029,6 +4033,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
                 }
             }
         }
+        crate::distribution_events::append_trace::checkpoint("peer_commit");
         if committed < quorum {
             if native_database.is_some() {
                 self.recovered_epochs.lock().remove(&range.id);
@@ -4080,6 +4085,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
             &command,
             authority,
         );
+        crate::distribution_events::append_trace::checkpoint("local_certify");
         if let Err(error) = local_certificate {
             if native_database.is_some() {
                 self.recovered_epochs.lock().remove(&range.id);
@@ -4111,6 +4117,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
                 certified_nodes.insert(voter);
             }
         }
+        crate::distribution_events::append_trace::checkpoint("peer_certify");
         let native = if let (Some(database), Some(plan)) = (native_database, native_plan) {
             let certificate = plan.certify(&certified_nodes).ok();
             let pending = match database.prepare_native_range_command(
@@ -4132,6 +4139,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
                     }));
                 }
             };
+            crate::distribution_events::append_trace::checkpoint("native_pending");
             // A native Apply instruction is never emitted by an early ACK.
             // Actual distinct certificate quorum must already be established.
             if let Some(certificate) = &certificate {
@@ -4188,6 +4196,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         } else {
             None
         };
+        crate::distribution_events::append_trace::checkpoint("peer_apply");
         // An irrevocable certificate already exists. Continue through the
         // ordinary local WAL/receipt boundary even if certificate replies were
         // lost; the callback must report uncertainty rather than a rollback.
@@ -4214,6 +4223,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         commit_seq: u64,
         native_context: Option<(&crate::db::NativeWalApplyReceipt, &crate::BicDb)>,
     ) -> Result<()> {
+        crate::distribution_events::append_trace::checkpoint("wal_callback");
         if !ticket
             .authority
             .starts_with(&format!("range-quorum-v{RANGE_WRITE_PROTOCOL_VERSION}:"))
@@ -4294,6 +4304,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         } else if self.native_image_mode {
             problems.push("native callback has no admitted native command journal".to_string());
         }
+        crate::distribution_events::append_trace::checkpoint("native_completion");
         if actual_native_apply_verified && !injected_stop {
             if let Err(error) = self
                 .local_service
@@ -4323,6 +4334,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
                 problems.push(format!("native host policy changed before ACK: {error}"));
             }
         }
+        crate::distribution_events::append_trace::checkpoint("ack_validation");
         let uncertainty = (!problems.is_empty()).then(|| problems.join("; "));
         if uncertainty.is_some() {
             // Local WAL is durable and the range decision is irrevocable. Do

@@ -5508,6 +5508,85 @@ fn inferred_text_and_varchar_arrays_keep_exact_oids_and_wire_formats() {
 }
 
 #[test]
+fn recursive_search_cycle_wildcard_sends_postgres_record_array_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let path = dir.path().to_path_buf();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        bicdb_pgwire::handle_client(stream, path).unwrap();
+    });
+    let mut client = TcpStream::connect(address).unwrap();
+    startup(&mut client);
+    read_until_ready(&mut client);
+    send_query(
+        &mut client,
+        "CREATE TEMP TABLE graph0 (f int, t int, label text);
+         INSERT INTO graph0 VALUES (1,2,'arc 1 -> 2'), (2,3,'arc 2 -> 3'), (1,3,'arc 1 -> 3'),
+            (1,4,'arc 1 -> 4'), (4,5,'arc 4 -> 5');",
+    );
+    assert!(read_query_rows(&mut client).is_empty());
+
+    let prefix = "WITH RECURSIVE search_graph(f, t, label) AS (
+        SELECT * FROM graph0 g
+        UNION ALL SELECT g.* FROM graph0 g, search_graph sg WHERE g.f = sg.t
+    )";
+    let expected = [
+        ["1", "2", "arc 1 -> 2", r#"{"(1,2)"}"#],
+        ["2", "3", "arc 2 -> 3", r#"{"(1,2)","(2,3)"}"#],
+        ["1", "3", "arc 1 -> 3", r#"{"(1,3)"}"#],
+        ["1", "4", "arc 1 -> 4", r#"{"(1,4)"}"#],
+        ["4", "5", "arc 4 -> 5", r#"{"(1,4)","(4,5)"}"#],
+        ["2", "3", "arc 2 -> 3", r#"{"(2,3)"}"#],
+        ["4", "5", "arc 4 -> 5", r#"{"(4,5)"}"#],
+    ]
+    .map(|row| row.map(str::to_owned).to_vec());
+
+    let search = format!("{prefix} SEARCH DEPTH FIRST BY f, t SET seq");
+    send_query(
+        &mut client,
+        &format!("{search} SELECT * FROM search_graph ORDER BY seq"),
+    );
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert_eq!(oids, [23, 23, 25, 2287]);
+    assert_eq!(rows, expected);
+
+    send_query(
+        &mut client,
+        &format!("{search} SELECT * FROM search_graph ORDER BY seq LIMIT 0"),
+    );
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert_eq!(oids, [23, 23, 25, 2287]);
+    assert!(rows.is_empty());
+
+    send_query(
+        &mut client,
+        &format!("{search} SELECT seq::text FROM search_graph ORDER BY search_graph.seq"),
+    );
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert_eq!(oids, [25]);
+    assert_eq!(rows, expected.each_ref().map(|row| vec![row[3].clone()]));
+
+    send_query(
+        &mut client,
+        &format!("{prefix} CYCLE f, t SET is_cycle USING path SELECT * FROM search_graph ORDER BY path"),
+    );
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert_eq!(oids, [23, 23, 25, 16, 2287]);
+    assert_eq!(
+        rows,
+        expected.map(|mut row| {
+            row.insert(3, "f".into());
+            row
+        })
+    );
+
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn polymorphic_array_functions_keep_prepared_oids_and_values() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

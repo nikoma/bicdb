@@ -62,6 +62,14 @@ const RECURSIVE_GRAPH: &str = "WITH RECURSIVE search_graph(f, t, label) AS (
     UNION ALL SELECT g.* FROM graph0 g, search_graph sg WHERE g.f = sg.t
 ) SEARCH DEPTH FIRST BY f, t SET seq SELECT * FROM search_graph ORDER BY seq";
 
+fn recursive_graph_path_text(sql: &str, column: &str) -> String {
+    // The embedded cell is a typed array carrier. Ask SQL for its text output.
+    sql.replace(
+        &format!("SELECT * FROM search_graph ORDER BY {column}"),
+        &format!("SELECT {column}::text FROM search_graph ORDER BY search_graph.{column}"),
+    )
+}
+
 #[test]
 fn recursive_search_and_cycle_bind_table_wildcards_in_the_session() {
     let dir = tempfile::tempdir().unwrap();
@@ -82,8 +90,12 @@ fn recursive_search_and_cycle_bind_table_wildcards_in_the_session() {
     let result = session.execute(RECURSIVE_GRAPH).unwrap();
     assert_eq!(result.columns, ["f", "t", "label", "seq"]);
     assert_eq!(result.rows.len(), 7);
-    assert_eq!(result.rows[0][3].to_cell(), r#"{"(1,2)"}"#);
-    assert_eq!(result.rows[1][3].to_cell(), r#"{"(1,2)","(2,3)"}"#);
+    assert_eq!(result.column_types[3].as_deref(), Some("record[]"));
+    let text = session
+        .execute(&recursive_graph_path_text(RECURSIVE_GRAPH, "seq"))
+        .unwrap();
+    assert_eq!(text.rows[0][0].to_cell(), r#"{"(1,2)"}"#);
+    assert_eq!(text.rows[1][0].to_cell(), r#"{"(1,2)","(2,3)"}"#);
     let cycle = RECURSIVE_GRAPH.replace(
         "SEARCH DEPTH FIRST BY f, t SET seq SELECT * FROM search_graph ORDER BY seq",
         "CYCLE f, t SET hit USING path SELECT * FROM search_graph ORDER BY path",
@@ -91,8 +103,12 @@ fn recursive_search_and_cycle_bind_table_wildcards_in_the_session() {
     let result = session.execute(&cycle).unwrap();
     assert_eq!(result.columns, ["f", "t", "label", "hit", "path"]);
     assert_eq!(result.rows.len(), 7);
+    assert_eq!(result.column_types[4].as_deref(), Some("record[]"));
     assert_eq!(result.rows[1][3].to_cell(), "false");
-    assert_eq!(result.rows[1][4].to_cell(), r#"{"(1,2)","(2,3)"}"#);
+    let text = session
+        .execute(&recursive_graph_path_text(&cycle, "path"))
+        .unwrap();
+    assert_eq!(text.rows[1][0].to_cell(), r#"{"(1,2)","(2,3)"}"#);
 
     session
         .execute("BEGIN; SET LOCAL search_path TO alternate")
@@ -177,11 +193,14 @@ fn recursive_wildcard_binds_only_direct_outer_references_with_original_alias_wid
     // The original with.sql graph reads the temporary table in both arms.
     let result = session.execute(RECURSIVE_GRAPH).unwrap();
     assert_eq!(result.columns, ["f", "t", "label", "seq"]);
+    assert_eq!(result.column_types[3].as_deref(), Some("record[]"));
+    let text = session
+        .execute(&recursive_graph_path_text(RECURSIVE_GRAPH, "seq"))
+        .unwrap();
     assert_eq!(
-        result
-            .rows
+        text.rows
             .iter()
-            .map(|row| row[3].to_cell())
+            .map(|row| row[0].to_cell())
             .collect::<Vec<_>>(),
         [
             r#"{"(1,2)"}"#,

@@ -96,8 +96,16 @@ pub struct TransactionSnapshotExport {
     instance_id: u64,
     exporter: TransactionId,
     watermark: u64,
+    applied_snapshot: u64,
     lifetime: std::sync::Weak<TransactionSnapshotExports>,
     page: Option<std::sync::Weak<bicdb_page::PinnedSnapshot>>,
+    pub(super) serializable: Option<SnapshotSerializable>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum SnapshotSerializable {
+    Tracked { read_only: bool },
+    SafeReadOnly,
 }
 
 /// The exporting transaction keeps each exported READ COMMITTED statement
@@ -192,8 +200,18 @@ impl Transaction {
             instance_id: db.instance_id(),
             exporter: self.id,
             watermark: self.snapshot_tx.0,
+            applied_snapshot: self.applied_snapshot,
             lifetime: Arc::downgrade(lifetime),
             page: self.paged_snapshot.as_ref().map(Arc::downgrade),
+            serializable: self.postgres_serializable.as_ref().map(|registration| {
+                if registration.is_active() {
+                    SnapshotSerializable::Tracked {
+                        read_only: registration.read_only,
+                    }
+                } else {
+                    SnapshotSerializable::SafeReadOnly
+                }
+            }),
         })
     }
 
@@ -274,7 +292,10 @@ impl Transaction {
         self.snapshot_tx = TransactionId(snapshot);
         self.snapshot_export_lifetime.take();
         self.paged_snapshot = page;
-        self.applied_snapshot = self.applied_snapshot.min(snapshot);
+        self.applied_snapshot = exported.map_or_else(
+            || self.applied_snapshot.min(snapshot),
+            |entry| entry.applied_snapshot,
+        );
         self.statement_snapshot_deferred = false;
         self.statement_snapshot_acquired = true;
         Ok(())

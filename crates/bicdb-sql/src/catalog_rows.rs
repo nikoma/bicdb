@@ -7635,7 +7635,7 @@ pub(crate) fn pg_constraint_definition_for_oid(
     };
     let kind = virtual_cell(&constraint, "contype").to_cell();
     if kind == "c" && !oracle::is_oracle_database(db)? {
-        definition = pg_format_check_definition(definition, &constraint, pretty);
+        definition = pg_format_catalog_check_definition(definition, &constraint, pretty);
     }
     if kind == "f" {
         for (label, field) in [("ON UPDATE", "confupdtype"), ("ON DELETE", "confdeltype")] {
@@ -7678,16 +7678,34 @@ fn pg_domain_check_definition(
         _ => None,
     });
     let definition = typed.unwrap_or_else(|| pg_check_constraint_definition(expression));
-    Ok(pg_format_check_definition(definition, constraint, pretty))
+    Ok(pg_format_catalog_check_definition(
+        definition, constraint, pretty,
+    ))
 }
 
-fn pg_format_check_definition(
-    mut definition: String,
+fn pg_format_catalog_check_definition(
+    definition: String,
     constraint: &BTreeMap<String, SqlValue>,
     pretty: bool,
 ) -> String {
     let is_domain =
         sql_value_i64(&virtual_cell(constraint, "contypid")).is_some_and(|oid| oid != 0);
+    pg_format_check_definition(
+        definition,
+        pretty,
+        is_domain,
+        virtual_cell(constraint, "connoinherit") == SqlValue::Bool(true),
+        virtual_cell(constraint, "convalidated") != SqlValue::Bool(false),
+    )
+}
+
+pub(crate) fn pg_format_check_definition(
+    mut definition: String,
+    pretty: bool,
+    is_domain: bool,
+    no_inherit: bool,
+    validated: bool,
+) -> String {
     let identifier = |ident: &Ident| {
         let name = ident_value(ident);
         if is_domain && ident.quote_style.is_none() && name == "value" {
@@ -7715,10 +7733,10 @@ fn pg_format_check_definition(
             definition = format!("CHECK ({body})");
         }
     }
-    if virtual_cell(constraint, "connoinherit") == SqlValue::Bool(true) {
+    if no_inherit {
         definition.push_str(" NO INHERIT");
     }
-    if virtual_cell(constraint, "convalidated") == SqlValue::Bool(false) {
+    if !validated {
         definition.push_str(" NOT VALID");
     }
     definition

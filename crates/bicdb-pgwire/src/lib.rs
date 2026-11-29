@@ -6091,11 +6091,18 @@ fn execute_server_sql_normalized(
     let started = Instant::now();
     // The session's statement_timeout (SET [LOCAL] statement_timeout) bounds
     // the statement together with the server/role limit; the shorter wins.
-    let session_timeout = session_statement_timeout(state.session_state.session_gucs())
+    let gucs = state.session_state.session_gucs();
+    let session_timeout = session_timeout_duration(gucs, "statement_timeout")
         .filter(|session| role_permit.timeout.is_zero() || *session <= role_permit.timeout);
     let timeout = session_timeout.unwrap_or(role_permit.timeout);
     let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
+    let row_lock_timeout = if bicdb_sql::oracle::is_oracle_profile(&server.config.sql_profile) {
+        None
+    } else {
+        session_timeout_duration(gucs, "lock_timeout")
+    };
     let cancellation = CancellationToken::new(state.cancel_token.clone(), deadline)
+        .with_row_lock_timeout(row_lock_timeout)
         .with_wait_admission(_permit.observer());
     let transaction_control = if is_transaction_control_candidate(normalized) {
         Some(

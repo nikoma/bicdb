@@ -1678,12 +1678,23 @@ impl PgWireServer {
     }
 
     pub(crate) fn acquire_query(self: &Arc<Self>, kind: QueryKind) -> Result<ActiveQueryPermit> {
+        self.acquire_query_with_cancellation(kind, None)
+    }
+
+    fn acquire_query_with_cancellation(
+        self: &Arc<Self>,
+        kind: QueryKind,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<ActiveQueryPermit> {
         let started = Instant::now();
         if let Some(permit) = self.try_acquire_query_now(kind, started)? {
             return Ok(permit);
         }
         let queue = self.try_enter_query_queue(kind)?;
         loop {
+            if let Some(cancellation) = cancellation {
+                cancellation.check()?;
+            }
             if let Some(permit) = self.try_acquire_query_now(kind, started)? {
                 drop(queue);
                 return Ok(permit);
@@ -3109,8 +3120,9 @@ impl bicdb_core::BlockingWaitAdmission for QueryWaitObserver {
         cancellation.check()?;
         let permit = state
             .server
-            .acquire_query(state.kind)
+            .acquire_query_with_cancellation(state.kind, Some(cancellation))
             .map_err(|error| match error {
+                PgWireError::BicDb(error) => error,
                 PgWireError::QueryTimedOut => BicDbError::QueryTimedOut,
                 other => BicDbError::ResourceGovernance(other.to_string()),
             })?;

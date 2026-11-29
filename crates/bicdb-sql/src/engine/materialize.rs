@@ -910,8 +910,17 @@ impl<'db> SqlEngine<'db> {
                 return Ok(result);
             }
         }
-        if let TableFactor::Table { name, .. } = &from.relation {
-            self.reject_encrypted_predicates(&relation_name(name)?, select.selection.as_ref())?;
+        if let TableFactor::Table { name, args, .. } = &from.relation {
+            let relation = relation_name(name)?;
+            if args.is_none() && self.cte(&relation).is_none() {
+                crate::foreign_data::reject_foreign_scan(
+                    self.db_ref(),
+                    self.tx,
+                    &relation,
+                    &current_user_from_gucs(&self.session_gucs),
+                )?;
+            }
+            self.reject_encrypted_predicates(&relation, select.selection.as_ref())?;
         }
         if let Some(result) = self.odoo_auto_install_dependency_query(select, query, from)? {
             return Ok(result);

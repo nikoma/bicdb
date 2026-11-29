@@ -9,7 +9,7 @@
 use crate::*;
 
 pub(crate) const FOREIGN_DATA_COLLECTION: &str = "__bicdb_pg_foreign_data";
-const CATALOG_KEY: &str = "catalog";
+pub(crate) const CATALOG_KEY: &str = "catalog";
 
 pub(crate) const POSTGRES_FDW: &str = "postgres_fdw";
 pub(crate) const POSTGRES_FDW_VERSION: &str = "1.2";
@@ -93,6 +93,59 @@ impl UserMapping {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ForeignRowTypes {
+    pub(crate) row_oid: i64,
+    pub(crate) array_oid: i64,
+    pub(crate) array_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ForeignTable {
+    pub(crate) name: String,
+    pub(crate) schema: String,
+    pub(crate) oid: i64,
+    pub(crate) owner: String,
+    pub(crate) server_oid: i64,
+    pub(crate) columns: Vec<ForeignColumn>,
+    pub(crate) options: Vec<GenericOption>,
+    pub(crate) row_types: ForeignRowTypes,
+}
+
+impl ForeignTable {
+    pub(crate) fn catalog_columns(&self) -> Vec<ColumnSchema> {
+        self.columns
+            .iter()
+            .map(|column| ColumnSchema {
+                comment: None,
+                name: column.name.clone(),
+                pg_type: column.pg_type.clone(),
+                user_type: None,
+                collation: None,
+                type_modifier: None,
+                array_ndims: 0,
+                compression: None,
+                primary_key: false,
+                hidden: false,
+                nullable: true,
+                vector_dim: None,
+                default_sequence: None,
+                default_value: None,
+                default_expr: None,
+                generated_expr: None,
+                identity: None,
+                attributes: Default::default(),
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ForeignColumn {
+    pub(crate) name: String,
+    pub(crate) pg_type: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ForeignCatalog {
     #[serde(default)]
@@ -103,6 +156,8 @@ pub(crate) struct ForeignCatalog {
     pub(crate) mappings: Vec<UserMapping>,
     #[serde(default)]
     pub(crate) next_oid: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tables: Vec<ForeignTable>,
 }
 
 impl ForeignCatalog {
@@ -218,6 +273,9 @@ fn verify_foreign_catalog(db: &BicDb, catalog: ForeignCatalog) -> Result<Arc<For
     {
         db.require_sql_postgres_fdw_wrapper_catalog_v1()?;
     }
+    if !catalog.tables.is_empty() {
+        db.require_sql_postgres_fdw_table_catalog_v1()?;
+    }
     Ok(Arc::new(catalog))
 }
 
@@ -233,6 +291,94 @@ pub(crate) fn load_legacy_postgres_fdw(
         Ok(None) | Err(BicDbError::CollectionNotFound(_)) => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+pub(crate) fn foreign_table(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+    relation: &str,
+) -> Result<Option<ForeignTable>> {
+    if !db.has_collection(FOREIGN_DATA_COLLECTION) {
+        return Ok(None);
+    }
+    Ok(load_foreign_catalog(db, transaction)?
+        .tables
+        .iter()
+        .find(|table| table.name == relation)
+        .cloned())
+}
+
+pub(crate) fn require_unclaimed_relation_name(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+    name: &str,
+) -> Result<()> {
+    if foreign_table(db, transaction, name)?.is_some() {
+        return Err(SqlError::data_exception_public(
+            "42P07",
+            format!("relation \"{}\" already exists", catalog_display_name(name)),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn require_unclaimed_type_names(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+    namespace: &str,
+    name: &str,
+) -> Result<()> {
+    if !db.has_collection(FOREIGN_DATA_COLLECTION) {
+        return Ok(());
+    }
+    let catalog = load_foreign_catalog(db, transaction)?;
+    if [name, &format!("_{name}")]
+        .iter()
+        .any(|candidate| foreign_type_name_is_claimed(&catalog, namespace, candidate))
+    {
+        return Err(SqlError::data_exception_public(
+            "42710",
+            format!("type \"{name}\" conflicts with a foreign table row type"),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn foreign_type_name_is_claimed(
+    catalog: &ForeignCatalog,
+    schema: &str,
+    name: &str,
+) -> bool {
+    catalog.tables.iter().any(|table| {
+        table.schema == schema
+            && (catalog_display_name(&table.name) == name || table.row_types.array_name == name)
+    })
+}
+
+pub(crate) fn reject_foreign_scan(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+    relation: &str,
+    role: &str,
+) -> Result<()> {
+    let Some(table) = foreign_table(db, transaction, relation)? else {
+        return Ok(());
+    };
+    if !role_can_use_schema(db, role, &table.schema)? || !role_is_owner(db, role, &table.owner)? {
+        return Err(SqlError::data_exception_public(
+            "42501",
+            format!(
+                "permission denied for foreign table {}",
+                catalog_display_name(relation)
+            ),
+            None,
+        ));
+    }
+    Err(SqlError::Unsupported(
+        "foreign table scans require an installed runtime transport".into(),
+    ))
 }
 
 pub(crate) fn save_foreign_catalog(db: &mut BicDb, catalog: &ForeignCatalog) -> Result<()> {
@@ -359,6 +505,8 @@ const POSTGRES_FDW_OPTIONS: &[(&str, OptionContext)] = &[
     ("dbname", OptionContext::Server),
     ("connect_timeout", OptionContext::Server),
     ("sslmode", OptionContext::Server),
+    ("schema_name", OptionContext::ForeignTable),
+    ("table_name", OptionContext::ForeignTable),
     ("user", OptionContext::UserMapping),
     ("password", OptionContext::UserMapping),
 ];
@@ -767,9 +915,11 @@ pub(crate) fn postgres_fdw_depends_on_schema(
     transaction: Option<&Transaction>,
     schema: &str,
 ) -> Result<bool> {
-    Ok(foreign_dependencies_catalog(db, transaction)?
+    let catalog = foreign_dependencies_catalog(db, transaction)?;
+    Ok(catalog
         .postgres_fdw()
-        .is_some_and(|(_, extension)| extension.schema == schema))
+        .is_some_and(|(_, extension)| extension.schema == schema)
+        || catalog.tables.iter().any(|table| table.schema == schema))
 }
 
 /// Whether `role` is named anywhere in the catalog: as an owner, in an
@@ -796,10 +946,11 @@ pub(crate) fn role_is_referenced(
                 .as_ref()
                 .is_some_and(|extension| named(&extension.owner))
             || in_acl(&wrapper.acl)
-    }) || catalog
-        .servers
-        .iter()
-        .any(|server| named(&server.owner) || in_acl(&server.acl))
+    }) || catalog.tables.iter().any(|table| named(&table.owner))
+        || catalog
+            .servers
+            .iter()
+            .any(|server| named(&server.owner) || in_acl(&server.acl))
         || catalog
             .mappings
             .iter()
@@ -1130,7 +1281,15 @@ pub(crate) fn catalog_rows(
                 ]));
             }
         }
-        "pg_foreign_table" => {}
+        "pg_foreign_table" => {
+            rows.extend(catalog.tables.iter().map(|table| {
+                virtual_row([
+                    ("ftrelid", SqlValue::Int(table.oid)),
+                    ("ftserver", SqlValue::Int(table.server_oid)),
+                    ("ftoptions", options_value(&table.options)),
+                ])
+            }));
+        }
         "information_schema.foreign_data_wrappers"
         | "information_schema.foreign_data_wrapper_options" => {
             for wrapper in &catalog.wrappers {

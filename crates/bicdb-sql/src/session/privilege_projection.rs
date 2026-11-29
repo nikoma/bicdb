@@ -2805,6 +2805,12 @@ impl<'db> SqlSession<'db> {
     }
 
     pub(crate) fn save_session_user_type(&mut self, user_type: &UserTypeSchema) -> Result<()> {
+        crate::foreign_data::require_unclaimed_type_names(
+            self.db_ref(),
+            self.read_tx(),
+            &user_type.schema_name,
+            &user_type.name,
+        )?;
         if crate::citext::is_member(&user_type.kind) {
             return Err(crate::citext::unsupported());
         }

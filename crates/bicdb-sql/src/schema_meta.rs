@@ -3136,6 +3136,12 @@ pub fn pg_user_range_values(
 }
 
 pub(crate) fn save_user_type(db: &mut BicDb, user_type: &UserTypeSchema) -> Result<()> {
+    crate::foreign_data::require_unclaimed_type_names(
+        db,
+        None,
+        &user_type.schema_name,
+        &user_type.name,
+    )?;
     oracle::temporal_columns::prepare_user_type_save(db, user_type)?;
     oracle::collections::prepare_save(db, user_type)?;
     ensure_user_type_collection(db)?;
@@ -4291,6 +4297,7 @@ pub(crate) fn resolve_session_relation_name_if_exists(db: &BicDb, name: &str) ->
 pub(crate) struct RelationNameMemoEntry {
     pub(crate) schema_generation: u64,
     pub(crate) view_generation: u64,
+    pub(crate) foreign_generation: u64,
     pub(crate) collection_count: usize,
     pub(crate) direct_collection_present: bool,
     pub(crate) legacy_collection_present: bool,
@@ -4318,6 +4325,7 @@ pub(crate) fn resolve_relation_name_memoized(db: &BicDb, name: &str) -> Option<S
     let db_key = db.instance_id();
     let schema_generation = db.collection_generation(SCHEMA_COLLECTION);
     let view_generation = db.collection_generation(VIEW_COLLECTION);
+    let foreign_generation = db.collection_generation(crate::foreign_data::FOREIGN_DATA_COLLECTION);
     let collection_count = db.collection_count();
     let direct_collection_present = db.has_collection(name);
     let legacy = legacy_public_relation_name(name);
@@ -4329,6 +4337,7 @@ pub(crate) fn resolve_relation_name_memoized(db: &BicDb, name: &str) -> Option<S
         memo.borrow().get(&key).and_then(|entry| {
             (entry.schema_generation == schema_generation
                 && entry.view_generation == view_generation
+                && entry.foreign_generation == foreign_generation
                 && entry.collection_count == collection_count
                 && entry.direct_collection_present == direct_collection_present
                 && entry.legacy_collection_present == legacy_collection_present)
@@ -4345,7 +4354,9 @@ pub(crate) fn resolve_relation_name_memoized(db: &BicDb, name: &str) -> Option<S
         || graph_virtual_table_names().contains(&name)
     {
         Some(name.to_string())
-    } else if exact_view_name_exists(db, name) {
+    } else if exact_view_name_exists(db, name)
+        || crate::foreign_data::foreign_table(db, None, name).is_ok_and(|table| table.is_some())
+    {
         Some(name.to_string())
     } else {
         legacy.filter(|legacy| {
@@ -4364,6 +4375,7 @@ pub(crate) fn resolve_relation_name_memoized(db: &BicDb, name: &str) -> Option<S
             RelationNameMemoEntry {
                 schema_generation,
                 view_generation,
+                foreign_generation,
                 collection_count,
                 direct_collection_present,
                 legacy_collection_present,
@@ -5955,6 +5967,14 @@ fn reject_citext_columns(columns: &[ColumnSchema]) -> Result<()> {
 }
 
 pub(crate) fn save_view(db: &mut BicDb, view: &ViewSchema) -> Result<()> {
+    crate::foreign_data::require_unclaimed_relation_name(db, None, &view.name)?;
+    let view_namespace = relation_catalog_namespace(db, &view.name)?;
+    crate::foreign_data::require_unclaimed_type_names(
+        db,
+        None,
+        &view_namespace,
+        &catalog_display_name(&view.name),
+    )?;
     reject_citext_columns(&view.columns)?;
     if db.sql_citext_heap_v1_enabled()
         || view
@@ -7570,7 +7590,8 @@ pub(crate) fn relation_namespace_occupant(
     let ordinary_relation = load_schema(db, &physical)?.is_some()
         || load_view(db, &physical)?.is_some()
         || load_sequence(db, &physical)?.is_some()
-        || (!is_internal_sql_collection(&physical) && db.has_collection(&physical));
+        || (!is_internal_sql_collection(&physical) && db.has_collection(&physical))
+        || crate::foreign_data::foreign_table(db, None, &physical)?.is_some();
     if let Some(index) = resolve_concurrent_sql_index(db, namespace, logical)? {
         if ordinary_relation {
             return Err(SqlError::InvalidSql(format!(
@@ -7710,6 +7731,14 @@ pub(crate) fn catalog_relation_oid_set(db: &BicDb) -> Result<BTreeSet<i64>> {
     let schemas = relation_schemas(db)?;
     let table_oids = table_oids(db);
     let mut occupied = table_oids.values().copied().collect::<BTreeSet<_>>();
+    if db.has_collection(crate::foreign_data::FOREIGN_DATA_COLLECTION) {
+        occupied.extend(
+            crate::foreign_data::load_foreign_catalog(db, None)?
+                .tables
+                .iter()
+                .map(|table| table.oid),
+        );
+    }
     occupied.extend(
         db.paged_concurrent_sql_index_oids()?
             .into_iter()

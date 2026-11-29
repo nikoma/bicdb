@@ -335,6 +335,9 @@ fn resolve_regclass_physical_oid(
     // Resolve exact metadata before any directory cache. Known relations must
     // neither observe unrelated schema rows nor reuse an OID through another
     // owner's pending rename. Reservation failures remain retryable errors.
+    if let Some(table) = crate::foreign_data::foreign_table(db, None, physical)? {
+        return Ok(Some(table.oid));
+    }
     if let Some(sequence) = load_sequence(db, physical)? {
         return Ok(Some(sequence_oid(&sequence.name)));
     }
@@ -378,6 +381,15 @@ pub(crate) fn resolve_regclass_name(db: &BicDb, oid: i64) -> Result<Option<Strin
     }
     if let Some(name) = virtual_catalog_name_for_oid(oid) {
         return Ok(Some(name.into()));
+    }
+    let foreign = crate::foreign_data::load_foreign_catalog(db, None)?;
+    if let Some(table) = foreign.tables.iter().find(|table| table.oid == oid) {
+        let name = pg_quote_ident(&catalog_display_name(&table.name));
+        return Ok(Some(if resolve_regclass_oid(db, &name)? == Some(oid) {
+            name
+        } else {
+            format!("{}.{}", pg_quote_ident(&table.schema), name)
+        }));
     }
     if let Some(schema) = list_schemas(db)?
         .into_iter()

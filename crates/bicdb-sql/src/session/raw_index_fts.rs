@@ -3189,6 +3189,16 @@ impl<'db> SqlSession<'db> {
                 .collect(),
         };
         let targets = grant_targets(self.db_ref(), objects)?;
+        for (kind, name) in &targets {
+            if *kind == PrivilegeObjectType::Table
+                && crate::foreign_data::foreign_table(self.db_ref(), self.read_tx(), name)?
+                    .is_some()
+            {
+                return Err(SqlError::Unsupported(
+                    "foreign table privileges require a foreign scan runtime".into(),
+                ));
+            }
+        }
         if targets
             .iter()
             .any(|(_, name)| oracle::storage_catalog::is_relation(name))

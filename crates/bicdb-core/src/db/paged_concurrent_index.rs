@@ -227,6 +227,14 @@ impl PagedConcurrentSqlIndexIdentity {
     }
 }
 
+/// This origin enters the lifecycle at DropInvalid. The SQL catalog row
+/// remains separate from the Core index catalog and needs its own cleanup.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrdinaryIndexDropOrigin {
+    catalog_digest: [u8; 32],
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reservation {
@@ -241,6 +249,8 @@ pub struct Reservation {
     // DROP carries the same generation until its own reclamation is complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reindex_run_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ordinary_drop: Option<OrdinaryIndexDropOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sql_identity: Option<PagedConcurrentSqlIndexIdentity>,
     #[serde(default, skip_serializing_if = "Phase::is_reserved")]
@@ -333,6 +343,7 @@ impl Reservation {
             && self.physical_collection == other.physical_collection
             && self.physical_index == other.physical_index
             && self.reindex_run_id == other.reindex_run_id
+            && self.ordinary_drop == other.ordinary_drop
             && self.entry_format == other.entry_format
             && self.sql_identity == other.sql_identity
             && self.version == other.version
@@ -342,15 +353,32 @@ impl Reservation {
         if self.version != VERSION
             || self.run_id.is_nil()
             || self.backing_id.is_nil()
-            || self.physical_index != Self::physical_name(self.run_id)
-            || self
-                .definition
-                .name
-                .eq_ignore_ascii_case(&self.physical_index)
             || self.entry_format != IndexEntryFormat::V2
         {
             return Err(BicDbError::FormatCompatibility(
                 "invalid paged concurrent index reservation identity".into(),
+            ));
+        }
+        if let Some(origin) = &self.ordinary_drop {
+            if self.physical_index != self.definition.name
+                || self.reindex_run_id.is_some()
+                || self.sql_identity.is_none()
+                || !self.phase.is_dropping()
+                || origin.catalog_digest == [0; 32]
+            {
+                return Err(BicDbError::FormatCompatibility(
+                    "invalid adopted ordinary index drop origin".into(),
+                ));
+            }
+            validate_ordinary_drop_definition(&self.definition)?;
+        } else if self.physical_index != Self::physical_name(self.run_id)
+            || self
+                .definition
+                .name
+                .eq_ignore_ascii_case(&self.physical_index)
+        {
+            return Err(BicDbError::FormatCompatibility(
+                "invalid paged concurrent index generation identity".into(),
             ));
         }
         if let Some(run) = self.reindex_run_id {
@@ -416,6 +444,22 @@ fn validate_definition(definition: &IndexDefinition) -> Result<()> {
     Ok(())
 }
 
+fn validate_ordinary_drop_definition(definition: &IndexDefinition) -> Result<()> {
+    validate_definition(definition)?;
+    if definition.nulls_not_distinct
+        || definition.fields.is_empty()
+        || definition
+            .fields
+            .iter()
+            .any(|field| !matches!(field, IndexField::MetadataPath(_)))
+    {
+        return Err(BicDbError::Unsupported(
+            "ordinary concurrent index drop requires plain nonunique column B-tree keys".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn take_reservations(
     catalog: &mut IndexCatalog,
     aliases: &BTreeMap<String, String>,
@@ -428,7 +472,13 @@ pub(super) fn take_reservations(
     let mut sql_names = BTreeSet::new();
     let mut sql_oids = BTreeSet::new();
     for reservation in std::mem::take(&mut catalog.paged_concurrent_index_reservations) {
-        if !features.contains(format::PAGED_CONCURRENT_INDEX_RESERVATION_V1) || !enabled {
+        let ordinary = reservation.ordinary_drop.is_some();
+        let reader_fence = if ordinary {
+            format::PAGED_ORDINARY_INDEX_CONCURRENT_DROP_V1
+        } else {
+            format::PAGED_CONCURRENT_INDEX_RESERVATION_V1
+        };
+        if !features.contains(reader_fence) || !enabled {
             return Err(BicDbError::FormatCompatibility(
                 "paged concurrent index reservations require their reader fence and ServerPaged index catalog"
                     .into(),
@@ -436,7 +486,7 @@ pub(super) fn take_reservations(
         }
         reservation.validate()?;
         if let Some(identity) = &reservation.sql_identity {
-            if !features.contains(format::PAGED_CONCURRENT_SQL_INDEX_IDENTITY_V1)
+            if (!ordinary && !features.contains(format::PAGED_CONCURRENT_SQL_INDEX_IDENTITY_V1))
                 || !sql_names.insert((identity.schema_name.clone(), identity.index_name.clone()))
                 || !sql_oids.insert(identity.index_oid)
             {
@@ -446,7 +496,8 @@ pub(super) fn take_reservations(
                 ));
             }
         }
-        if (reservation.phase.is_published() || reservation.phase.is_dropping())
+        if !ordinary
+            && (reservation.phase.is_published() || reservation.phase.is_dropping())
             && !features.contains(format::PAGED_CONCURRENT_SQL_INDEX_PUBLISHED_V1)
         {
             return Err(BicDbError::FormatCompatibility(
@@ -460,30 +511,34 @@ pub(super) fn take_reservations(
                 "managed SQL index replacement requires its reader fence".into(),
             ));
         }
-        if reservation.phase.is_dropping()
+        if !ordinary
+            && reservation.phase.is_dropping()
             && !features.contains(format::PAGED_CONCURRENT_SQL_INDEX_DROP_V1)
         {
             return Err(BicDbError::FormatCompatibility(
                 "dropping SQL concurrent index requires its reader fence".into(),
             ));
         }
-        if !reservation.phase.is_reserved()
+        if !ordinary
+            && !reservation.phase.is_reserved()
             && !features.contains(format::PAGED_CONCURRENT_INDEX_BASELINE_V1)
         {
             return Err(BicDbError::FormatCompatibility(
                 "private concurrent index baseline requires its reader fence".into(),
             ));
         }
-        if (reservation.ready_after().is_some()
-            || reservation.phase.is_published()
-            || reservation.phase.is_dropping())
+        if !ordinary
+            && (reservation.ready_after().is_some()
+                || reservation.phase.is_published()
+                || reservation.phase.is_dropping())
             && !features.contains(format::PAGED_CONCURRENT_INDEX_READY_V1)
         {
             return Err(BicDbError::FormatCompatibility(
                 "ready invalid concurrent index requires its writer fence".into(),
             ));
         }
-        if (reservation.phase.validation_cut().is_some() || reservation.phase.is_dropping())
+        if !ordinary
+            && (reservation.phase.validation_cut().is_some() || reservation.phase.is_dropping())
             && !features.contains(format::PAGED_CONCURRENT_INDEX_VALIDATION_V1)
         {
             return Err(BicDbError::FormatCompatibility(
@@ -498,7 +553,7 @@ pub(super) fn take_reservations(
             ));
         }
         if !names.insert(reservation.definition.name.to_ascii_lowercase())
-            || !names.insert(reservation.physical_index.to_ascii_lowercase())
+            || (!ordinary && !names.insert(reservation.physical_index.to_ascii_lowercase()))
             || (reservation.reindex_run_id.is_some()
                 && !names.insert(reservation.effective_physical_index().to_ascii_lowercase()))
             || aliases
@@ -532,6 +587,15 @@ pub struct PagedConcurrentSqlIndex {
     pub run_id: Uuid,
     pub state: PagedConcurrentIndexCatalogState,
     reindex_run_id: Option<Uuid>,
+    ordinary_catalog_digest: Option<[u8; 32]>,
+}
+
+impl PagedConcurrentSqlIndex {
+    /// The exact ordinary SQL catalog row still protected by this owner.
+    #[doc(hidden)]
+    pub fn ordinary_catalog_digest(&self) -> Option<[u8; 32]> {
+        self.ordinary_catalog_digest
+    }
 }
 
 /// Durable original SQL ownership for an interrupted blocking rebuild.
@@ -631,6 +695,10 @@ impl BicDb {
             run_id: reservation.run_id,
             state: reservation.catalog_state(),
             reindex_run_id: reservation.reindex_run_id,
+            ordinary_catalog_digest: reservation
+                .ordinary_drop
+                .as_ref()
+                .map(|origin| origin.catalog_digest),
         })
     }
 
@@ -1259,6 +1327,7 @@ impl BicDb {
             physical_index: Reservation::physical_name(run_id),
             entry_format: IndexEntryFormat::V2,
             reindex_run_id: None,
+            ordinary_drop: None,
             sql_identity,
             phase: Phase::Reserved,
             definition,

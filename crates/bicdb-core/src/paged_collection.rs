@@ -1639,13 +1639,29 @@ impl PagedRecords {
         max_entries: usize,
         max_bytes: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>, IndexEntryRef)>> {
+        self.scan_physical_index_batch_after_raw(
+            snapshot,
+            &self.resolve_index_name(index),
+            after_raw,
+            max_entries,
+            max_bytes,
+        )
+    }
+
+    pub(crate) fn scan_physical_index_batch_after_raw(
+        &self,
+        snapshot: &Snapshot,
+        index: &str,
+        after_raw: Option<&[u8]>,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>, IndexEntryRef)>> {
         if max_entries == 0 || max_bytes == 0 {
             return Err(BicDbError::PagedStorage(
                 "paged index batch limits must be non-zero".to_string(),
             ));
         }
-        let index = self.resolve_index_name(index);
-        let prefix = index_prefix(&index);
+        let prefix = index_prefix(index);
         let mut resume = match after_raw {
             Some(raw) => {
                 let mut key = raw.to_vec();
@@ -1679,7 +1695,7 @@ impl PagedRecords {
                 break;
             }
             bytes = bytes.saturating_add(charge);
-            let (encoded, entry_ref) = decode_index_entry_key_any(&index, &key)?;
+            let (encoded, entry_ref) = decode_index_entry_key_any(index, &key)?;
             entries.push((key, encoded, entry_ref));
         }
         Ok(entries)

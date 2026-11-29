@@ -63,6 +63,19 @@ impl ClusterDataNodeService {
             .current_mut()
             .finish_native_prepare_only_rejection(database, rejected, cleaned)
     }
+    /// Read an already durable no-effect intent for the exact unfinished
+    /// command. Unlike cold recovery, this cannot produce a new intent.
+    pub(crate) fn observe_native_abort_no_effect(
+        &self,
+        database: &BicDb,
+        range: &RangeDescriptor,
+        command: &RangeWriteCommand,
+    ) -> Result<Option<String>> {
+        self.require_native_catalog_database(database)?;
+        self.require_native_writer_host_for_range(database, range)?;
+        self.range_writes
+            .reopened_native_abort_slot(database, range, command)
+    }
     /// REOPENED origin only: the candidate checksum for this node's own
     /// Prepared-only slot left by an earlier process. See
     /// `RangeWriteStore::reopened_native_abort_candidate`.

@@ -42,7 +42,7 @@ const WORK_PACING: Duration = Duration::from_millis(500);
 /// the session's own fence makes every later Commit refuse.
 const MAX_SHORT_COMMIT_REDRIVES: u32 = 20;
 /// How a reopened leader's unfinished command is recovered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum Tail {
     /// Recovered forward (Fence, Certify, Apply, ...).
     Forward,
@@ -52,6 +52,8 @@ enum Tail {
     Redrive,
     /// Aborted (Fence, AbortResolve, Prepare, ...).
     Abort,
+    /// The live origin already durably cleaned up its own rejected write.
+    AbortWithNoEffect(String),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -121,9 +123,22 @@ struct State {
     cursor: usize,
     /// Commit re-drives per range that reached no Commit quorum so far.
     short_commit_redrives: BTreeMap<crate::RangeId, u32>,
+    joined_aborts_pending_leadership: BTreeSet<crate::RangeId>,
 }
-pub(super) struct NativeHotRecoveryMaintenance {
-    initial: Arc<NativeInitialConsensusLaunch>,
+struct MaintenanceSource {
+    database: Arc<RwLock<BicDb>>,
+    service: Arc<Mutex<ClusterDataNodeService>>,
+    provider: Arc<crate::distribution_metadata_read_provider::MetadataReadProvider>,
+    transport: Arc<TcpClusterRelocationTransport>,
+    node_id: ClusterNodeId,
+    ranges: Vec<crate::RangeDescriptor>,
+    reopened: bool,
+    registered_joined: bool,
+}
+
+pub(in crate::distribution_native_host::provisional_listener::registration) struct NativeHotRecoveryMaintenance
+{
+    source: MaintenanceSource,
     coordinator: Arc<RangeWriteCoordinator<TcpClusterRelocationTransport>>,
     host: Arc<crate::db::InstalledNativeWriterHostGuard>,
     runtime: Arc<RangeRecoveryRuntime>,
@@ -150,20 +165,63 @@ impl NativeHotRecoveryMaintenance {
             .enrollment
             .as_ref()
             .ok_or_else(|| invalid("hot DATA owner has no original enrollment"))?;
-        Ok(Arc::new(Self {
-            initial: owner.initial.clone(),
-            coordinator: enrollment.coordinator.clone(),
-            host: enrollment.guard.clone(),
-            runtime: owner
+        let initial = &owner.initial;
+        Ok(Self::from_source(
+            MaintenanceSource {
+                database: initial.seed.database.clone(),
+                service: initial.service.clone(),
+                provider: initial.provider.clone(),
+                transport: initial.transport.clone(),
+                node_id: initial.seed.spec.node_id.clone(),
+                ranges: initial.seed.spec.initial_ranges.clone(),
+                reopened: initial.reopened(),
+                registered_joined: false,
+            },
+            enrollment,
+            owner
                 .runtime
                 .as_ref()
-                .ok_or_else(|| invalid("hot DATA owner has no actual runtime"))?
-                .clone(),
-            admission: owner
+                .ok_or_else(|| invalid("hot DATA owner has no actual runtime"))?,
+            owner
                 .admission
                 .as_ref()
-                .ok_or_else(|| invalid("hot DATA owner has no actual admission"))?
-                .clone(),
+                .ok_or_else(|| invalid("hot DATA owner has no actual admission"))?,
+        ))
+    }
+    pub(in crate::distribution_native_host::provisional_listener::registration) fn for_registered_joined(
+        parts: &super::super::registered_replica::RegisteredAssignedParts,
+        range: &crate::RangeDescriptor,
+        enrollment: &NativeInitialWriterEnrollment,
+        admission: &Arc<NativeInitialDataAdmission>,
+    ) -> Arc<Self> {
+        Self::from_source(
+            MaintenanceSource {
+                database: parts.factory.database.clone(),
+                service: parts.backend.service.clone(),
+                provider: parts.backend.provider.clone(),
+                transport: parts.backend.transport.clone(),
+                node_id: parts.backend.node_id.clone(),
+                ranges: vec![range.clone()],
+                reopened: false,
+                registered_joined: true,
+            },
+            enrollment,
+            &parts.runtime,
+            admission,
+        )
+    }
+    fn from_source(
+        source: MaintenanceSource,
+        enrollment: &NativeInitialWriterEnrollment,
+        runtime: &Arc<RangeRecoveryRuntime>,
+        admission: &Arc<NativeInitialDataAdmission>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            source,
+            coordinator: enrollment.coordinator.clone(),
+            host: enrollment.guard.clone(),
+            runtime: runtime.clone(),
+            admission: admission.clone(),
             state: Mutex::new(State::default()),
             #[cfg(test)]
             debt_schedule_test: Mutex::new(()),
@@ -172,9 +230,12 @@ impl NativeHotRecoveryMaintenance {
             stopping: AtomicBool::new(false),
             process: OnceLock::new(),
             worker: Mutex::new(None),
-        }))
+        })
     }
-    pub(super) fn note_start_error(&self, error: &crate::BicDbError) {
+    pub(in crate::distribution_native_host::provisional_listener::registration) fn note_start_error(
+        &self,
+        error: &crate::BicDbError,
+    ) {
         let message = error.to_string();
         self.record(serde_json::json!({"phase":"start_refused","error":if message.len()<=4096{message}else{"diagnostic exceeds bound".into()},"diagnostic_not_authority":true}));
     }
@@ -183,7 +244,9 @@ impl NativeHotRecoveryMaintenance {
     pub(super) fn process_bound(&self) -> bool {
         self.process.get().is_some()
     }
-    pub(super) fn request_shutdown(&self) {
+    pub(in crate::distribution_native_host::provisional_listener::registration) fn request_shutdown(
+        &self,
+    ) {
         self.stopping.store(true, Ordering::Release);
         if let Some(token) = self.process.get() {
             token.cancel();
@@ -195,9 +258,12 @@ impl NativeHotRecoveryMaintenance {
             return Err(invalid("hot DATA maintenance is stopping"));
         }
         self.admission
-            .require_listener(&self.initial.service, &self.runtime)
+            .require_listener(&self.source.service, &self.runtime)
     }
-    pub(super) fn start(self: &Arc<Self>, process: &CancellationToken) -> Result<()> {
+    pub(in crate::distribution_native_host::provisional_listener::registration) fn start(
+        self: &Arc<Self>,
+        process: &CancellationToken,
+    ) -> Result<()> {
         self.live(process)?;
         let mut worker = self
             .worker
@@ -227,7 +293,9 @@ impl NativeHotRecoveryMaintenance {
         }).map_err(|e|invalid(&format!("hot DATA worker spawn failed: {e}")))?);
         self.live(process)
     }
-    pub(super) fn try_join_finished(&self) -> bool {
+    pub(in crate::distribution_native_host::provisional_listener::registration) fn try_join_finished(
+        &self,
+    ) -> bool {
         let Some(mut worker) = self.worker.try_lock() else {
             return false;
         };
@@ -239,7 +307,10 @@ impl NativeHotRecoveryMaintenance {
         }
         true
     }
-    pub(super) fn stop(&self, parent: &CancellationToken) -> Result<()> {
+    pub(in crate::distribution_native_host::provisional_listener::registration) fn stop(
+        &self,
+        parent: &CancellationToken,
+    ) -> Result<()> {
         self.request_shutdown();
         while !self.try_join_finished() {
             parent.check()?;
@@ -247,7 +318,9 @@ impl NativeHotRecoveryMaintenance {
         }
         Ok(())
     }
-    pub(super) fn diagnostic(&self) -> Option<serde_json::Value> {
+    pub(in crate::distribution_native_host::provisional_listener::registration) fn diagnostic(
+        &self,
+    ) -> Option<serde_json::Value> {
         self.last.try_lock().and_then(|v| v.clone())
     }
     fn record(&self, value: serde_json::Value) {
@@ -273,11 +346,11 @@ impl NativeHotRecoveryMaintenance {
         token: &CancellationToken,
     ) -> Result<RecoveryRoleAdmission> {
         self.live(token)?;
-        let actor = self.initial.transport.local_metadata_read_participant();
+        let actor = self.source.transport.local_metadata_read_participant();
         let business = Uuid::now_v7();
         let challenge = Uuid::now_v7();
         let purpose = MetadataRecoveryRolePurpose::NormalRecovery;
-        let witness = self.initial.provider.witness_recovery_role(
+        let witness = self.source.provider.witness_recovery_role(
             &actor,
             business,
             range.id,
@@ -290,7 +363,7 @@ impl NativeHotRecoveryMaintenance {
         RecoveryRoleAdmission::from_witness(
             witness,
             &actor,
-            &self.initial.seed.spec.node_id,
+            &self.source.node_id,
             business,
             range.id,
             range.epoch,
@@ -307,13 +380,12 @@ impl NativeHotRecoveryMaintenance {
     ) -> Result<Option<(RangeWriteCommand, Tail)>> {
         self.live(token)?;
         let service = self
-            .initial
+            .source
             .service
             .try_lock()
             .ok_or_else(|| invalid("hot candidate actual service busy"))?;
         let db = self
-            .initial
-            .seed
+            .source
             .database
             .try_read()
             .ok_or_else(|| invalid("hot candidate actual DB busy"))?;
@@ -321,6 +393,9 @@ impl NativeHotRecoveryMaintenance {
             .require_for_coordinator(&db, range, &self.coordinator)?;
         let prefix = db.native_range_prefix_observation(range.id)?;
         let Some(index) = prefix.pending_command_index else {
+            if self.source.registered_joined {
+                return self.joined_unmaterialized_candidate(&service, &db, &prefix, range);
+            }
             if let Some((command, own)) =
                 self.reopened_committed_candidate(&service, &db, &prefix, range)?
             {
@@ -334,7 +409,7 @@ impl NativeHotRecoveryMaintenance {
                 return Ok(Some((command, tail)));
             }
             let prepared = self.reopened_prepared_candidate(&service, &db, &prefix, range)?;
-            if prepared.is_none() && self.initial.reopened() {
+            if prepared.is_none() && self.source.reopened {
                 // Nothing to propose. Name the shape when neither this
                 // recovery nor the ordinary reopened leader recovery handles
                 // it, so the range is never refused silently.
@@ -342,7 +417,7 @@ impl NativeHotRecoveryMaintenance {
                 let next = service
                     .probe_range_write_for_peer(
                         range,
-                        &self.initial.seed.spec.node_id,
+                        &self.source.node_id,
                         progress.resolved_through.saturating_add(1),
                     )?
                     .entry
@@ -366,7 +441,7 @@ impl NativeHotRecoveryMaintenance {
             return Err(invalid("hot original pre-WAL repair requires an actual next unmaterialized native Pending; other recovery remains unsupported"));
         }
         let entry = service
-            .probe_range_write_for_peer(range, &self.initial.seed.spec.node_id, index)?
+            .probe_range_write_for_peer(range, &self.source.node_id, index)?
             .entry
             .ok_or_else(|| invalid("hot Pending has no retained actual command"))?;
         entry.command.validate()?;
@@ -375,7 +450,7 @@ impl NativeHotRecoveryMaintenance {
             RangeWriteState::QuorumCommitted | RangeWriteState::Applied
         ) || prefix.pending_command_id.as_deref() != Some(entry.command.command_id.as_str())
             || entry.command.range_epoch != range.epoch
-            || entry.command.leader_node_id != self.initial.seed.spec.node_id
+            || entry.command.leader_node_id != self.source.node_id
         {
             return Err(invalid(
                 "hot Pending is not this original same-epoch committed command",
@@ -383,6 +458,55 @@ impl NativeHotRecoveryMaintenance {
         }
         self.live(token)?;
         Ok(Some((entry.command, Tail::Forward)))
+    }
+    fn joined_unmaterialized_candidate(
+        &self,
+        service: &ClusterDataNodeService,
+        db: &BicDb,
+        prefix: &crate::db::NativeRangePrefixObservation,
+        range: &crate::RangeDescriptor,
+    ) -> Result<Option<(RangeWriteCommand, Tail)>> {
+        if prefix.invalidated || prefix.materialized_pending_index.is_some() {
+            return Ok(None);
+        }
+        let Some(index) = prefix
+            .native_applied_index
+            .and_then(|index| index.checked_add(1))
+        else {
+            return Ok(None);
+        };
+        let progress = service.range_write_progress(range.id);
+        if progress.resolved_through.checked_add(1) != Some(index) || progress.last_index != index {
+            return Ok(None);
+        }
+        let Some(entry) = service
+            .probe_range_write_for_peer(range, &self.source.node_id, index)?
+            .entry
+        else {
+            return Ok(None);
+        };
+        if entry.command.range_id != range.id
+            || entry.command.index != index
+            || entry.command.range_epoch != range.epoch
+            || entry.command.leader_node_id != self.source.node_id
+        {
+            return Ok(None);
+        }
+        entry.command.validate()?;
+        match entry.state {
+            RangeWriteState::Prepared => {
+                let no_effect =
+                    service.observe_native_abort_no_effect(db, range, &entry.command)?;
+                Ok(no_effect.map(|receipt| (entry.command, Tail::AbortWithNoEffect(receipt))))
+            }
+            // Execute only through the original coordinator reservation and
+            // a fresh fenced decision quorum. An uncertified Commit may
+            // have to wait for an explicit continuation if no quorum voted.
+            RangeWriteState::Committed
+            | RangeWriteState::QuorumCommitted
+            | RangeWriteState::Applied => Ok(Some((entry.command, Tail::Forward))),
+            RangeWriteState::Aborted => Ok(None),
+        }
     }
     /// REOPENED owner only. The earlier process of this node ended after its
     /// own raw log recorded the next command with its own Commit vote or a
@@ -403,7 +527,7 @@ impl NativeHotRecoveryMaintenance {
         prefix: &crate::db::NativeRangePrefixObservation,
         range: &crate::RangeDescriptor,
     ) -> Result<Option<(RangeWriteCommand, RangeWriteState)>> {
-        if !self.initial.reopened()
+        if !self.source.reopened
             || prefix.invalidated
             || prefix.materialized_pending_index.is_some()
         {
@@ -417,7 +541,7 @@ impl NativeHotRecoveryMaintenance {
             return Ok(None);
         }
         let Some(entry) = service
-            .probe_range_write_for_peer(range, &self.initial.seed.spec.node_id, index)?
+            .probe_range_write_for_peer(range, &self.source.node_id, index)?
             .entry
         else {
             return Ok(None);
@@ -435,7 +559,7 @@ impl NativeHotRecoveryMaintenance {
         ) || entry.command.index != index
             || entry.command.range_id != range.id
             || entry.command.range_epoch != range.epoch
-            || entry.command.leader_node_id != self.initial.seed.spec.node_id
+            || entry.command.leader_node_id != self.source.node_id
         {
             return Ok(None);
         }
@@ -466,7 +590,7 @@ impl NativeHotRecoveryMaintenance {
         prefix: &crate::db::NativeRangePrefixObservation,
         range: &crate::RangeDescriptor,
     ) -> Result<Option<(RangeWriteCommand, Tail)>> {
-        if !self.initial.reopened()
+        if !self.source.reopened
             || prefix.invalidated
             || prefix.materialized_pending_index.is_some()
         {
@@ -482,7 +606,7 @@ impl NativeHotRecoveryMaintenance {
         let prepared = progress.last_index == index;
         let command = if prepared {
             let Some(entry) = service
-                .probe_range_write_for_peer(range, &self.initial.seed.spec.node_id, index)?
+                .probe_range_write_for_peer(range, &self.source.node_id, index)?
                 .entry
             else {
                 return Ok(None);
@@ -505,7 +629,7 @@ impl NativeHotRecoveryMaintenance {
         if command.index != index
             || command.range_id != range.id
             || command.range_epoch != range.epoch
-            || command.leader_node_id != self.initial.seed.spec.node_id
+            || command.leader_node_id != self.source.node_id
         {
             return Ok(None);
         }
@@ -544,7 +668,7 @@ impl NativeHotRecoveryMaintenance {
             Some(debt) if debt.rearm_requested() => return true,
             _ => {}
         }
-        self.initial
+        self.source
             .service
             .try_lock()
             .is_some_and(|service| service.native_activation_dormant(range.id))
@@ -560,13 +684,12 @@ impl NativeHotRecoveryMaintenance {
     ) -> Result<Option<RangeWriteCommand>> {
         self.live(token)?;
         let service = self
-            .initial
+            .source
             .service
             .try_lock()
             .ok_or_else(|| invalid("hot re-arm candidate actual service busy"))?;
         let db = self
-            .initial
-            .seed
+            .source
             .database
             .try_read()
             .ok_or_else(|| invalid("hot re-arm candidate actual DB busy"))?;
@@ -594,7 +717,7 @@ impl NativeHotRecoveryMaintenance {
         index: u64,
     ) -> Result<Option<RangeWriteCommand>> {
         let Some(entry) = service
-            .probe_range_write_for_peer(range, &self.initial.seed.spec.node_id, index)?
+            .probe_range_write_for_peer(range, &self.source.node_id, index)?
             .entry
         else {
             return Ok(None);
@@ -616,13 +739,13 @@ impl NativeHotRecoveryMaintenance {
     /// materialization of the anchor command, like any follower that missed
     /// the session's early phases.
     fn anchor_rearm(&self, job: &mut Job) -> Result<()> {
-        let origin = &self.initial.seed.spec.node_id;
+        let origin = &self.source.node_id;
         let index = job.fenced.get(origin).copied().flatten().ok_or_else(|| {
             invalid("hot re-arm: the fenced origin is not at a clean native point")
         })?;
         if index != job.command.index {
             let service = self
-                .initial
+                .source
                 .service
                 .try_lock()
                 .ok_or_else(|| invalid("hot re-arm anchor actual service busy"))?;
@@ -649,12 +772,10 @@ impl NativeHotRecoveryMaintenance {
             .try_lock()
             .ok_or_else(|| invalid("hot DATA maintenance attempt already active"))?;
         let ranges = self
-            .initial
-            .seed
-            .spec
-            .initial_ranges
+            .source
+            .ranges
             .iter()
-            .filter(|r| r.leader == self.initial.seed.spec.node_id)
+            .filter(|r| r.leader == self.source.node_id)
             .collect::<Vec<_>>();
         if ranges.is_empty() {
             return Ok(());
@@ -681,6 +802,11 @@ impl NativeHotRecoveryMaintenance {
                 state.cursor = (at + 1) % ranges.len();
                 selected = Some(range);
                 break;
+            }
+            if state.joined_aborts_pending_leadership.contains(&range.id) {
+                self.live(parent)?;
+                self.coordinator.recover_exact_native_leadership(&range)?;
+                state.joined_aborts_pending_leadership.remove(&range.id);
             }
             // SKIP ONLY: this cached scheduling hint never grants APP/Strong
             // or repairs a Pending. Actual Unknown release clears readiness;
@@ -725,8 +851,8 @@ impl NativeHotRecoveryMaintenance {
                 }
             };
             state.cursor = (at + 1) % ranges.len();
-            let abort = tail == Tail::Abort;
-            let commit_redriven = tail == Tail::Redrive;
+            let abort = matches!(tail, Tail::Abort | Tail::AbortWithNoEffect(_));
+            let commit_redriven = matches!(tail, Tail::Redrive);
             if commit_redriven {
                 // BEFORE the fence: every member's Commit refuses while a
                 // recovery context of the range is active.
@@ -767,9 +893,11 @@ impl NativeHotRecoveryMaintenance {
             // fence freezes the range's mutation gate, and the producer's
             // write carries an ordinary counted lease. No job exists until
             // the actual durable intent does.
-            let abort_candidate = if abort {
+            let abort_candidate = if let Tail::AbortWithNoEffect(receipt) = tail {
+                Some(receipt)
+            } else if abort {
                 let mut service = self
-                    .initial
+                    .source
                     .service
                     .try_lock()
                     .ok_or_else(|| invalid("hot abort candidate actual service busy"))?;
@@ -793,7 +921,7 @@ impl NativeHotRecoveryMaintenance {
                 .cloned()
                 .collect::<Vec<_>>();
             // Actual original origin opens LAST; followers release first.
-            members.sort_by_key(|n| *n == self.initial.seed.spec.node_id);
+            members.sort_by_key(|n| *n == self.source.node_id);
             let recipient_next = members.iter().cloned().map(|n| (n, Phase::Fence)).collect();
             state.jobs.insert(
                 range.id,
@@ -879,6 +1007,9 @@ impl NativeHotRecoveryMaintenance {
                 debt.request_rearm();
             }
             state.replica_debts.insert(range.id, debt);
+            if self.source.registered_joined {
+                state.joined_aborts_pending_leadership.insert(range.id);
+            }
             return Ok(());
         }
         if result.is_ok() {
@@ -1006,10 +1137,8 @@ impl NativeHotRecoveryMaintenance {
                         .coordinator
                         .initial_data_leader_admission_observed(&job.range)
                 {
-                    let original_origin = job
-                        .peer_opens
-                        .get(&self.initial.seed.spec.node_id)
-                        .ok_or_else(|| {
+                    let original_origin =
+                        job.peer_opens.get(&self.source.node_id).ok_or_else(|| {
                             invalid("retained activated Publish has no original origin observation")
                         })?;
                     if self.coordinator.can_track_already_admitted_hot_replicas(
@@ -1057,7 +1186,7 @@ impl NativeHotRecoveryMaintenance {
                 job.scope.require_role(&fresh)?;
                 held.require_actual_store_slot()?;
                 if job.phase_observed.len() < job.members.len() / 2 + 1
-                    || !job.phase_observed.contains(&self.initial.seed.spec.node_id)
+                    || !job.phase_observed.contains(&self.source.node_id)
                     || !job.semantic_veto.is_empty()
                 {
                     job.position = 0;
@@ -1070,7 +1199,7 @@ impl NativeHotRecoveryMaintenance {
                     if !cooldown_probe
                         && job.semantic_veto.is_empty()
                         && job.members.iter().any(|n| {
-                            *n != self.initial.seed.spec.node_id
+                            *n != self.source.node_id
                                 && !job.phase_observed.contains(n)
                                 && job.recipient_next.get(n) == Some(&job.phase)
                                 && job.peer_retry_after.get(n).is_some_and(|d| now < *d)
@@ -1120,7 +1249,7 @@ impl NativeHotRecoveryMaintenance {
                 continue;
             }
             let node = job.members[job.position].clone();
-            let origin = node == self.initial.seed.spec.node_id;
+            let origin = node == self.source.node_id;
             if job.phase_observed.contains(&node) && !job.semantic_veto.contains_key(&node) {
                 job.position += 1;
                 continue;
@@ -1171,9 +1300,9 @@ impl NativeHotRecoveryMaintenance {
             };
             let request = Self::phase_request(job, budget_ms);
             #[cfg(test)]
-            eprintln!("NATIVE_HOT_DATA_PHASE node={} target={} phase={:?} command={} nonce={} remaining_ms={} subrequest_ms={}", self.initial.seed.spec.node_id,node,job.phase,job.command.command_id,job.scope.recovery_nonce,budget_ms,io_ms);
+            eprintln!("NATIVE_HOT_DATA_PHASE node={} target={} phase={:?} command={} nonce={} remaining_ms={} subrequest_ms={}", self.source.node_id,node,job.phase,job.command.command_id,job.scope.recovery_nonce,budget_ms,io_ms);
             let result = self
-                .initial
+                .source
                 .transport
                 .hot_recovery_phase_observation(
                     &node,
@@ -1240,7 +1369,7 @@ impl NativeHotRecoveryMaintenance {
                     job.note_peer_error(&node, &error);
                     if let Some(peer) = HotRecoveryPeerFailure::from_error(&error) {
                         #[cfg(test)]
-                        eprintln!("NATIVE_HOT_PEER_UNAVAILABLE node={} target={} phase={:?} kind={:?} may_have_dispatched={} count_success=false", self.initial.seed.spec.node_id,node,job.phase,peer.kind(),peer.may_have_dispatched());
+                        eprintln!("NATIVE_HOT_PEER_UNAVAILABLE node={} target={} phase={:?} kind={:?} may_have_dispatched={} count_success=false", self.source.node_id,node,job.phase,peer.kind(),peer.may_have_dispatched());
                         if origin || job.semantic_veto.contains_key(&node) {
                             return Err(error);
                         }
@@ -1317,7 +1446,7 @@ impl NativeHotRecoveryMaintenance {
         token: &CancellationToken,
     ) -> Result<(BTreeSet<ClusterNodeId>, BTreeMap<String, String>, usize)> {
         self.live(token)?;
-        let origin = self.initial.seed.spec.node_id.clone();
+        let origin = self.source.node_id.clone();
         let refusal = |error: crate::BicDbError| {
             invalid(&format!(
                 "reopened leader slot {} of range {} is ever-Commit while its raw entry is not committed, and casting its own Commit vote was refused: {error}; an ever-Commit slot is never aborted; the range stays refused",
@@ -1326,7 +1455,7 @@ impl NativeHotRecoveryMaintenance {
         };
         let own = {
             let mut service = self
-                .initial
+                .source
                 .service
                 .try_lock()
                 .ok_or_else(|| invalid("hot commit re-drive actual service busy"))?;
@@ -1342,8 +1471,7 @@ impl NativeHotRecoveryMaintenance {
             match entry.state {
                 RangeWriteState::Prepared if service.native_activation_dormant(range.id) => {
                     let db = self
-                        .initial
-                        .seed
+                        .source
                         .database
                         .try_read()
                         .ok_or_else(|| invalid("hot commit re-drive actual DB busy"))?;
@@ -1362,8 +1490,7 @@ impl NativeHotRecoveryMaintenance {
                     // As on the Prepared path: a slot this open started
                     // stays with its own retained admission.
                     let db = self
-                        .initial
-                        .seed
+                        .source
                         .database
                         .try_read()
                         .ok_or_else(|| invalid("hot commit re-drive actual DB busy"))?;
@@ -1421,11 +1548,11 @@ impl NativeHotRecoveryMaintenance {
     /// evidence), then resolution at each fenced follower, which collects
     /// those promises itself. Requires the origin plus a majority.
     fn run_abort_resolve(&self, job: &mut Job, parent: &CancellationToken) -> Result<()> {
-        let origin = self.initial.seed.spec.node_id.clone();
+        let origin = self.source.node_id.clone();
         if job.abort_candidate.is_none() {
             self.live(parent)?;
             let mut service = self
-                .initial
+                .source
                 .service
                 .try_lock()
                 .ok_or_else(|| invalid("hot abort candidate actual service busy"))?;
@@ -1462,7 +1589,7 @@ impl NativeHotRecoveryMaintenance {
             #[cfg(test)]
             eprintln!("NATIVE_HOT_DATA_PHASE node={origin} target={node} phase=AbortResolve command={} nonce={} remaining_ms={budget_ms}", job.command.command_id, job.scope.recovery_nonce);
             match self
-                .initial
+                .source
                 .transport
                 .resolve_native_abort_at(&node, &request, parent)
             {
@@ -1517,7 +1644,9 @@ impl NativeHotRecoveryMaintenance {
 }
 #[cfg(test)]
 impl NativeHotRecoveryMaintenance {
-    pub(super) fn started_for_test(&self) -> bool {
+    pub(in crate::distribution_native_host::provisional_listener::registration) fn started_for_test(
+        &self,
+    ) -> bool {
         self.process.get().is_some()
     }
 }

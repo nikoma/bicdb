@@ -1,5 +1,6 @@
 //! Original Registered receiver's FIRST ordinary policy after actual ALL-new
 //! release/Open. Reuses same service/slot/runtime/socket owner; no INITIAL.
+use super::super::initial_data::hot_recovery::NativeHotRecoveryMaintenance;
 use super::*;
 use crate::distribution_native_host::NativeRegisteredRemoteJointOwner;
 use crate::distribution_range_handoff::NativeJointServingPolicyAdmission;
@@ -52,10 +53,14 @@ impl NativeRegisteredJoinedDataTransfer {
         self,
         listener: Option<ClusterDataServerHandle>,
         dispatcher: Option<Arc<crate::distribution_native_read::NativeStrongEventDispatcher>>,
+        hot_recovery: Option<Arc<NativeHotRecoveryMaintenance>>,
     ) {
         let sender = self.cleanup.clone();
         sender.defer(AssignedCleanup::from_registered_joined(
-            self, listener, dispatcher,
+            self,
+            listener,
+            dispatcher,
+            hot_recovery,
         ));
     }
 }

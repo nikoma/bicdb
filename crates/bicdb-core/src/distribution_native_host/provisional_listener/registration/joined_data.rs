@@ -14,6 +14,7 @@
 use super::*;
 use crate::distribution_native_read::NativeStrongEventDispatcher;
 use crate::distribution_range_consensus::RangeWriteCoordinator;
+use initial_data::hot_recovery::NativeHotRecoveryMaintenance;
 mod receive;
 pub(crate) use receive::NativeJoinedRemoteInstallPreflight;
 pub(crate) use receive::{NativeJoinedRemoteImagePoint, NativeJoinedRemoteTransactionRequest};
@@ -38,6 +39,8 @@ pub struct NativeJoinedDataStatus {
     /// needed one. Diagnostic DATA only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registry_refresh_last_attempt: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hot_recovery_last_attempt: Option<serde_json::Value>,
 }
 
 pub(super) struct NativeJoinedDataHost {
@@ -46,6 +49,7 @@ pub(super) struct NativeJoinedDataHost {
     dispatcher: Option<Arc<NativeStrongEventDispatcher>>,
     admission: Option<Arc<NativeInitialDataAdmission>>,
     listener: Option<ClusterDataServerHandle>,
+    hot_recovery: Option<Arc<NativeHotRecoveryMaintenance>>,
     life: Arc<AtomicBool>,
     published: Arc<AtomicBool>,
     stopping: bool,
@@ -60,6 +64,9 @@ impl Drop for NativeJoinedDataHost {
     fn drop(&mut self) {
         self.life.store(false, Ordering::Release);
         self.published.store(false, Ordering::Release);
+        if let Some(hot) = &self.hot_recovery {
+            hot.request_shutdown();
+        }
         if let Some(dispatcher) = &self.dispatcher {
             dispatcher.try_clear_for_cleanup();
         }
@@ -70,7 +77,11 @@ impl Drop for NativeJoinedDataHost {
             // Reuse the original pre-hook cleanup worker. It retains the exact
             // attempt until actual listener/dispatcher/runtime workers drain;
             // dropping an RPC or host cannot retire a live worker's hook.
-            registered.defer_joined_cleanup(self.listener.take(), self.dispatcher.take());
+            registered.defer_joined_cleanup(
+                self.listener.take(),
+                self.dispatcher.take(),
+                self.hot_recovery.take(),
+            );
         }
     }
 }
@@ -87,6 +98,7 @@ impl NativeJoinedDataHost {
             dispatcher: None,
             admission: None,
             listener: None,
+            hot_recovery: None,
             life: Arc::new(AtomicBool::new(true)),
             published: Arc::new(AtomicBool::new(false)),
             stopping: false,
@@ -114,6 +126,7 @@ impl NativeJoinedDataHost {
             dispatcher: None,
             admission: None,
             listener: None,
+            hot_recovery: None,
             life: Arc::new(AtomicBool::new(true)),
             published: Arc::new(AtomicBool::new(false)),
             stopping: false,
@@ -122,6 +135,42 @@ impl NativeJoinedDataHost {
             registry_refresh_last_attempt: None,
             registered: Some(transfer),
         }
+    }
+    fn start_hot_process(&mut self, process: &CancellationToken) -> Result<()> {
+        if self.stopping || !self.published.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(original) = &self.registered else {
+            return Ok(());
+        };
+        if self.hot_recovery.is_none() {
+            original.require_original_lifetime()?;
+            let range = self
+                .selected_range
+                .as_ref()
+                .filter(|range| *range == &original.range)
+                .ok_or_else(|| invalid("Registered hot recovery lost its exact served range"))?;
+            let enrollment = self
+                .enrollment
+                .as_ref()
+                .ok_or_else(|| invalid("Registered hot recovery lost its original writer"))?;
+            let admission = self
+                .admission
+                .as_ref()
+                .ok_or_else(|| invalid("Registered hot recovery lost its DATA admission"))?;
+            self.hot_recovery = Some(NativeHotRecoveryMaintenance::for_registered_joined(
+                &self.parts,
+                range,
+                enrollment,
+                admission,
+            ));
+        }
+        let hot = self.hot_recovery.as_ref().unwrap();
+        if let Err(error) = hot.start(process) {
+            hot.note_start_error(&error);
+            return Err(error);
+        }
+        Ok(())
     }
     pub(super) fn is_running(&self) -> bool {
         !self.stopping && self.listener.is_some()
@@ -474,12 +523,16 @@ impl NativeJoinedDataHost {
             stopping: self.stopping,
             registered_range: self.registered_range_status(),
             registry_refresh_last_attempt: self.registry_refresh_last_attempt.clone(),
+            hot_recovery_last_attempt: self.hot_recovery.as_ref().and_then(|hot| hot.diagnostic()),
         }
     }
     pub(super) fn stop(&mut self, parent: &CancellationToken) -> Result<()> {
         self.stopping = true;
         self.life.store(false, Ordering::Release);
         self.published.store(false, Ordering::Release);
+        if let Some(hot) = &self.hot_recovery {
+            hot.stop(parent)?;
+        }
         if let Some(dispatcher) = &self.dispatcher {
             while !dispatcher.try_clear_for_cleanup() {
                 parent.check()?;
@@ -624,10 +677,20 @@ impl NativeMetadataControlHost {
         &mut self,
         parent: &CancellationToken,
     ) -> Result<()> {
-        match self.joined.as_mut() {
-            Some(owner) => owner.refresh_registry(parent),
-            None => Ok(()),
+        let Some(owner) = self.joined.as_mut() else {
+            return Ok(());
+        };
+        if let Some(process) = self.data_process.get() {
+            owner.start_hot_process(process)?;
         }
+        owner.refresh_registry(parent)
+    }
+    #[cfg(test)]
+    pub(in crate::distribution_native_host) fn test_joined_hot_worker_started(&self) -> bool {
+        self.joined
+            .as_ref()
+            .and_then(|owner| owner.hot_recovery.as_ref())
+            .is_some_and(|hot| hot.started_for_test())
     }
     #[cfg(test)]
     pub(crate) fn test_force_joined_data_registry_refresh(

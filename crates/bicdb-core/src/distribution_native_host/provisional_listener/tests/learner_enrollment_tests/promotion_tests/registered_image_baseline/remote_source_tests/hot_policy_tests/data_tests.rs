@@ -266,6 +266,8 @@ pub(super) fn exercise(
         acknowledged,
         output,
         &mut |control| {
+            let process = crate::CancellationToken::new();
+            control.retain_data_process(&process).unwrap();
             let before_owner = control.test_registered_first_policy_evidence().unwrap();
             let mut phase_ledger = Vec::new();
             operation(
@@ -290,6 +292,8 @@ pub(super) fn exercise(
             )
             .unwrap();
             assert!(!bound.dispatcher_published);
+            control.refresh_joined_data_registry(&budget(5000)).unwrap();
+            assert!(!control.test_joined_hot_worker_started());
             operation(
                 output,
                 &mut phase_ledger,
@@ -297,6 +301,15 @@ pub(super) fn exercise(
                 || control.publish_joined_data(&budget(5000)),
             )
             .unwrap();
+            assert!(
+                !control.test_joined_hot_worker_started(),
+                "finite publication cannot start the worker"
+            );
+            control.refresh_joined_data_registry(&budget(5000)).unwrap();
+            assert!(
+                control.test_joined_hot_worker_started(),
+                "the retained process starts actual joined maintenance"
+            );
         },
     );
 }

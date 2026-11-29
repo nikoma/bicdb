@@ -107,7 +107,7 @@ impl NativeHotRecoveryMaintenance {
         let members = debt
             .members
             .iter()
-            .filter(|n| **n != self.initial.seed.spec.node_id)
+            .filter(|n| **n != self.source.node_id)
             .cloned()
             .collect::<Vec<_>>();
         if members.is_empty() {
@@ -174,7 +174,7 @@ impl NativeHotRecoveryMaintenance {
                             },
                             activate: phase == Phase::Activate,
                         };
-                        let actual = self.initial.transport.hot_recovery_phase_observation(
+                        let actual = self.source.transport.hot_recovery_phase_observation(
                             &node,
                             request,
                             debt.command.index,
@@ -208,7 +208,7 @@ impl NativeHotRecoveryMaintenance {
                     }
                     None => {
                         let budget_ms = Self::remaining(&phase_parent)?.saturating_sub(250).max(1);
-                        let open = self.initial.transport.hot_recovery_phase_observation(
+                        let open = self.source.transport.hot_recovery_phase_observation(
                             &node,
                             HotRecoveryPhaseRequest::Complete {
                                 request: NativeCompletionRequest {
@@ -251,7 +251,7 @@ impl NativeHotRecoveryMaintenance {
                         // materialization too; a captured birth/UUID is not a
                         // current slot or a cold-open serving grant.
                         let budget_ms = Self::remaining(&phase_parent)?.saturating_sub(250).max(1);
-                        let current = self.initial.transport.hot_recovery_phase_observation(
+                        let current = self.source.transport.hot_recovery_phase_observation(
                             &node,
                             HotRecoveryPhaseRequest::Complete {
                                 request: NativeCompletionRequest {
@@ -298,7 +298,7 @@ impl NativeHotRecoveryMaintenance {
                                 },
                                 challenge: Uuid::now_v7(),
                             };
-                        let actual = self.initial.transport.hot_recovery_phase_observation(
+                        let actual = self.source.transport.hot_recovery_phase_observation(
                             &node,
                             HotRecoveryPhaseRequest::MaterializeCompleted(request),
                             debt.command.index,

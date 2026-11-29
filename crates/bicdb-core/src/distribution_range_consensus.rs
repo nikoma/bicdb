@@ -2933,6 +2933,30 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         Ok(completed)
     }
 
+    /// Resume ordinary leadership after the actual native abort session
+    /// activated this exact range. The normal prefix and tail proofs still
+    /// run before the epoch is marked recovered.
+    pub(crate) fn recover_exact_native_leadership(&self, range: &RangeDescriptor) -> Result<()> {
+        self.require_expected_native_recovery_store()?;
+        if !self.native_image_mode || range.leader != self.local_node_id {
+            return Err(range_write_error(
+                "exact recovery requires local native leadership",
+            ));
+        }
+        self.recover_one_range_leadership(range)?;
+        let topology = self.topology.read_recursive();
+        if topology.range_by_id(range.id).is_none_or(|current| {
+            crate::distribution_native_read::canonical_range(current)
+                != crate::distribution_native_read::canonical_range(range)
+        }) {
+            return Err(range_write_error(
+                "exact native leadership changed during recovery",
+            ));
+        }
+        self.recovered_epochs.lock().insert(range.id, range.epoch);
+        Ok(())
+    }
+
     fn recover_one_range_leadership(&self, range: &RangeDescriptor) -> Result<()> {
         self.require_local_schema_compatibility(range)?;
         let mutation = self.range_mutations.try_enter(range.id)?;

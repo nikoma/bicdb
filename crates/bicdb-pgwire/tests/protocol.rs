@@ -6120,19 +6120,46 @@ fn extended_query_call_describes_out_params_before_data_rows() {
     startup(&mut client);
     read_until_ready(&mut client);
 
-    send_query(
-        &mut client,
-        "CREATE PROCEDURE call_probe(observed OUT INTEGER)
-         LANGUAGE plpgsql AS $$ BEGIN observed := 7; END $$;",
-    );
-    read_query_rows(&mut client);
+    for sql in [
+        "CREATE TABLE call_effects(id bigint PRIMARY KEY)",
+        "CREATE SEQUENCE call_effect_ids START WITH 7",
+        "CREATE PROCEDURE call_probe(IN supplied bigint, OUT observed bigint)
+         LANGUAGE plpgsql AS $$ BEGIN
+             INSERT INTO call_effects VALUES(supplied);
+             observed := supplied;
+         END $$",
+    ] {
+        send_query(&mut client, sql);
+        read_query_rows(&mut client);
+    }
+    let expect_pristine = |client: &mut TcpStream| {
+        send_query(client, "SELECT count(*) FROM call_effects");
+        assert_eq!(read_query_rows(client), vec![vec!["0"]]);
+        send_query(client, "SELECT is_called FROM call_effect_ids");
+        assert_eq!(read_query_rows(client), vec![vec!["f"]]);
+    };
 
     send_parse(
         &mut client,
         "call_probe_stmt",
-        "CALL call_probe(NULL);",
+        "CALL call_probe(nextval('call_effect_ids'), NULL);",
         &[],
     );
+    send_describe_statement(&mut client, "call_probe_stmt");
+    send_sync(&mut client);
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert!(rows.is_empty());
+    assert_eq!(oids, vec![20]);
+    expect_pristine(&mut client);
+
+    send_bind(&mut client, "", "call_probe_stmt", &[]);
+    send_describe_portal(&mut client, "");
+    send_sync(&mut client);
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert!(rows.is_empty());
+    assert_eq!(oids, vec![20]);
+    expect_pristine(&mut client);
+
     send_bind(&mut client, "", "call_probe_stmt", &[]);
     send_describe_portal(&mut client, "");
     send_execute(&mut client, "");
@@ -6150,8 +6177,13 @@ fn extended_query_call_describes_out_params_before_data_rows() {
         }
         tags.push(tag);
     }
-    assert_eq!(tags, vec![b'1', b'2', b'T', b'D', b'C']);
+    assert_eq!(tags, vec![b'2', b'T', b'D', b'C']);
     assert_eq!(rows, vec![vec!["7".to_string()]]);
+
+    send_query(&mut client, "SELECT id FROM call_effects");
+    assert_eq!(read_query_rows(&mut client), vec![vec!["7"]]);
+    send_query(&mut client, "SELECT last_value FROM call_effect_ids");
+    assert_eq!(read_query_rows(&mut client), vec![vec!["7"]]);
 
     client.write_all(b"X\0\0\0\x04").unwrap();
     server.join().unwrap();

@@ -1087,12 +1087,7 @@ impl Parser {
         match (minimum, maximum) {
             (None, None) => Ok(DescendantBounds::Leaves),
             (None, Some(maximum)) => Ok(DescendantBounds::LastToLevel(maximum)),
-            (Some(minimum), maximum) => {
-                if maximum.is_some_and(|maximum| maximum < minimum) {
-                    return Err(syntax_error("jsonpath descendant maximum is below minimum"));
-                }
-                Ok(DescendantBounds::Levels(minimum, maximum))
-            }
+            (Some(minimum), maximum) => Ok(DescendantBounds::Levels(minimum, maximum)),
         }
     }
 
@@ -1902,6 +1897,9 @@ fn descendants(
 ) {
     match bounds {
         DescendantBounds::Levels(minimum, maximum) => {
+            if maximum.is_some_and(|maximum| maximum < minimum) {
+                return;
+            }
             if depth >= minimum && maximum.is_none_or(|maximum| depth <= maximum) {
                 output.push(value.clone());
             }

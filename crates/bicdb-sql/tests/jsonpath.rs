@@ -223,6 +223,34 @@ fn jsonpath_recursive_descent_last_selects_only_scalar_descendants_in_jsonb_orde
 }
 
 #[test]
+fn jsonpath_recursive_descent_reversed_finite_bounds_are_empty() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+
+    let result = session
+        .execute(
+            r#"SELECT '$.**{2 to 1}'::jsonpath, 'strict $.**{3 to 0}'::jsonpath,
+                      jsonb_path_query_array('{"a":[1,{"b":2}],"x":3}', '$.**{2 to 1}'),
+                      jsonb_path_query_array('{"a":[1,{"b":2}],"x":3}', 'strict $.**{3 to 0}')"#,
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            SqlValue::String("$.**{2 to 1}".into()),
+            SqlValue::String("strict $.**{3 to 0}".into()),
+            SqlValue::json(json!([])),
+            SqlValue::json(json!([])),
+        ]],
+    );
+
+    let error = session
+        .execute("SELECT jsonb_path_query_array('{}', 'strict $.missing.**{2 to 1}')")
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "2203A");
+}
+
+#[test]
 fn jsonpath_input_is_validated() {
     let (_dir, mut db) = session_db();
     let mut session = SqlSession::new(&mut db);

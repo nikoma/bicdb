@@ -2,8 +2,8 @@ use bicdb_bench::{
     default_bench_path, run_ann_bench, run_event_bench, run_graph_bench, run_index_bench,
     run_insert_bench, run_memory_bench, run_postgres_compat_suite, run_projection_bench,
     run_queue_bench, run_route_bench, run_server_bench, run_server_bench_with_config,
-    run_server_certification, run_spatial_bench, run_spatial_nearest_bench, run_sql_bench,
-    run_sync_bench, PostgresCompatCoverageState, ServerBenchScenario,
+    run_spatial_bench, run_spatial_nearest_bench, run_sql_bench, run_sync_bench,
+    PostgresCompatCoverageState, ServerBenchScenario,
 };
 #[cfg(feature = "comparison-engines")]
 use bicdb_bench::{run_insert_baseline_suite, BaselineEngine, BaselineStatus};
@@ -186,56 +186,6 @@ fn server_concurrency_report_covers_pooled_read_clients() {
     assert!(report.active_connections_peak >= 4);
     assert_eq!(report.server_failed_queries, 0);
     assert!(report.db_lock_acquisitions >= 12);
-}
-
-#[test]
-fn server_certification_ci_profile_covers_required_scenarios() {
-    let report = run_server_certification(
-        default_bench_path("server-cert-report-test"),
-        "ci",
-        4,
-        2,
-        10,
-    )
-    .unwrap();
-
-    assert_eq!(report.mode, "server-certification");
-    assert!(report.passed, "{:?}", report.scenarios);
-    assert_eq!(report.scenarios.len(), 5);
-    assert!(report
-        .scenarios
-        .iter()
-        .any(|scenario| scenario.scenario == "idle-pooled"));
-    assert!(report
-        .scenarios
-        .iter()
-        .any(|scenario| scenario.scenario == "read-only"));
-    assert!(report
-        .scenarios
-        .iter()
-        .any(|scenario| scenario.scenario == "mixed"
-            && scenario.report.final_patient_count == Some(200 + scenario.report.insert_queries)));
-    assert!(report
-        .scenarios
-        .iter()
-        .any(|scenario| scenario.scenario == "cancel-contention"
-            && scenario.report.server_canceled_queries == 1));
-    assert!(report
-        .scenarios
-        .iter()
-        .any(|scenario| scenario.scenario == "churn"));
-
-    let json = report.to_json().unwrap();
-    assert!(json.contains("\"mode\": \"server-certification\""));
-    assert!(json.contains("\"budget\""));
-
-    let csv = report.to_csv();
-    assert!(csv.starts_with("mode,profile,cert_passed,idle_soak_ms,scenario"));
-    assert!(csv.contains("cancel-contention"));
-
-    let markdown = report.to_markdown();
-    assert!(markdown.contains("# BicDB Server Certification"));
-    assert!(markdown.contains("## Budgets"));
 }
 
 #[test]

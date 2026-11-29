@@ -434,6 +434,13 @@ fn require_serving_record_current(
 ) -> Result<()> {
     require_serving_record_current_applying(db, writer, record, None)
 }
+fn require_serving_record_current_in_release_scope(
+    scope: &crate::db::NativeJointHistoricalCutScope<'_>,
+    writer: &NativeWriterHostState,
+    record: &ServingDomainRecord,
+) -> Result<()> {
+    require_serving_record_current_inner(scope.database(), writer, record, None, Some(scope))
+}
 /// `applying` is the command this writer's own commit callback is completing
 /// for this record's range, if any; see `native_range_source_lineage_applying`.
 fn require_serving_record_current_applying(
@@ -441,6 +448,15 @@ fn require_serving_record_current_applying(
     writer: &NativeWriterHostState,
     record: &ServingDomainRecord,
     applying: Option<&crate::db::NativeRangePendingApply>,
+) -> Result<()> {
+    require_serving_record_current_inner(db, writer, record, applying, None)
+}
+fn require_serving_record_current_inner(
+    db: &BicDb,
+    writer: &NativeWriterHostState,
+    record: &ServingDomainRecord,
+    applying: Option<&crate::db::NativeRangePendingApply>,
+    _scope: Option<&crate::db::NativeJointHistoricalCutScope<'_>>,
 ) -> Result<()> {
     record.validate(&writer.record)?;
     if !crate::format::native_writer_data_domain_active(db.data_path())? {
@@ -468,11 +484,38 @@ fn require_serving_record_current_applying(
     }
     require_original_metadata_store(db, &closed)?;
     require_serving_quorum_audit(record, &closed.decision, &writer.record)?;
-    let actual = match applying {
-        Some(own) if own.range_id() == record.range.id => {
-            db.native_range_source_lineage_applying(own)?
+    #[cfg(feature = "tls-replication")]
+    let locked = _scope
+        .map(|scope| {
+            let facts = &writer.record.facts;
+            let native = db.native_recovery_admission(
+                &facts.cluster_id,
+                facts.bootstrap_id,
+                &facts.local_node_id,
+                facts.local_incarnation,
+            )?;
+            scope.closed_writer_lineage(
+                db,
+                &native,
+                &closed.decision,
+                &closed.local.local_decision_sha256,
+            )
+        })
+        .transpose()?;
+    #[cfg(not(feature = "tls-replication"))]
+    let locked = None;
+    let standalone;
+    let actual = match locked {
+        Some(actual) => actual,
+        None => {
+            standalone = match applying {
+                Some(own) if own.range_id() == record.range.id => {
+                    db.native_range_source_lineage_applying(own)?
+                }
+                _ => db.current_native_range_source_lineage(record.range.id)?,
+            };
+            &standalone
         }
-        _ => db.current_native_range_source_lineage(record.range.id)?,
     };
     if actual.base.checksum_sha256 != record.local.physical_base_sha256
         || actual.base.local_namespace_ids != record.local.namespace_ids

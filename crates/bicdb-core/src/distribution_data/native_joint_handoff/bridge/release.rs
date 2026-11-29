@@ -160,14 +160,20 @@ impl ActualServiceNativeJointReleaseEvidence {
     ) -> Result<()> {
         self.require_live()?;
         scope.require_native(&self.native)?;
-        let database = scope.database();
         self.committed
             .require_current_with_historical_cut_scope(scope)?;
         self.activation
             .require_current_with_historical_cut_scope(scope, store)?;
         let writer = self.writer_domain.phase_owner();
+        #[cfg(feature = "tls-replication")]
+        self.writer_domain.require_current_in_release_scope(
+            scope,
+            store,
+            self.native.data().activation_range(),
+        )?;
+        #[cfg(not(feature = "tls-replication"))]
         self.writer_domain.require_current(
-            database,
+            scope.database(),
             store,
             self.native.data().activation_range(),
         )?;

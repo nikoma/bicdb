@@ -98,6 +98,20 @@ impl NativeJointReleasePhaseQuorum {
     }
 }
 impl NativeJointServingPolicyAdmission {
+    pub(crate) fn is_protected_remote_policy(&self) -> bool {
+        match &self.backing {
+            PolicyBacking::Local(_) => false,
+            #[cfg(feature = "tls-replication")]
+            PolicyBacking::Remote(_) => {
+                self.post
+                    .committed()
+                    .native_receipt()
+                    .native_metadata_initialization_version()
+                    == 1
+            }
+        }
+    }
+
     pub(crate) fn historical_native_bridge(
         &self,
     ) -> Arc<crate::db::NativeJointServingBridgeReceipt> {
@@ -173,9 +187,29 @@ impl NativeJointServingPolicyAdmission {
             // member must still be inside the bounded window in which it
             // re-proved, under ITS lock, the state counted here.
             #[cfg(feature = "tls-replication")]
-            PolicyBacking::Remote(remote) => remote.require_external_current(&self.local)?,
+            PolicyBacking::Remote(remote) => {
+                remote.require_external_current(&self.local, !self.is_protected_remote_policy())?
+            }
         }
         self.require_live()
+    }
+    pub(crate) fn require_local_writer_identity(
+        &self,
+        service: &Arc<Mutex<ClusterDataNodeService>>,
+        actual: &ClusterDataNodeService,
+        original: &Arc<crate::db::NativeWriterHostState>,
+    ) -> Result<()> {
+        self.require_live()?;
+        let member = self.member();
+        if !Arc::ptr_eq(service, &member.service)
+            || actual.node_id() != self.native().local_node_id()
+            || !Arc::ptr_eq(original, member.writer.actual_writer()?)
+        {
+            return Err(invalid(
+                "writer policy changed actual original service/State",
+            ));
+        }
+        Ok(())
     }
     /// Complete local checks borrow the actual same protected native scope;
     /// no network or metadata-store lock is acquired at this boundary.
@@ -186,15 +220,8 @@ impl NativeJointServingPolicyAdmission {
         db: &crate::BicDb,
         original: &Arc<crate::db::NativeWriterHostState>,
     ) -> Result<()> {
-        self.require_live()?;
+        self.require_local_writer_identity(service, actual, original)?;
         let member = self.member();
-        if !Arc::ptr_eq(service, &member.service)
-            || !Arc::ptr_eq(original, member.writer.actual_writer()?)
-        {
-            return Err(invalid(
-                "writer policy changed actual original service/State",
-            ));
-        }
         let scope = self.native().historical_cut_scope(db)?;
         let owner = NativeJointReleaseOwnerView::Dropped(&member.activation);
         self.local_phase()

@@ -39,6 +39,7 @@ impl NativeWriterServingDomainPublication {
     ) -> Result<()> {
         self.closed.require_lifetime()?;
         policy.require_owned_metadata_current()?;
+        let started = std::time::Instant::now();
         // No engine or metadata-store guard spans this complete external sweep.
         admission.require_external_current()?;
         let actual = self
@@ -56,9 +57,19 @@ impl NativeWriterServingDomainPublication {
                 .ok_or_else(|| invalid("Serving writer DB busy"))?;
             self.advance_local(&db, &actual, &service, admission, policy)
         };
+        crate::distribution_native_host::range_move_trace(started, || {
+            format!(
+                "writer policy: local native publication/readback ok={}",
+                result.is_ok()
+            )
+        });
+        let started = std::time::Instant::now();
         let post = policy.require_owned_metadata_current();
         result?;
         post?;
+        crate::distribution_native_host::range_move_trace(started, || {
+            "writer policy: outside-store metadata postcheck".into()
+        });
         self.closed.require_lifetime()?;
         policy.require_live()?;
         admission.require_live()?;
@@ -106,7 +117,15 @@ impl NativeWriterServingDomainPublication {
         let physical = admission.native().historical_cut_scope(&db)?;
         service_guard.with_writer_data_domain_store(&db, |store| {
             admission.require_local_with_store_scope(store, &physical)?;
-            require_serving_record_current(&db, &self.closed.writer, &actual.record)?;
+            if admission.is_protected_remote_policy() {
+                require_serving_record_current_in_release_scope(
+                    &physical,
+                    &self.closed.writer,
+                    &actual.record,
+                )?;
+            } else {
+                require_serving_record_current(&db, &self.closed.writer, &actual.record)?;
+            }
             let mut domains = self
                 .closed
                 .writer
@@ -153,8 +172,13 @@ impl NativeWriterServingDomainPublication {
         store: &crate::distribution_range_consensus::RangeWriteStore,
     ) -> Result<()> {
         let writer = self.closed.writer.clone();
-        self.closed
-            .require_current_for_store(db, store, self.closed.range())?;
+        let protected_remote = admission.is_protected_remote_policy();
+        if protected_remote {
+            self.closed.require_lifetime()?;
+        } else {
+            self.closed
+                .require_current_for_store(db, store, self.closed.range())?;
+        }
         policy.require_local(db, actual_service, self.closed.slot.id())?;
         if !Weak::ptr_eq(&policy.metadata_owner(), &self.closed.metadata)
             || policy.metadata_store_id() != self.closed.record.metadata_store_id
@@ -166,7 +190,11 @@ impl NativeWriterServingDomainPublication {
             ));
         }
         policy.facts().require_range(self.closed.range())?;
-        admission.require_local_current(actual_service, service, db, &writer)?;
+        if protected_remote {
+            admission.require_local_writer_identity(actual_service, service, &writer)?;
+        } else {
+            admission.require_local_current(actual_service, service, db, &writer)?;
+        }
         let continuity = admission.observe_local_continuity(store)?;
         let generation = continuity.released_generation()?;
         let quorum = admission.open_quorum_audit()?;
@@ -184,7 +212,12 @@ impl NativeWriterServingDomainPublication {
         if let Publication::NativeVerified(actual) | Publication::Published(actual) =
             &self.publication
         {
-            require_serving_record_current(db, &writer, &actual.record)?;
+            // Protected retries do no native write here. The exact audit is
+            // reread again under the final scope after the MStore postcheck,
+            // before the caller can publish or report anything.
+            if !protected_remote {
+                require_serving_record_current(db, &writer, &actual.record)?;
+            }
             actual.continuity.released_generation()?;
             if matches!(&self.publication, Publication::Published(_)) {
                 let cached = writer
@@ -204,10 +237,27 @@ impl NativeWriterServingDomainPublication {
             .serializable_commit_admission
             .try_write()
             .ok_or_else(|| invalid("Serving writer admission busy"))?;
-        self.closed
-            .require_current_for_store(db, store, self.closed.range())?;
-        admission.require_local_current(actual_service, service, db, &writer)?;
-        let _journal = db.try_native_image_journal()?;
+        if !protected_remote {
+            self.closed
+                .require_current_for_store(db, store, self.closed.range())?;
+            admission.require_local_current(actual_service, service, db, &writer)?;
+        }
+        let journal = db.try_native_image_journal()?;
+        let physical = if protected_remote {
+            let scope = admission
+                .native()
+                .historical_cut_scope_under_journal(db, &journal)?;
+            self.closed.require_current_for_store_with_scope(
+                db,
+                store,
+                self.closed.range(),
+                Some(ClosedWriterReadScope::Release(&scope)),
+            )?;
+            admission.require_local_with_store_scope(store, &scope)?;
+            Some(scope)
+        } else {
+            None
+        };
         if matches!(&self.publication, Publication::Unwritten) {
             let existing: Option<ServingDomainRecord> = db.read_native_range_image_record(
                 &serving_current(writer.record.generation, self.closed.range().id),
@@ -316,12 +366,20 @@ impl NativeWriterServingDomainPublication {
             Publication::Uncertain(r) => r.clone(),
             _ => return Err(invalid("Serving writer attempted audit unavailable")),
         };
-        require_serving_record_current(db, &writer, &record)?;
-        // Drop the local native journal before constructing another full
-        // actual historical-cut scope. Native audit and original exclusion
-        // remain owned throughout; no ordinary selected-range policy exists.
-        drop(_journal);
-        admission.require_local_current(actual_service, service, db, &writer)?;
+        if let Some(scope) = physical {
+            // This page transaction writes only the writer audit records. The
+            // same journal and Store still protect the native historical cut
+            // and both observations. Read back the exact WAL result and
+            // re-prove both local observations against that still-held cut.
+            require_serving_record_current_in_release_scope(&scope, &writer, &record)?;
+            admission.require_local_with_store_scope(store, &scope)?;
+            drop(scope);
+            drop(journal);
+        } else {
+            require_serving_record_current(db, &writer, &record)?;
+            drop(journal);
+            admission.require_local_current(actual_service, service, db, &writer)?;
+        }
         policy.require_local(db, actual_service, self.closed.slot.id())?;
         let continuity = admission.observe_local_continuity(store)?;
         if continuity.released_generation()? != record.released_generation {

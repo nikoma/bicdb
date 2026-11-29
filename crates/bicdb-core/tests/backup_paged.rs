@@ -13,7 +13,8 @@
 use bicdb_core::{
     create_backup, drill_backup_restore, restore_backup, restore_backup_to_point_with_limits,
     verify_backup, BackupCreateOptions, BackupPitrReplayLimits, BackupPointInTimeRestoreOptions,
-    BackupRestoreOptions, BicDb, DbConfig, Record, StorageMode,
+    BackupRestoreOptions, BicDb, DbConfig, OnlineBackupControl, OnlineBackupLimits,
+    OnlineBackupPhase, Record, StorageMode,
 };
 use serde_json::json;
 
@@ -230,46 +231,80 @@ fn the_backup_drill_reports_evidence_for_a_paged_database() {
 
 #[test]
 fn a_backup_taken_while_writes_are_in_flight_restores_consistently() {
-    // An online backup copies files while the database is being written. The
-    // page engine is built to recover from exactly that kind of inconsistent
-    // snapshot, but only if its WAL and page file are both captured — so this
-    // asserts the restored copy opens, recovers, and holds a prefix of the
-    // writes rather than a corrupt tree.
+    use std::time::{Duration, Instant};
+
+    // The owned online snapshot captures a commit boundary and can copy its
+    // pages and WAL while the same database continues to accept writes.
     let source = tempfile::tempdir().unwrap();
     let backup = tempfile::tempdir().unwrap();
     let target = tempfile::tempdir().unwrap();
     let backup_file = backup.path().join("online.bicbackup");
 
-    seed(source.path(), 100);
+    const CAPTURED_ROWS: usize = 120;
+    const FINAL_ROWS: usize = 400;
+    let config = || paged_config().with_paged_extent_bytes(1024 * 1024);
+    let mut db = BicDb::open_with_config(source.path(), config()).unwrap();
+    db.create_collection("articles").unwrap();
+    let insert = |db: &mut BicDb, index| {
+        db.insert(
+            "articles",
+            Record::new(format!("pmid-{index:05}")).with_metadata(json!({
+                "title": format!("A study of subject {index}"),
+                "year": 2020,
+                "padding": "p".repeat(2048),
+            })),
+        )
+        .unwrap();
+    };
+    for index in 0..CAPTURED_ROWS - 1 {
+        insert(&mut db, index);
+    }
+    db.checkpoint_for_resume().unwrap();
+    insert(&mut db, CAPTURED_ROWS - 1);
 
-    let mut db = BicDb::open_with_config(source.path(), paged_config()).unwrap();
-    let source_path = source.path().to_path_buf();
-    let writer = std::thread::spawn(move || {
-        for index in 100..400 {
-            db.insert(
-                "articles",
-                Record::new(format!("pmid-{index:05}")).with_metadata(json!({
-                    "title": format!("Concurrent {index}"),
-                    "year": 2020,
-                })),
-            )
-            .unwrap();
-        }
-        db.close().unwrap();
+    let snapshot = db
+        .capture_online_backup(OnlineBackupLimits {
+            bytes_per_second: 256 * 1024,
+            ..Default::default()
+        })
+        .unwrap();
+    let cut = snapshot.commit_seq();
+    let control = OnlineBackupControl::default();
+    let worker_control = control.clone();
+    let worker_path = backup_file.clone();
+    let worker = std::thread::spawn(move || {
+        snapshot.write_backup(
+            worker_path,
+            BackupCreateOptions {
+                passphrase: KEY.to_string(),
+                base_backup: None,
+            },
+            worker_control,
+        )
     });
-
-    // Take the backup while the writer is running.
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    create_backup(
-        &source_path,
-        &backup_file,
-        BackupCreateOptions {
-            passphrase: KEY.to_string(),
-            base_backup: None,
-        },
-    )
-    .unwrap();
-    writer.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !control.progress().wal_retention_released {
+        assert!(
+            Instant::now() < deadline && !worker.is_finished(),
+            "backup did not start copying: {:?}",
+            control.progress()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(control.progress().phase, OnlineBackupPhase::Copying);
+    insert(&mut db, CAPTURED_ROWS);
+    assert_eq!(
+        control.progress().phase,
+        OnlineBackupPhase::Copying,
+        "foreground commit did not finish during the copy"
+    );
+    for index in CAPTURED_ROWS + 1..FINAL_ROWS {
+        insert(&mut db, index);
+    }
+    assert_eq!(db.collection_record_count("articles").unwrap(), FINAL_ROWS);
+    let report = worker.join().unwrap().unwrap();
+    assert_eq!(report.commit_seq, cut);
+    db.close().unwrap();
 
     verify_backup(&backup_file, KEY).unwrap();
     restore_backup(
@@ -282,20 +317,15 @@ fn a_backup_taken_while_writes_are_in_flight_restores_consistently() {
     )
     .unwrap();
 
-    let restored = BicDb::open_with_config(target.path(), paged_config()).unwrap();
+    let restored = BicDb::open_with_config(target.path(), config()).unwrap();
     let scanned = restored.scan_collection("articles").unwrap();
-    // The rows written before the backup began must all be there; rows written
-    // during it may or may not be, which is what "consistent snapshot" means.
-    assert!(
-        scanned.len() >= 100,
-        "restored copy lost rows that predated the backup: {} present",
-        scanned.len()
-    );
-    for index in 0..100 {
+    assert_eq!(scanned.len(), CAPTURED_ROWS);
+    for index in 0..FINAL_ROWS {
         let id = format!("pmid-{index:05}");
-        assert!(
+        assert_eq!(
             restored.get("articles", &id).unwrap().is_some(),
-            "{id} predated the backup but is missing after restore"
+            index < CAPTURED_ROWS,
+            "{id} was restored on the wrong side of the captured commit"
         );
     }
 }

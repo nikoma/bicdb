@@ -3227,15 +3227,15 @@ pub(crate) fn array_projection_set_returning_calls(
         let arguments = function_args(function);
         let kind = match kind {
             ArrayProjectionSetReturningFunction::GenerateSeries(_) => {
-                if !(2..=3).contains(&arguments.len()) {
+                if !(2..=4).contains(&arguments.len()) {
                     return Err(SqlError::InvalidSql(format!(
-                        "generate_series expects 2 or 3 arguments, got {}",
+                        "generate_series expects between 2 and 4 arguments, got {}",
                         arguments.len()
                     )));
                 }
                 ArrayProjectionSetReturningFunction::GenerateSeries(generate_series_declared_kind(
                     &arguments,
-                ))
+                )?)
             }
             other => other,
         };
@@ -3282,15 +3282,16 @@ pub(crate) fn array_projection_set_returning_calls(
 }
 
 /// The `generate_series` form its argument types settle, if they do.
-fn generate_series_declared_kind(arguments: &[Expr]) -> Option<GenerateSeriesKind> {
+fn generate_series_declared_kind(arguments: &[Expr]) -> Result<Option<GenerateSeriesKind>> {
     let types = arguments
         .iter()
         .map(|argument| projected_expr_pg_type(argument, None))
         .collect::<Vec<_>>();
-    if types.iter().all(Option::is_none) {
-        return None;
+    validate_zoned_generate_series_types(&types)?;
+    if types.len() != 4 && types.iter().all(Option::is_none) {
+        return Ok(None);
     }
-    Some(GenerateSeriesKind::resolve(&types, &SqlValue::Null))
+    Ok(Some(GenerateSeriesKind::resolve(&types, &SqlValue::Null)))
 }
 
 fn generate_series_column_names(
@@ -5455,7 +5456,7 @@ impl<'db> SqlEngine<'db> {
                     .session_gucs
                     .get("search_path")
                     .cloned()
-                    .unwrap_or_else(|| "\"$user\", public".to_string());
+                    .unwrap_or_else(|| crate::search_path::DEFAULT_SEARCH_PATH.to_string());
                 Ok(Some(SqlResult::new(
                     vec!["search_path".to_string()],
                     vec![vec![SqlValue::String(value)]],

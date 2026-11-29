@@ -607,7 +607,18 @@ impl NativeJointMemberRelease {
             // This admission keeps the actual observation, not emitted
             // phase facts. Its durable binding was checked under the service
             // guard, and the later guarded release checks it again.
-            let local = self.observe(host, business, phase);
+            let local = self.observe(host, business, phase).and_then(|evidence| {
+                // Legacy receipts still require the strict current-scope read.
+                if evidence
+                    .committed()
+                    .native_receipt()
+                    .native_metadata_initialization_version()
+                    == 0
+                {
+                    self.facts_of(&evidence)?;
+                }
+                Ok(evidence)
+            });
             let window = match worker {
                 Ok(worker) => worker
                     .join()

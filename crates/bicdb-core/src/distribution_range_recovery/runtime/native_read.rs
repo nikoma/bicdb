@@ -18,6 +18,25 @@ impl Drop for CancelRead {
         }
     }
 }
+const MAX_READ_PROBE_WORKERS: usize = 4;
+
+fn remote_read_probe_budget(
+    remaining: Duration,
+    voter_count: usize,
+    waves: usize,
+    previous_attempts: usize,
+) -> Duration {
+    let fair_slice = remaining / u32::try_from(waves + 2).unwrap_or(u32::MAX);
+    if voter_count <= MAX_READ_PROBE_WORKERS && waves == 1 && previous_attempts == 0 {
+        // Every voter fits in the initial batch. Give its remote physical
+        // reads up to two thirds, leaving at least a third at this boundary
+        // for bounded retries and final validation under the original token.
+        fair_slice * 2
+    } else {
+        fair_slice
+    }
+}
+
 struct ReadJob {
     node: ClusterNodeId,
     token: CancellationToken,
@@ -282,7 +301,8 @@ impl RangeRecoveryRuntime {
         let worker_token = token.child();
         let _cancel = CancelRead(Some(worker_token.clone()));
         let members = request.scope.members.keys().cloned().collect::<Vec<_>>();
-        let workers = members.len().min(4);
+        let voter_count = members.len();
+        let workers = voter_count.min(MAX_READ_PROBE_WORKERS);
         let mut queue = members
             .into_iter()
             .map(|n| (n, 0usize))
@@ -433,16 +453,18 @@ if let Ok(observation) = &result {
                 let Some((node, attempt)) = queue.pop_front() else {
                     break;
                 };
+                let scheduled = Instant::now();
                 let remaining = token
                     .deadline()
-                    .and_then(|d| d.checked_duration_since(Instant::now()))
+                    .and_then(|d| d.checked_duration_since(scheduled))
                     .ok_or_else(|| invalid("native read round expired"))?;
                 let waves = (queue.len() + outstanding.len() + 1).div_ceil(workers);
                 let child = if node == self.local_node_id {
                     worker_token.clone()
                 } else {
                     worker_token.child_with_deadline(
-                        Instant::now() + remaining / u32::try_from(waves + 2).unwrap_or(u32::MAX),
+                        scheduled
+                            + remote_read_probe_budget(remaining, voter_count, waves, attempt),
                     )
                 };
 
@@ -619,6 +641,38 @@ if let Ok(observation) = &result {
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(invalid("native read candidate worker disconnected"))
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod probe_budget_tests {
+    use super::*;
+
+    #[test]
+    fn one_wave_first_remote_budget_leaves_time_for_final_proof() {
+        let round = Duration::from_millis(1_950);
+        for voters in [3, 4] {
+            let first = remote_read_probe_budget(round, voters, 1, 0);
+            assert_eq!(first, Duration::from_millis(1_300));
+            assert_eq!(round - first, Duration::from_millis(650));
+            let retry = remote_read_probe_budget(round - first, voters, 1, 1);
+            assert_eq!(retry, (round - first) / 3);
+        }
+        let fractional = Duration::from_nanos(5);
+        assert!(remote_read_probe_budget(fractional, 3, 1, 0) <= fractional * 2 / 3);
+    }
+
+    #[test]
+    fn multiwave_remote_budgets_keep_the_existing_fair_slices() {
+        let round = Duration::from_millis(1_950);
+        for (voters, waves) in [(5, 2), (8, 2), (9, 3), (9, 1)] {
+            for previous_attempts in [0, 1] {
+                assert_eq!(
+                    remote_read_probe_budget(round, voters, waves, previous_attempts),
+                    round / (waves as u32 + 2)
+                );
             }
         }
     }

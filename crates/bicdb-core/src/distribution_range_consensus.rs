@@ -3717,36 +3717,41 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
             None
         };
         crate::distribution_events::append_trace::checkpoint("origin_plan");
-        let native_abort_attempt = if let Some(database) = native_database {
+        let (native_abort_attempt, prefetched_status) = if let Some((database, _, lineage)) =
+            &native_admission
+        {
             if database.native_abort_catalogue_store_id()?.is_some() {
-                let started = self
-                    .local_service
-                    .lock()
-                    .begin_native_abort_attempt(database, &range, &command, authority);
+                let (started, status) =
+                    self.with_prefetched_native_origin_status(&range, &voters, lineage, || {
+                        self.local_service
+                            .lock()
+                            .begin_native_abort_attempt(database, &range, &command, authority)
+                    });
                 match started {
-                    Ok(attempt) => Some(attempt),
+                    Ok(attempt) => (Some(attempt), status),
                     Err(error) => {
                         // The protected writer-start may already be durable.
                         // Hold the actual lease through Core cleanup, without
                         // inventing a prepare-only/no-effect receipt.
                         self.recovered_epochs.lock().remove(&range.id);
                         return Err(self.retain_native_uncertain_admission(
-                            &command, mutation, admission_rejection,
-                            BicDbError::CommitOutcomeUnknown {
-                                sequence: None,
-                                transaction_id: Some(command.transaction_id),
-                                incarnation: self.local_incarnation.clone(),
-                                detail: format!("range {} command {} writer-start publication is uncertain before Prepare: {error}; protected controls require recovery", range.id, command.command_id),
-                            },
-                        ));
+                                &command, mutation, admission_rejection,
+                                BicDbError::CommitOutcomeUnknown {
+                                    sequence: None,
+                                    transaction_id: Some(command.transaction_id),
+                                    incarnation: self.local_incarnation.clone(),
+                                    detail: format!("range {} command {} writer-start publication is uncertain before Prepare: {error}; protected controls require recovery", range.id, command.command_id),
+                                },
+                            ));
                     }
                 }
             } else {
-                None
+                (None, BTreeMap::new())
             }
         } else {
-            None
+            (None, BTreeMap::new())
         };
+        let prefetched_status = Mutex::new(prefetched_status);
         #[cfg(test)]
         if native_database.is_some()
             && native_abort::test_take_native_admission_stop(
@@ -3830,7 +3835,8 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         let contact = |voter: &ClusterNodeId| -> (Result<()>, Option<Result<RangeWriteAck>>) {
             let repair_started = Instant::now();
             let repaired = if let Some((database, _, lineage)) = &native_admission {
-                self.repair_native_voter(database, &range, voter, authority, lineage)
+                let prefetched = prefetched_status.lock().remove(voter);
+                self.repair_native_voter(database, &range, voter, authority, lineage, prefetched)
             } else {
                 self.repair_voter(&range, voter)
             };

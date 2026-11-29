@@ -2,22 +2,85 @@
 //! physical proof: each replay is checked against actual native history and
 //! receives a new, actual distinct certificate quorum before materialization.
 use super::*;
-use crate::distribution_native_apply::{NativeOriginStatusRequest, NATIVE_ORDINARY_BUDGET_MS};
+use crate::distribution_native_apply::{
+    NativeOriginStatusRequest, NativeReplicaApplyObservation, NATIVE_ORDINARY_BUDGET_MS,
+};
+
+pub(super) struct NativeOriginStatus {
+    budget: CancellationToken,
+    observation: Result<NativeReplicaApplyObservation>,
+}
 
 impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
-    pub(super) fn repair_native_voter(
+    /// Start only read-only status exchanges while the source publishes its
+    /// protected writer-start. Their results are consumed under the same
+    /// range mutation and actual source lineage as a sequential status.
+    pub(super) fn with_prefetched_native_origin_status<R>(
         &self,
-        database: &crate::BicDb,
+        range: &RangeDescriptor,
+        voters: &[ClusterNodeId],
+        lineage: &crate::db::SourceRangeImageLineage,
+        writer_start: impl FnOnce() -> Result<R>,
+    ) -> (Result<R>, BTreeMap<ClusterNodeId, NativeOriginStatus>) {
+        std::thread::scope(|scope| {
+            let mut started = Vec::new();
+            for voter in voters.iter().filter(|voter| {
+                **voter != self.local_node_id && !self.native_voter_recently_stalled(voter)
+            }) {
+                let budget = Self::native_origin_status_budget();
+                let worker_budget = budget.clone();
+                let worker = std::thread::Builder::new()
+                    .name("native-origin-status".into())
+                    .spawn_scoped(scope, move || {
+                        self.observe_native_origin_status(range, voter, lineage, &worker_budget)
+                    });
+                if let Ok(worker) = worker {
+                    started.push((voter, budget, worker));
+                }
+            }
+            let result = writer_start();
+            if result.is_err() {
+                for (_, budget, _) in &started {
+                    budget.cancel();
+                }
+            }
+            let status = started
+                .into_iter()
+                .filter_map(|(voter, budget, worker)| {
+                    // All workers are drained, including on local writer-start
+                    // failure. A spawn failure keeps the ordinary status path.
+                    let observation = worker.join().unwrap_or_else(|_| {
+                        Err(range_write_error("native origin status worker stopped"))
+                    });
+                    result.is_ok().then(|| {
+                        (
+                            voter.clone(),
+                            NativeOriginStatus {
+                                budget,
+                                observation,
+                            },
+                        )
+                    })
+                })
+                .collect();
+            (result, status)
+        })
+    }
+
+    fn native_origin_status_budget() -> CancellationToken {
+        CancellationToken::uncancelable()
+            .child_with_deadline(Instant::now() + Duration::from_millis(NATIVE_ORDINARY_BUDGET_MS))
+    }
+
+    fn observe_native_origin_status(
+        &self,
         range: &RangeDescriptor,
         voter: &ClusterNodeId,
-        authority: &RangeMutationAuthority<'_>,
         lineage: &crate::db::SourceRangeImageLineage,
-    ) -> Result<()> {
-        let budget = CancellationToken::uncancelable()
-            .child_with_deadline(Instant::now() + Duration::from_millis(NATIVE_ORDINARY_BUDGET_MS));
-        // All voters start from the actual source point retained by this
-        // command under its range mutation. Each authenticated reply still
-        // requires current source lineage and its own compatible history.
+        budget: &CancellationToken,
+    ) -> Result<NativeReplicaApplyObservation> {
+        // This does not mutate either service or grant authority. The caller
+        // still validates source lineage and the authenticated peer's prefix.
         let request = NativeOriginStatusRequest {
             cluster_id: self.cluster_id.clone(),
             bootstrap_id: lineage.bootstrap_id(),
@@ -27,10 +90,10 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
             budget_ms: NATIVE_ORDINARY_BUDGET_MS,
         };
         let status_started = Instant::now();
-        let remote = self
+        let observation = self
             .transport
-            .observe_native_origin(voter, &request, &budget);
-        if status_started.elapsed() >= Duration::from_millis(100) || remote.is_err() {
+            .observe_native_origin(voter, &request, budget);
+        if status_started.elapsed() >= Duration::from_millis(100) || observation.is_err() {
             crate::distribution_native_host::range_move_trace(status_started, || {
                 format!(
                     "native append repair status voter={} range={} epoch={} source_index={} ok={}",
@@ -38,11 +101,37 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
                     range.id,
                     range.epoch,
                     lineage.range_index(),
-                    remote.is_ok()
+                    observation.is_ok()
                 )
             });
         }
-        let mut remote = remote?;
+        observation
+    }
+
+    pub(super) fn repair_native_voter(
+        &self,
+        database: &crate::BicDb,
+        range: &RangeDescriptor,
+        voter: &ClusterNodeId,
+        authority: &RangeMutationAuthority<'_>,
+        lineage: &crate::db::SourceRangeImageLineage,
+        prefetched: Option<NativeOriginStatus>,
+    ) -> Result<()> {
+        let (budget, mut remote) = match prefetched {
+            Some(NativeOriginStatus {
+                budget,
+                observation,
+            }) if observation.is_err() || budget.check().is_ok() => (budget, observation?),
+            _ => {
+                // A completed successful status can expire while the local
+                // start persists. Fall back to the original sequential
+                // attempt, with no concurrent request to the same voter.
+                let budget = Self::native_origin_status_budget();
+                let observed = self.observe_native_origin_status(range, voter, lineage, &budget)?;
+                (budget, observed)
+            }
+        };
+        budget.check()?;
         database.require_native_replica_prefix_compatible(lineage, remote.reply())?;
         let local = self.local_service.lock().range_write_progress(range.id);
         if remote.reply().progress.last_index > local.last_index

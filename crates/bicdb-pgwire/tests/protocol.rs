@@ -2850,11 +2850,24 @@ fn simple_query_create_table_as_execute_has_typed_data_and_metadata_only_modes()
         "CREATE TABLE selinto_schema.seq_nodata AS EXECUTE noeval WITH NO DATA",
         "PREPARE echo_int(int) AS SELECT $1 AS value",
         "CREATE TABLE selinto_schema.typed_arg AS EXECUTE echo_int(17)",
+        "PREPARE typed_metadata(int, text, smallint, bigint) AS SELECT $1 AS value, $2, $3 AS small, $4 AS big",
+        "PREPARE unused_arg(int) AS SELECT 1 AS one",
+        "CREATE TABLE selinto_schema.unused_arg AS EXECUTE unused_arg(17) WITH NO DATA",
+        "PREPARE metadata_failing_body(int) AS SELECT $1 AS value, 1/0 AS broken",
+        "PREPARE metadata_duplicate_names(int, text) AS SELECT $1, $2",
         "PREPARE update_source AS INSERT INTO selinto_schema.tbl_withdata3 VALUES (8)",
         "PREPARE from_source AS SELECT a FROM selinto_schema.tbl_withdata3",
     ] {
         assert!(query(&mut client, sql).is_empty(), "{sql}");
     }
+    send_query(
+        &mut client,
+        "CREATE TABLE selinto_schema.typed_metadata AS EXECUTE typed_metadata('17', NULL, -2, 2147483648) WITH NO DATA",
+    );
+    let (tag, payload) = read_message(&mut client);
+    assert_eq!(tag, b'C', "{}", String::from_utf8_lossy(&payload));
+    assert_eq!(payload, b"SELECT 0\0");
+    read_until_ready(&mut client);
     assert_eq!(
         query(
             &mut client,
@@ -2878,6 +2891,20 @@ fn simple_query_create_table_as_execute_has_typed_data_and_metadata_only_modes()
         query(&mut client, "SELECT value FROM selinto_schema.typed_arg"),
         vec![vec!["17"]]
     );
+    send_query(
+        &mut client,
+        "SELECT value, \"?column?\", small, big FROM selinto_schema.typed_metadata",
+    );
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert!(rows.is_empty());
+    assert_eq!(oids, vec![23, 25, 21, 20]);
+    assert_eq!(
+        query(
+            &mut client,
+            "SELECT count(*) FROM selinto_schema.unused_arg"
+        ),
+        vec![vec!["0"]]
+    );
 
     for (sql, diagnostic) in [
         (
@@ -2893,8 +2920,40 @@ fn simple_query_create_table_as_execute_has_typed_data_and_metadata_only_modes()
             "invalid input syntax",
         ),
         (
-            "CREATE TABLE ctas_rejected AS EXECUTE echo_int(17) WITH NO DATA",
+            "CREATE TABLE ctas_rejected AS EXECUTE echo_int('bad') WITH NO DATA",
+            "C22P02",
+        ),
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE echo_int WITH NO DATA",
+            "C42601",
+        ),
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE echo_int(17, 1/0) WITH NO DATA",
+            "C42601",
+        ),
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE echo_int(true) WITH NO DATA",
+            "C42804",
+        ),
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE echo_int(2147483648) WITH NO DATA",
+            "C22003",
+        ),
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE unused_arg('bad') WITH NO DATA",
+            "C22P02",
+        ),
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE unused_arg(nextval('selinto_schema.ctas_seq')) WITH NO DATA",
             "C0A000",
+        ),
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE metadata_failing_body(17) WITH NO DATA",
+            "C0A000",
+        ),
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE metadata_duplicate_names(17, 'x') WITH NO DATA",
+            "C42701",
         ),
         (
             "CREATE TABLE ctas_rejected AS EXECUTE from_source WITH NO DATA",
@@ -2914,6 +2973,10 @@ fn simple_query_create_table_as_execute_has_typed_data_and_metadata_only_modes()
             vec![vec!["t"]]
         );
     }
+    assert_eq!(
+        query(&mut client, "SELECT nextval('selinto_schema.ctas_seq')"),
+        vec![vec!["2"]]
+    );
     assert_eq!(
         query(
             &mut client,

@@ -125,6 +125,9 @@ fn parse_inference_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
             .ok_or_else(|| SqlError::InvalidSql(error.to_string()))?,
     };
     reject_deep_expressions(&statements)?;
+    if sql_for_parse.contains("bicdb_xmlattributes") || sql_for_parse.contains("bicdb_xmlforest") {
+        crate::xml::validate_xml_constructor_names(&statements)?;
+    }
     if sql_for_parse.contains(crate::xml::XMLTABLE_DUPLICATE_NAMESPACE) {
         crate::xml::validate_xmltable_namespaces(&statements)?;
     }

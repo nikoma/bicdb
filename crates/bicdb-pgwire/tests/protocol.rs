@@ -8459,6 +8459,90 @@ fn extended_query_binary_parameters_and_results_cover_common_types() {
 }
 
 #[test]
+fn xmlforest_statement_and_portal_describe_resolve_xml_without_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let path = dir.path().to_path_buf();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        bicdb_pgwire::handle_client(stream, path).unwrap();
+    });
+
+    let mut client = TcpStream::connect(address).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    startup(&mut client);
+    read_until_ready(&mut client);
+    send_query(
+        &mut client,
+        "CREATE SCHEMA testxmlschema;
+         CREATE DOMAIN testboolxmldomain AS boolean;
+         CREATE DOMAIN testdatexmldomain AS date;
+         CREATE TABLE testxmlschema.test3 AS SELECT true AS c1,
+             true::testboolxmldomain AS c2, '2013-02-21'::date AS c3,
+             '2013-02-21'::testdatexmldomain AS c4",
+    );
+    assert!(read_query_rows(&mut client).is_empty());
+
+    let projection = "SELECT xmlforest(c1, c2, c3, c4) FROM testxmlschema.test3";
+    let division = "SELECT xmlforest(1 / (CASE WHEN c1 THEN 0 ELSE 1 END) AS item)
+                    FROM testxmlschema.test3";
+    let assert_xmlforest = |client: &mut TcpStream| {
+        let (tag, payload) = read_message(client);
+        assert_eq!(tag, b'T', "{}", String::from_utf8_lossy(&payload));
+        let fields = parse_row_description_fields(&payload);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].name, "xmlforest");
+        assert_eq!(fields[0].type_oid, 142);
+    };
+    for (name, sql) in [("forest", projection), ("forest_division", division)] {
+        send_parse(&mut client, name, sql, &[]);
+        assert_eq!(read_message(&mut client).0, b'1');
+        send_describe_statement(&mut client, name);
+        assert!(read_parameter_description(&mut client).is_empty());
+        assert_xmlforest(&mut client);
+
+        send_bind(&mut client, "", name, &[]);
+        assert_eq!(read_message(&mut client).0, b'2');
+        send_describe_portal(&mut client, "");
+        assert_xmlforest(&mut client);
+        send_sync(&mut client);
+        read_until_ready(&mut client);
+    }
+
+    send_query(&mut client, projection);
+    assert_xmlforest(&mut client);
+    assert_eq!(
+        read_query_rows(&mut client),
+        [vec![
+            "<c1>true</c1><c2>true</c2><c3>2013-02-21</c3><c4>2013-02-21</c4>"
+        ]]
+    );
+    send_query(&mut client, division);
+    let error = read_error_response(&mut client);
+    assert!(error.contains("22012"), "{error}");
+
+    send_parse(
+        &mut client,
+        "forest_missing_label",
+        "SELECT xmlforest(1) FROM testxmlschema.test3 WHERE false",
+        &[],
+    );
+    send_sync(&mut client);
+    let error = read_error_response(&mut client);
+    assert!(error.contains("42601"), "{error}");
+    assert!(
+        error.contains("unnamed XML element value must be a column reference"),
+        "{error}"
+    );
+
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn xml_wire_binary_and_copy_paths_validate_and_canonicalize() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

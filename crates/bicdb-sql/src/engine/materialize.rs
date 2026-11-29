@@ -3729,6 +3729,15 @@ impl<'db> SqlEngine<'db> {
                 return Some("float8".into());
             }
         }
+        // The lowered SQL/XML constructor has a fixed result type. Describe
+        // can use it without evaluating the source rows or their expressions.
+        if matches!(
+            name.as_str(),
+            "bicdb_xmlforest" | "pg_catalog.bicdb_xmlforest"
+        ) && matches!(oracle::is_oracle_database(self.db_ref()), Ok(false))
+        {
+            return crate::xml_function_pg_type(&name).map(str::to_owned);
+        }
         // ARRAY(SELECT x ...) is an array of the subquery column's type.
         if let (true, FunctionArguments::Subquery(query)) = (bare_name == "array", &function.args) {
             let element = self.scalar_query_output_type(query)?;

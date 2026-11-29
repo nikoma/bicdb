@@ -10,6 +10,91 @@ fn session_db() -> (tempfile::TempDir, BicDb) {
 }
 
 #[test]
+fn postgres_timeout_settings_use_integral_milliseconds_and_canonical_display() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+    for (input, expected) in [
+        ("2000", "2s"),
+        ("120000", "2min"),
+        ("0010", "8ms"),
+        ("0x10", "16ms"),
+        ("0x1.8p1ms", "3ms"),
+        (".5ms", "0"),
+        ("2.5ms", "2ms"),
+        ("1500us", "2ms"),
+        ("500us", "0"),
+        ("-0.4ms", "0"),
+        ("1e2ms", "100ms"),
+        ("1.500500s", "1500ms"),
+        (" 2 s ", "2s"),
+    ] {
+        let assigned = session
+            .execute(&format!(
+                "SELECT set_config('statement_timeout', '{input}', false)"
+            ))
+            .unwrap();
+        let expected = vec![vec![SqlValue::String(expected.into())]];
+        assert_eq!(assigned.rows, expected, "{input}");
+        assert_eq!(
+            session.execute("SHOW statement_timeout").unwrap().rows,
+            expected
+        );
+    }
+    for input in [
+        "-1",
+        "+.5ms",
+        "  .5ms",
+        "2S",
+        "2 µs",
+        "Infinity",
+        "1e-320ms",
+        "2147483648",
+    ] {
+        let error = session
+            .execute(&format!("SET statement_timeout = '{input}'"))
+            .unwrap_err();
+        assert_eq!(error.sqlstate(), "22023", "{input}: {error}");
+    }
+    let catalog = session
+        .execute("SELECT setting, unit FROM pg_settings WHERE name = 'statement_timeout'")
+        .unwrap();
+    assert_eq!(
+        catalog.rows,
+        vec![vec![
+            SqlValue::String("2000".into()),
+            SqlValue::String("ms".into())
+        ]]
+    );
+    session.execute("RESET statement_timeout").unwrap();
+    assert_eq!(
+        session
+            .execute("SELECT current_setting('statement_timeout')")
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::String("0".into())]],
+    );
+
+    session
+        .execute("CREATE ROLE timeout_settings_role")
+        .unwrap();
+    session
+        .execute("ALTER ROLE timeout_settings_role SET statement_timeout TO '90000'")
+        .unwrap();
+    assert_eq!(
+        session
+            .execute("ALTER ROLE timeout_settings_role SET statement_timeout TO '2S'")
+            .unwrap_err()
+            .sqlstate(),
+        "22023"
+    );
+    drop(session);
+    assert_eq!(
+        bicdb_sql::role_session_settings(&db, "timeout_settings_role").unwrap(),
+        vec![("statement_timeout".into(), "90s".into())]
+    );
+}
+
+#[test]
 fn postgres_length_resolves_typed_signatures() {
     let (_dir, mut db) = session_db();
     let mut session = SqlSession::new(&mut db);

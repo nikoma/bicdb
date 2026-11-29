@@ -3,6 +3,7 @@
 use super::*;
 #[allow(unused_imports)]
 use crate::*;
+use std::collections::BTreeSet;
 
 pub(crate) fn literal_to_value(value: &ValueWithSpan) -> Result<SqlValue> {
     match &value.value {
@@ -2319,34 +2320,55 @@ pub(crate) fn rewrite_xmltable_once(input: &str) -> Option<String> {
             .collect::<Vec<_>>();
         ends.push(tokens[namespace_close_index].start);
         let mut namespace_pairs = Vec::new();
+        let mut seen_prefixes = BTreeSet::new();
+        let mut duplicate_prefix = None;
         for (start, end) in starts.into_iter().zip(ends) {
             let segment = input[start..end].trim();
             if segment.eq_ignore_ascii_case("no default") {
                 continue;
             }
-            if segment
-                .get(..7)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("default"))
-            {
-                let uri = segment[7..].trim();
-                namespace_pairs.push(format!("jsonb_build_array('', ({uri})::text)"));
-                continue;
+            let mut tokens = tokens.iter().filter(|token| {
+                token.start >= start && token.end <= end && token.depth == namespace_depth
+            });
+            let first = tokens.next()?;
+            let (uri, prefix) = if first.word.as_deref() == Some("default") {
+                (input[first.end..end].trim(), String::new())
+            } else {
+                let as_token = tokens.find(|token| token.word.as_deref() == Some("as"))?;
+                // A namespace prefix is a SQL identifier. Quoted spelling is
+                // preserved while an unquoted prefix is folded before XPath sees it.
+                let prefix_tokens =
+                    tokens_with_source(&PostgreSqlDialect {}, &input[as_token.end..end])?;
+                let mut prefix_tokens = prefix_tokens
+                    .into_iter()
+                    .filter(|(token, _)| !matches!(token, Token::Whitespace(_)));
+                let (Token::Word(prefix), _) = prefix_tokens.next()? else {
+                    return None;
+                };
+                if prefix.value.is_empty() || prefix_tokens.next().is_some() {
+                    return None;
+                }
+                let prefix = if prefix.quote_style.is_some() {
+                    prefix.value
+                } else {
+                    prefix.value.to_ascii_lowercase()
+                };
+                (input[start..as_token.start].trim(), prefix)
+            };
+            let is_duplicate = !seen_prefixes.insert(prefix.clone());
+            let escaped = prefix.replace('\'', "''");
+            if is_duplicate && duplicate_prefix.is_none() {
+                duplicate_prefix = Some(escaped.clone());
             }
-            let as_token = tokens.iter().find(|token| {
-                token.start >= start
-                    && token.end <= end
-                    && token.depth == namespace_depth
-                    && token.word.as_deref() == Some("as")
-            })?;
-            let uri = input[start..as_token.start].trim();
-            let prefix = input[as_token.end..end].trim().trim_matches('"');
-            if prefix.is_empty() {
-                return None;
-            }
-            namespace_pairs.push(format!(
-                "jsonb_build_array('{}', ({uri})::text)",
-                prefix.replace('\'', "''")
-            ));
+            namespace_pairs.push(format!("jsonb_build_array('{escaped}', ({uri})::text)"));
+        }
+        // Propagate syntax errors through parse analysis, before the helper
+        // can evaluate URI or document expressions. Valid lowering is identical.
+        if let Some(prefix) = duplicate_prefix {
+            namespace_pairs.insert(
+                0,
+                format!("'{}', '{prefix}'", crate::xml::XMLTABLE_DUPLICATE_NAMESPACE),
+            );
         }
         namespace_expression = format!("jsonb_build_array({})", namespace_pairs.join(", "));
     }

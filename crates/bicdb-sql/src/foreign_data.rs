@@ -149,7 +149,24 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-pub(crate) fn load_foreign_catalog(db: &BicDb) -> Result<Arc<ForeignCatalog>> {
+pub(crate) fn load_foreign_catalog(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+) -> Result<Arc<ForeignCatalog>> {
+    if let Some(transaction) = transaction {
+        // A transaction sees its buffered change and its own committed
+        // snapshot. Neither belongs in the committed catalog cache.
+        let record = match transaction.get(FOREIGN_DATA_COLLECTION, CATALOG_KEY) {
+            Ok(record) => record,
+            Err(BicDbError::CollectionNotFound(_)) => None,
+            Err(error) => return Err(error.into()),
+        };
+        return record
+            .map(|record| serde_json::from_value(record.metadata.clone()))
+            .transpose()
+            .map(|catalog| Arc::new(catalog.unwrap_or_default()))
+            .map_err(Into::into);
+    }
     let database = db.instance_id();
     let generation = db.collection_generation(FOREIGN_DATA_COLLECTION);
     if let Some(catalog) = CATALOG_CACHE.with(|cache| {
@@ -175,11 +192,12 @@ pub(crate) fn load_foreign_catalog(db: &BicDb) -> Result<Arc<ForeignCatalog>> {
 
 pub(crate) fn save_foreign_catalog(db: &mut BicDb, catalog: &ForeignCatalog) -> Result<()> {
     db.create_collection(FOREIGN_DATA_COLLECTION)?;
-    db.insert(
-        FOREIGN_DATA_COLLECTION,
-        Record::new(CATALOG_KEY).with_metadata(serde_json::to_value(catalog)?),
-    )?;
+    db.insert(FOREIGN_DATA_COLLECTION, foreign_catalog_record(catalog)?)?;
     Ok(())
+}
+
+pub(crate) fn foreign_catalog_record(catalog: &ForeignCatalog) -> Result<Record> {
+    Ok(Record::new(CATALOG_KEY).with_metadata(serde_json::to_value(catalog)?))
 }
 
 // ---------------------------------------------------------------------------
@@ -663,8 +681,28 @@ pub(crate) fn acl_value(acl: &Option<Vec<AclItem>>) -> SqlValue {
 
 /// Whether `role` is named anywhere in the catalog: as an owner, in an
 /// access list, or by a user mapping. Such a role cannot be dropped.
-pub(crate) fn role_is_referenced(db: &BicDb, role: &str) -> Result<bool> {
-    let catalog = load_foreign_catalog(db)?;
+pub(crate) fn role_is_referenced(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+    role: &str,
+) -> Result<bool> {
+    let owner = transaction.map(Transaction::id);
+    if db
+        .collection_row_lock_holders(FOREIGN_DATA_COLLECTION)
+        .into_iter()
+        .any(|holder| Some(holder) != owner)
+    {
+        return Err(BicDbError::TransactionConflict(
+            "foreign-data catalog is being changed by another transaction".into(),
+        )
+        .into());
+    }
+    // Role deletion must check current dependencies, including those added
+    // after a repeatable-read snapshot. This transaction's own catalog write
+    // is authoritative while it holds the row lock.
+    let pending = transaction
+        .filter(|tx| tx.has_pending_write_for_record(FOREIGN_DATA_COLLECTION, CATALOG_KEY));
+    let catalog = load_foreign_catalog(db, pending)?;
     let role = normalize_role_name(role);
     let named = |name: &str| normalize_role_name(name) == role;
     let in_acl = |acl: &Option<Vec<AclItem>>| {
@@ -691,6 +729,7 @@ pub(crate) fn role_is_referenced(db: &BicDb, role: &str) -> Result<bool> {
 /// `has_foreign_data_wrapper_privilege` and `has_server_privilege`.
 pub(crate) fn has_privilege_value(
     db: &BicDb,
+    transaction: Option<&Transaction>,
     function: &str,
     args: &[SqlValue],
     current_user: &str,
@@ -730,7 +769,7 @@ pub(crate) fn has_privilege_value(
             ));
         }
     }
-    let catalog = load_foreign_catalog(db)?;
+    let catalog = load_foreign_catalog(db, transaction)?;
     let (acl, owner) = if wrapper {
         let found = match object {
             SqlValue::Int(oid) => catalog.wrappers.iter().find(|wrapper| wrapper.oid == *oid),
@@ -894,10 +933,11 @@ fn text_or_null(value: &Option<String>) -> SqlValue {
 /// the catalogs whose rows depend on the reader fail closed.
 pub(crate) fn catalog_rows(
     db: &BicDb,
+    transaction: Option<&Transaction>,
     table: &str,
     role: Option<&str>,
 ) -> Result<Vec<BTreeMap<String, SqlValue>>> {
-    let catalog = load_foreign_catalog(db)?;
+    let catalog = load_foreign_catalog(db, transaction)?;
     let table = table.strip_prefix("pg_catalog.").unwrap_or(table);
     let superuser = match role {
         Some(role) => role_is_superuser(db, role)?,
@@ -1135,8 +1175,11 @@ pub(crate) fn catalog_rows(
 }
 
 /// `pg_description` rows of commented wrappers and servers.
-pub(crate) fn description_rows(db: &BicDb) -> Result<Vec<(i64, i64, String)>> {
-    let catalog = load_foreign_catalog(db)?;
+pub(crate) fn description_rows(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+) -> Result<Vec<(i64, i64, String)>> {
+    let catalog = load_foreign_catalog(db, transaction)?;
     let mut rows = Vec::new();
     for wrapper in &catalog.wrappers {
         if let Some(comment) = &wrapper.comment {

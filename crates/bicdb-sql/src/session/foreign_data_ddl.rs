@@ -2,10 +2,10 @@
 //! GRANT / REVOKE USAGE on them, COMMENT ON them and IMPORT FOREIGN SCHEMA.
 //! The SQL parser reads none of these, so they are parsed here from tokens.
 use crate::foreign_data::{
-    acl_grant, acl_new_owner, acl_revoke, apply_option_changes, best_grantor, load_foreign_catalog,
-    role_has_usage, role_is_owner, save_foreign_catalog, AclItem, ForeignCatalog,
-    ForeignDataWrapper, ForeignServer, OptionAction, OptionChange, OptionContext, UserMapping,
-    POSTGRESQL_FDW_VALIDATOR,
+    acl_grant, acl_new_owner, acl_revoke, apply_option_changes, best_grantor,
+    foreign_catalog_record, load_foreign_catalog, role_has_usage, role_is_owner,
+    save_foreign_catalog, AclItem, ForeignCatalog, ForeignDataWrapper, ForeignServer, OptionAction,
+    OptionChange, OptionContext, UserMapping, FOREIGN_DATA_COLLECTION, POSTGRESQL_FDW_VALIDATOR,
 };
 use crate::*;
 use sqlparser::dialect::PostgreSqlDialect;
@@ -373,15 +373,25 @@ impl SqlSession<'_> {
         })
     }
 
-    /// Saves `catalog`, keeping the previous one for ROLLBACK.
     fn store_foreign_catalog(&mut self, catalog: ForeignCatalog) -> Result<()> {
-        if self.tx.is_some() {
-            let previous = load_foreign_catalog(self.db_ref())?;
-            self.ddl_undo.push(DdlUndo::RestoreForeignCatalog {
-                previous: Box::new(previous.as_ref().clone()),
-            });
+        self.require_transaction_write()?;
+        if self.tx.is_none() {
+            if self.parent_tx.is_some() {
+                return Err(SqlError::Unsupported(
+                    "foreign-data catalog writes require a writable session transaction".into(),
+                ));
+            }
+            return save_foreign_catalog(self.db_mut()?, &catalog);
         }
-        save_foreign_catalog(self.db_mut()?, &catalog)
+        // Allocate an internal collection if needed. Its catalog record is
+        // written only by the enclosing SQL transaction.
+        self.db_mut()?.create_collection(FOREIGN_DATA_COLLECTION)?;
+        let record = foreign_catalog_record(&catalog)?;
+        self.tx
+            .as_mut()
+            .expect("active foreign catalog transaction")
+            .insert(FOREIGN_DATA_COLLECTION, record)?;
+        Ok(())
     }
 
     /// The handler a wrapper names: no BicDB function can return
@@ -496,7 +506,9 @@ impl SqlSession<'_> {
                 Some("Must be superuser to create a foreign-data wrapper."),
             ));
         }
-        let mut catalog = load_foreign_catalog(self.db_ref())?.as_ref().clone();
+        let mut catalog = load_foreign_catalog(self.db_ref(), self.read_tx())?
+            .as_ref()
+            .clone();
         if catalog.wrapper(&name).is_some() {
             return Err(SqlError::data_exception_public(
                 "42710",
@@ -529,7 +541,9 @@ impl SqlSession<'_> {
 
     fn alter_wrapper(&mut self, tokens: &mut Tokens) -> Result<SqlResult> {
         let name = tokens.identifier()?;
-        let mut catalog = load_foreign_catalog(self.db_ref())?.as_ref().clone();
+        let mut catalog = load_foreign_catalog(self.db_ref(), self.read_tx())?
+            .as_ref()
+            .clone();
         if tokens.eat_keywords(&["owner", "to"]) {
             let owner = tokens.role_spec(false)?;
             tokens.expect_end()?;
@@ -663,7 +677,9 @@ impl SqlSession<'_> {
 
     fn drop_wrappers(&mut self, tokens: &mut Tokens) -> Result<SqlResult> {
         let (if_exists, names, cascade) = Self::drop_target_list(tokens)?;
-        let mut catalog = load_foreign_catalog(self.db_ref())?.as_ref().clone();
+        let mut catalog = load_foreign_catalog(self.db_ref(), self.read_tx())?
+            .as_ref()
+            .clone();
         let mut dropped = Vec::new();
         for name in names {
             let Some(wrapper) = catalog.wrapper(&name) else {
@@ -765,7 +781,9 @@ impl SqlSession<'_> {
             Vec::new()
         };
         tokens.expect_end()?;
-        let mut catalog = load_foreign_catalog(self.db_ref())?.as_ref().clone();
+        let mut catalog = load_foreign_catalog(self.db_ref(), self.read_tx())?
+            .as_ref()
+            .clone();
         if catalog.server(&name).is_some() {
             if if_not_exists {
                 crate::statement_context::report_notice(
@@ -812,7 +830,9 @@ impl SqlSession<'_> {
 
     fn alter_server(&mut self, tokens: &mut Tokens) -> Result<SqlResult> {
         let name = tokens.identifier()?;
-        let mut catalog = load_foreign_catalog(self.db_ref())?.as_ref().clone();
+        let mut catalog = load_foreign_catalog(self.db_ref(), self.read_tx())?
+            .as_ref()
+            .clone();
         let current = self.current_role();
         if tokens.eat_keywords(&["owner", "to"]) {
             let owner = tokens.role_spec(false)?;
@@ -922,7 +942,9 @@ impl SqlSession<'_> {
 
     fn drop_servers(&mut self, tokens: &mut Tokens) -> Result<SqlResult> {
         let (if_exists, names, cascade) = Self::drop_target_list(tokens)?;
-        let mut catalog = load_foreign_catalog(self.db_ref())?.as_ref().clone();
+        let mut catalog = load_foreign_catalog(self.db_ref(), self.read_tx())?
+            .as_ref()
+            .clone();
         let current = self.current_role();
         let mut dropped = Vec::new();
         for name in names {
@@ -1023,7 +1045,9 @@ impl SqlSession<'_> {
         if let Some(role) = &role {
             self.require_role_exists(role)?;
         }
-        let mut catalog = load_foreign_catalog(self.db_ref())?.as_ref().clone();
+        let mut catalog = load_foreign_catalog(self.db_ref(), self.read_tx())?
+            .as_ref()
+            .clone();
         let Some(server) = catalog.server(&server_name).cloned() else {
             return Err(server_missing(&server_name));
         };
@@ -1077,7 +1101,9 @@ impl SqlSession<'_> {
         if let Some(role) = &role {
             self.require_role_exists(role)?;
         }
-        let mut catalog = load_foreign_catalog(self.db_ref())?.as_ref().clone();
+        let mut catalog = load_foreign_catalog(self.db_ref(), self.read_tx())?
+            .as_ref()
+            .clone();
         let Some(server) = catalog.server(&server_name).cloned() else {
             return Err(server_missing(&server_name));
         };
@@ -1123,7 +1149,9 @@ impl SqlSession<'_> {
                 return Err(SqlError::UndefinedRole { name: role.clone() });
             }
         }
-        let mut catalog = load_foreign_catalog(self.db_ref())?.as_ref().clone();
+        let mut catalog = load_foreign_catalog(self.db_ref(), self.read_tx())?
+            .as_ref()
+            .clone();
         let Some(server) = catalog.server(&server_name).cloned() else {
             if if_exists {
                 crate::statement_context::notice_skipping_missing("server", &server_name);
@@ -1175,7 +1203,7 @@ impl SqlSession<'_> {
             tokens.options(false)?;
         }
         tokens.expect_end()?;
-        let catalog = load_foreign_catalog(self.db_ref())?;
+        let catalog = load_foreign_catalog(self.db_ref(), self.read_tx())?;
         let Some(server) = catalog.server(&server_name) else {
             return Err(server_missing(&server_name));
         };
@@ -1298,7 +1326,9 @@ impl SqlSession<'_> {
             ));
         }
         let current = self.current_role();
-        let mut catalog = load_foreign_catalog(self.db_ref())?.as_ref().clone();
+        let mut catalog = load_foreign_catalog(self.db_ref(), self.read_tx())?
+            .as_ref()
+            .clone();
         for name in &names {
             let (acl, owner) = if wrapper {
                 let found = catalog.wrapper(name).ok_or_else(|| wrapper_missing(name))?;
@@ -1380,7 +1410,9 @@ impl SqlSession<'_> {
         };
         tokens.expect_end()?;
         let current = self.current_role();
-        let mut catalog = load_foreign_catalog(self.db_ref())?.as_ref().clone();
+        let mut catalog = load_foreign_catalog(self.db_ref(), self.read_tx())?
+            .as_ref()
+            .clone();
         if wrapper {
             let found = catalog
                 .wrapper(&name)

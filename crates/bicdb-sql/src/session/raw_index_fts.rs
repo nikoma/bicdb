@@ -51,6 +51,36 @@ mod query_clone_tests {
     }
 }
 
+pub(super) struct FullTextBuildContext {
+    catalog: Arc<crate::fts::authored::Catalog>,
+    search_path: Option<Arc<[String]>>,
+    default_config: String,
+}
+
+impl FullTextBuildContext {
+    pub(super) fn capture(session: &SqlSession<'_>) -> Result<Self> {
+        Ok(Self {
+            catalog: crate::fts::authored::Scope::capture(session.db_ref(), &session.session_gucs)?,
+            search_path: crate::search_path::active_path(),
+            default_config: crate::fts::active_default_text_search_config(),
+        })
+    }
+
+    pub(super) fn source_signature(&self, expression: &Expr) -> Result<String> {
+        use sha2::{Digest, Sha256};
+
+        // A durable checkpoint may outlive the connection or process.
+        // Compare catalog content rather than a process-local generation.
+        let binding = serde_json::to_vec(&(
+            crate::sql_text::sql_text(expression),
+            self.catalog.normalization_binding(),
+            self.search_path.as_deref(),
+            &self.default_config,
+        ))?;
+        Ok(format!("sql-fts-v1:{:x}", Sha256::digest(binding)))
+    }
+}
+
 impl<'db> SqlSession<'db> {
     pub(crate) fn execute_raw_create_memory_index(
         &mut self,
@@ -59,6 +89,9 @@ impl<'db> SqlSession<'db> {
         let Some(statement) = parse_raw_create_memory_index(sql)? else {
             return Ok(None);
         };
+        if let Some(schema) = load_schema(self.db_ref(), &statement.table)? {
+            crate::citext::reject_indexes(&schema)?;
+        }
         let model = statement.model.ok_or_else(|| {
             SqlError::InvalidSql("CREATE MEMORY INDEX requires WITH (model = '...')".to_string())
         })?;
@@ -88,6 +121,7 @@ impl<'db> SqlSession<'db> {
         let Some(statement) = parse_raw_create_memory_table(sql)? else {
             return Ok(None);
         };
+        crate::citext::guard_memory_table(self.db_ref(), &statement.table_sql)?;
         let model = self.default_memory_index_model()?;
         let result = self.execute_inner(&statement.table_sql)?;
         for field in statement.fields {
@@ -196,6 +230,7 @@ impl<'db> SqlSession<'db> {
         self.require_table_ownership(&table, "create an index on it")?;
         let mut schema = load_schema(self.db_ref(), &table)?
             .ok_or_else(|| SqlError::InvalidCollection(table.clone()))?;
+        crate::citext::reject_indexes(&schema)?;
         if field.eq_ignore_ascii_case("geometry")
             && schema.column(&field).is_some_and(|column| !column.hidden)
         {
@@ -232,6 +267,8 @@ impl<'db> SqlSession<'db> {
             metadata_only: false,
             predicate: None,
             partition_parent: None,
+            partition_only: false,
+            included_columns: Vec::new(),
         });
         self.save_session_schema(&schema)?;
         Ok(Some(SqlResult::command("CREATE INDEX")))
@@ -795,12 +832,38 @@ impl<'db> SqlSession<'db> {
         &mut self,
         sql: &str,
     ) -> Result<Option<SqlResult>> {
-        let Some(index) = parse_raw_create_index_on_only(sql)? else {
+        if let Some(rewritten) = create_index_without_only(sql) {
+            if !oracle::is_oracle_database(self.db_ref())? {
+                let bound = match crate::search_path::active_path() {
+                    Some(path) => {
+                        crate::search_path::bind_sql_text(self.db_ref(), &rewritten, &path)?
+                    }
+                    None => None,
+                };
+                let statements = parse_statements(bound.as_deref().unwrap_or(&rewritten))?;
+                if let [statement @ Statement::CreateIndex(index)] = statements.as_slice() {
+                    if index.concurrently {
+                        return Err(concurrent_index_creation_error(self.tx.is_some()));
+                    }
+                    let table = relation_name(&index.table_name)?;
+                    let partitioned = load_schema(self.db_ref(), &table)?
+                        .is_some_and(|schema| schema.partitioning.is_some());
+                    // ONLY affects the partitioned parent. Every other relation
+                    // must go through ordinary index binding and construction.
+                    if partitioned {
+                        return self.execute_partition_index_only(index).map(Some);
+                    }
+                    return self.execute_parsed_statement(statement).map(Some);
+                }
+            }
+        }
+        let Some(index) = parse_raw_create_index_on_only(sql, self.tx.is_some())? else {
             return Ok(None);
         };
         self.require_table_ownership(&index.table, "create an index on it")?;
         let mut schema = load_schema(self.db_ref(), &index.table)?
             .ok_or_else(|| SqlError::InvalidCollection(index.table.clone()))?;
+        crate::citext::reject_indexes(&schema)?;
         if schema
             .indexes
             .iter()
@@ -826,6 +889,8 @@ impl<'db> SqlSession<'db> {
             metadata_only: true,
             predicate: None,
             partition_parent: None,
+            partition_only: false,
+            included_columns: Vec::new(),
         });
         self.save_session_schema(&schema)?;
         Ok(Some(SqlResult::command("CREATE INDEX")))
@@ -836,6 +901,9 @@ impl<'db> SqlSession<'db> {
             self.sql_engine().require_query_exact_decimal_units(query)?;
         }
         self.ensure_read_only_query(query)?;
+        if crate::citext::reads_heap(self.db_ref(), query)? {
+            return self.sql_engine().execute_query(query);
+        }
         let _column_allowances = crate::column_privileges::AllowanceScope::enter();
         // Every relation of the FROM tree needs SELECT before any row is read,
         // whether or not the executor ends up scanning it.
@@ -2428,13 +2496,14 @@ impl<'db> SqlSession<'db> {
         )
     }
 
-    pub(crate) fn parallel_full_text_doc_blobs(
+    pub(super) fn parallel_full_text_doc_blobs(
         &self,
         table: &str,
         schema: &TableSchema,
         expression: &Expr,
         records: &[Record],
         workers: usize,
+        context: &FullTextBuildContext,
     ) -> Result<Vec<(String, Vec<u8>)>> {
         if records.is_empty() {
             return Ok(Vec::new());
@@ -2456,6 +2525,11 @@ impl<'db> SqlSession<'db> {
                 let security_context = security_context.clone();
                 let cancellation = cancellation.clone();
                 handles.push(scope.spawn(move || {
+                    let _authored =
+                        crate::fts::authored::Scope::install(Arc::clone(&context.catalog));
+                    let _path = crate::search_path::PathScope::enter(context.search_path.clone());
+                    let _default =
+                        crate::fts::TextSearchConfigScope::enter(&context.default_config);
                     let mut worker = match security_context {
                         Some(context) => SqlSession::new_shared_secure(db, context),
                         None => SqlSession::new_shared(db),

@@ -4059,6 +4059,8 @@ pub(crate) const PG_BUILTIN_PROC_ROWS: &[(i64, &str, i64, i64)] = &[
     (3721, "prsd_lextype", 2281, 1),
     (3725, "dsimple_init", 2281, 1),
     (3726, "dsimple_lexize", 2281, 4),
+    (3728, "dsynonym_init", 2281, 1),
+    (3729, "dsynonym_lexize", 2281, 4),
     (13232, "dsnowball_init", 2281, 1),
     (13233, "dsnowball_lexize", 2281, 4),
     (1000, "current_database", 25, 0),
@@ -4245,6 +4247,17 @@ fn pg_proc_rows_uncached(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> 
                 BOOTSTRAP_ROLE_NAME,
                 false,
             );
+            if matches!(oid, 3728 | 3729) {
+                let arguments = if oid == 3728 {
+                    "2281"
+                } else {
+                    "2281 2281 2281 2281"
+                };
+                row.insert("proargtypes".into(), SqlValue::String(arguments.into()));
+                row.insert("prolang".into(), SqlValue::Int(12));
+                row.insert("proisstrict".into(), SqlValue::Bool(true));
+                row.insert("provolatile".into(), SqlValue::String("i".into()));
+            }
             if oid == crate::pg_operators::DCBRT_OID {
                 row.insert("proargtypes".into(), SqlValue::String("701".into()));
                 row.insert("prolang".into(), SqlValue::Int(12));

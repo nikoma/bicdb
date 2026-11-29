@@ -72,6 +72,68 @@ fn text_search_dictionary_ownership_is_visible_and_rolls_back() {
 }
 
 #[test]
+fn synonym_dictionary_catalog_resolves_its_template_and_internal_hooks() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut sql = SqlSession::new(&mut db);
+    sql.execute("CREATE TEXT SEARCH DICTIONARY catalog_syn (TEMPLATE = pg_catalog.synonym, SYNONYMS = synonym_sample)")
+        .unwrap();
+
+    let rows = sql
+        .execute("SELECT dicttemplate FROM pg_catalog.pg_ts_dict WHERE dictname = 'catalog_syn'")
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![SqlValue::Int(3730)]]);
+
+    let rows = sql
+        .execute(
+            "SELECT oid, tmplnamespace, tmplinit::oid, tmpllexize::oid,
+                    tmplinit::text, tmpllexize::text
+             FROM pg_catalog.pg_ts_template WHERE tmplname = 'synonym'",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].iter().map(SqlValue::to_cell).collect::<Vec<_>>(),
+        [
+            "3730",
+            "11",
+            "3728",
+            "3729",
+            "dsynonym_init",
+            "dsynonym_lexize"
+        ],
+    );
+
+    let rows = sql
+        .execute(
+            "SELECT oid, pronamespace, prolang, pronargs, prorettype, proargtypes::text
+             FROM pg_catalog.pg_proc WHERE oid IN (3728, 3729) ORDER BY oid",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.iter().map(SqlValue::to_cell).collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+        [
+            ["3728", "11", "12", "1", "2281", "2281"],
+            ["3729", "11", "12", "4", "2281", "2281 2281 2281 2281"],
+        ],
+    );
+
+    let rows = sql
+        .execute(
+            "SELECT 'pg_catalog.dsynonym_init(internal)'::regprocedure::oid,
+                    'pg_catalog.dsynonym_lexize(internal,internal,internal,internal)'::regprocedure::oid",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![SqlValue::Int(3728), SqlValue::Int(3729)]]);
+}
+
+#[test]
 fn synonym_dictionary_preserves_prefixes_in_queries_and_survives_reopen() {
     let root = tempfile::tempdir().unwrap();
     let mut db = BicDb::open(root.path()).unwrap();

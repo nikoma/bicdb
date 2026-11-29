@@ -22,7 +22,7 @@ pub(crate) struct ActualServiceNativeJointReleaseEvidence {
     continuity: crate::db::NativeJointOpenContinuity,
     obligations: NativeJointReleaseObservedObligations,
     #[cfg(feature = "tls-replication")]
-    strict_frame_point_verified: bool,
+    strict_release_point_verified: bool,
 }
 fn require_original_dropped_binding(
     original: &crate::distribution_range_consensus::NativeJointCatalogueActivationReceipt,
@@ -106,8 +106,8 @@ impl ActualServiceNativeJointReleaseEvidence {
         Ok(())
     }
     #[cfg(feature = "tls-replication")]
-    pub(crate) fn strict_frame_point_verified(&self) -> bool {
-        self.strict_frame_point_verified
+    pub(crate) fn strict_release_point_verified(&self) -> bool {
+        self.strict_release_point_verified
     }
     pub(crate) fn committed(&self) -> &CommittedNativeJointDecisionObservation {
         &self.committed
@@ -261,7 +261,7 @@ impl ClusterDataNodeService {
         native: Arc<crate::db::NativeJointServingBridgeReceipt>,
         owner: NativeJointReleaseOwnerView<'_>,
         point: Option<Arc<crate::distribution_data::ActualNativeJointMetadataPoint>>,
-        outgoing_frame: bool,
+        require_strict_release_point: bool,
     ) -> Result<ActualServiceNativeJointReleaseEvidence> {
         #[cfg(feature = "tls-replication")]
         let closed = matches!(writer_domain, crate::db::NativeJointWriterDomain::Closed(_));
@@ -375,12 +375,12 @@ impl ClusterDataNodeService {
             .observe_joint_release_obligations(&scope)?;
         self.range_writes
             .require_native_joint_open_continuity(&activation, &continuity)?;
-        let strict_frame_point_verified = outgoing_frame
+        let strict_release_point_verified = require_strict_release_point
             && committed
                 .native_receipt()
                 .native_metadata_initialization_version()
                 == 1;
-        if strict_frame_point_verified {
+        if strict_release_point_verified {
             if native.local_node_id() != &self.node_id {
                 return Err(data_error(
                     "protected joint activation belongs to another actual service",
@@ -403,7 +403,7 @@ impl ClusterDataNodeService {
             continuity,
             obligations,
             #[cfg(feature = "tls-replication")]
-            strict_frame_point_verified,
+            strict_release_point_verified,
         })
     }
 }

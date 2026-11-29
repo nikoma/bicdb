@@ -94,7 +94,7 @@ use bicdb_core::{
 };
 use bicdb_sql::{
     copy_cluster_role_catalog, ensure_primary_key_indexes, ensure_unique_constraint_indexes,
-    format_pg_lsn, infer_parameter_types, infer_query_result_column_metadata,
+    format_pg_lsn, infer_query_result_column_metadata,
     infer_query_result_columns_for_describe_with_session, infer_query_result_types,
     is_role_membership_ddl, parse_database_ddl, parse_pg_canonical_special,
     parse_transaction_control_for_profile, pg_type_from_data_type, postgres_jsonb_text,
@@ -4853,7 +4853,8 @@ fn register_sql_prepared_statement(
                     Some(&temp_schema),
                 )?;
                 let bound = bound.as_deref().unwrap_or(&sql);
-                let inferred = infer_parameter_types(&db, bound)?;
+                let inferred =
+                    bicdb_sql::infer_parameter_types_with_oids(&db, bound, &param_type_oids)?;
                 param_type_oids = resolve_parameter_type_oids(
                     &db,
                     std::mem::take(&mut param_type_oids),

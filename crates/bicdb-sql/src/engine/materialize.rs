@@ -4075,7 +4075,15 @@ impl<'db> SqlEngine<'db> {
                     .and_then(|arg| self.infer_env_expr_type(arg, env))
                     .as_deref(),
             ),
-            "row_number" | "rank" | "dense_rank" | "ntile" => Some("int8".to_string()),
+            "row_number" | "rank" | "dense_rank" => Some("int8".to_string()),
+            "ntile" | "pg_catalog.ntile" if args.len() == 1 => Some(
+                if oracle::is_oracle_database(self.db_ref()).ok()? {
+                    "int8"
+                } else {
+                    "int4"
+                }
+                .to_string(),
+            ),
             "percent_rank" | "cume_dist" => Some("float8".to_string()),
             "min" | "max" => self.infer_env_expr_type(args.first()?, env),
             "bool_and"

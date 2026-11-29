@@ -2257,11 +2257,18 @@ fn projected_expr_pg_type_uncached(expr: &Expr, schema: Option<&TableSchema>) ->
         ) {
             return Some("interval".to_string());
         }
-        if matches!(
-            unqualified_name,
-            "row_number" | "rank" | "dense_rank" | "ntile"
-        ) {
+        if matches!(unqualified_name, "row_number" | "rank" | "dense_rank") {
             return Some("int8".to_string());
+        }
+        if unqualified_name == "ntile" && argument_nodes.len() == 1 {
+            return Some(
+                if oracle::simple_case::enabled() {
+                    "int8"
+                } else {
+                    "int4"
+                }
+                .into(),
+            );
         }
         if matches!(
             name.as_str(),

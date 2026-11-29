@@ -650,6 +650,7 @@ pub(crate) fn clear_open_transaction_state(server: &PgWireServer, state: &mut Co
     delegation::clear_delegation(server, state);
     state.in_transaction = false;
     state.implicit_simple_transaction = false;
+    state.implicit_extended_transaction = None;
     state.failed_transaction = false;
     state.tx_statements.clear();
     state.tx = None;
@@ -1434,6 +1435,21 @@ pub(crate) fn begin_buffered_transaction(
     server: &Arc<PgWireServer>,
     state: &mut ConnectionState,
 ) -> Result<SqlResult> {
+    begin_client_transaction(server, state, false)
+}
+
+pub(crate) fn begin_extended_transaction(
+    server: &Arc<PgWireServer>,
+    state: &mut ConnectionState,
+) -> Result<()> {
+    begin_client_transaction(server, state, true).map(|_| ())
+}
+
+fn begin_client_transaction(
+    server: &Arc<PgWireServer>,
+    state: &mut ConnectionState,
+    extended: bool,
+) -> Result<SqlResult> {
     if state.in_transaction {
         Err(PgWireError::Server(
             "nested transactions are not supported".to_string(),
@@ -1442,12 +1458,20 @@ pub(crate) fn begin_buffered_transaction(
         let isolation = state
             .session_state
             .default_transaction_isolation(&server.config.sql_profile)?;
-        let (mut tx, watermark) = {
+        let (mut tx, watermark, generations) = {
             let db = server.read_db()?;
             let watermark = *server.replica_read_watermark.lock().unwrap();
+            // Extended protocol execution requires the live native
+            // transaction and never replays a catalog-generations buffer.
+            let generations = if extended {
+                HashMap::new()
+            } else {
+                db.collection_generations()
+            };
             (
                 db.begin_transaction_after(state.last_commit_seq)?,
                 watermark,
+                generations,
             )
         };
         let fixed = matches!(isolation, "repeatable read" | "serializable");
@@ -1467,11 +1491,13 @@ pub(crate) fn begin_buffered_transaction(
         state.tx_fixed_snapshot = fixed;
         state.replica_tx_watermark = watermark;
         state.in_transaction = true;
+        state.implicit_extended_transaction =
+            extended.then_some(extended_transaction::Phase::Preparing);
         state.failed_transaction = false;
         state.tx_statements.clear();
         state.tx = Some(tx);
         state.tx_ddl_undo = SqlSessionDdlUndoLog::default();
-        state.tx_collection_generations = server.read_db()?.collection_generations();
+        state.tx_collection_generations = generations;
         state.tx_write_tables.clear();
         state.tx_shared_role_ddl.clear();
         state.committed_shared_role_ddl.clear();
@@ -1545,7 +1571,10 @@ pub(crate) fn execute_savepoint_command(
             if state.failed_transaction {
                 return Err(PgWireError::InFailedTransaction);
             }
-            if !state.in_transaction || state.implicit_simple_transaction {
+            if !state.in_transaction
+                || state.implicit_simple_transaction
+                || state.implicit_extended_transaction.is_some()
+            {
                 if server.config.sql_profile == bicdb_sql::oracle::ORACLE_PREVIEW_PROFILE {
                     // Oracle SAVEPOINT can establish an otherwise idle
                     // transaction; PostgreSQL retains its explicit-block rule.
@@ -1577,7 +1606,10 @@ pub(crate) fn execute_savepoint_command(
             Ok(SqlResult::command("SAVEPOINT"))
         }
         SavepointCommand::RollbackTo(name) => {
-            if !state.in_transaction || state.implicit_simple_transaction {
+            if !state.in_transaction
+                || state.implicit_simple_transaction
+                || state.implicit_extended_transaction.is_some()
+            {
                 if server.config.sql_profile == bicdb_sql::oracle::ORACLE_PREVIEW_PROFILE {
                     return Err(missing_transport_savepoint(server, state, name));
                 }
@@ -1631,7 +1663,10 @@ pub(crate) fn execute_savepoint_command(
             if state.failed_transaction {
                 return Err(PgWireError::InFailedTransaction);
             }
-            if !state.in_transaction || state.implicit_simple_transaction {
+            if !state.in_transaction
+                || state.implicit_simple_transaction
+                || state.implicit_extended_transaction.is_some()
+            {
                 if server.config.sql_profile == bicdb_sql::oracle::ORACLE_PREVIEW_PROFILE {
                     return Err(missing_transport_savepoint(server, state, name));
                 }
@@ -2343,7 +2378,9 @@ pub(crate) fn finish_copy_in(
 
 pub(crate) fn abort_copy_in(server: &Arc<PgWireServer>, state: &mut ConnectionState) -> Result<()> {
     if let Some(copy) = state.copy_in.take() {
-        if copy.owns_serializable_transaction || state.implicit_simple_transaction {
+        if state.implicit_extended_transaction.is_some() {
+            extended_transaction::abort(server, state)?;
+        } else if copy.owns_serializable_transaction || state.implicit_simple_transaction {
             rollback_open_transaction(server, state, None)?;
         } else if copy.started_guc_transaction {
             state.session_state.rollback_transaction();
@@ -3259,6 +3296,7 @@ pub(crate) fn parse_message(
     server: &Arc<PgWireServer>,
     state: &mut ConnectionState,
 ) -> Result<ParsedStatementMessage> {
+    extended_transaction::start_preparation(server, state)?;
     acquire_postgres_statement_snapshot(server, state, None, || {
         parse_payload_sql(payload).is_some_and(bicdb_sql::postgres_parse_requires_snapshot)
     })?;
@@ -3506,8 +3544,20 @@ pub(crate) fn bind_message(
 pub(crate) fn bind_message_for_connection(
     payload: &[u8],
     server: &Arc<PgWireServer>,
-    state: &ConnectionState,
+    state: &mut ConnectionState,
 ) -> Result<(String, Portal, bool, String)> {
+    extended_transaction::start_preparation(server, state)?;
+    let mut offset = 0;
+    read_cstr(payload, &mut offset)?;
+    let statement_name = read_cstr(payload, &mut offset)?;
+    let requires_snapshot = state
+        .prepared
+        .get(&statement_name)
+        .is_some_and(|statement| {
+            !statement.param_type_oids.is_empty()
+                || bicdb_sql::postgres_parse_requires_snapshot(&statement.sql)
+        });
+    acquire_postgres_statement_snapshot(server, state, None, || requires_snapshot)?;
     let _catalog_owner = connection_catalog_read_access(server, state)?;
     let xml_document = state
         .session_state
@@ -3516,8 +3566,6 @@ pub(crate) fn bind_message_for_connection(
         .is_some_and(|mode| mode == "document");
     let (portal_name, portal, has_parameters) =
         bind_message(payload, &state.prepared, server, xml_document)?;
-    let mut offset = portal_name.len() + 1;
-    let statement_name = read_cstr(payload, &mut offset)?;
     Ok((portal_name, portal, has_parameters, statement_name))
 }
 
@@ -3527,6 +3575,7 @@ pub(crate) fn describe_message(
     server: &Arc<PgWireServer>,
     state: &mut ConnectionState,
 ) -> Result<()> {
+    extended_transaction::start_preparation(server, state)?;
     let describe_explain = |sql: &str| {
         if bicdb_sql::oracle::is_oracle_profile(&server.config.sql_profile) {
             return Ok(None);
@@ -3668,7 +3717,7 @@ pub(crate) fn describe_message(
                 let portal = state
                     .portals
                     .get(&name)
-                    .ok_or_else(|| PgWireError::Protocol(format!("portal {name:?} not found")))?;
+                    .ok_or_else(|| undefined_portal(&name))?;
                 (
                     portal.sql.clone(),
                     portal.source_sql.clone(),
@@ -3767,6 +3816,7 @@ pub(crate) fn describe_message(
                 )?;
             } else {
                 let materialization_watermark = region_reads::snapshot_watermark(server, state);
+                extended_transaction::start_execution(server, state, &portal_sql)?;
                 let result = execute_server_sql_with_options(server, state, &portal_sql, true)?;
                 // This fallback can execute transaction control. Replace the
                 // old metadata identity before describing its result, including
@@ -3815,6 +3865,15 @@ pub(crate) fn portal_source_sql_from_execute_payload(
         .portals
         .get(&portal_name)
         .map(|portal| portal.source_sql.clone())
+}
+
+fn undefined_portal(name: &str) -> PgWireError {
+    SqlError::DataException {
+        sqlstate: "34000",
+        message: format!("portal \"{name}\" does not exist"),
+        data_type: None,
+    }
+    .into()
 }
 
 /// The bound SQL and result formats of the portal an Execute names.
@@ -3875,7 +3934,7 @@ pub(crate) fn execute_message(
         let portal = state
             .portals
             .get(&portal_name)
-            .ok_or_else(|| PgWireError::Protocol(format!("portal {portal_name:?} not found")))?;
+            .ok_or_else(|| undefined_portal(&portal_name))?;
         if portal.stream.is_some() {
             return execute_portal_stream_batch(server, state, &portal_name, max_rows);
         }
@@ -3885,7 +3944,7 @@ pub(crate) fn execute_message(
         let portal = state
             .portals
             .get(&portal_name)
-            .ok_or_else(|| PgWireError::Protocol(format!("portal {portal_name:?} not found")))?;
+            .ok_or_else(|| undefined_portal(&portal_name))?;
         (
             portal.sql.clone(),
             portal.result_formats.clone(),
@@ -3912,7 +3971,10 @@ pub(crate) fn execute_message(
     let materialization_watermark = region_reads::snapshot_watermark(server, state);
     let result = match registration {
         Some(result) => result,
-        None => execute_server_sql_with_options(server, state, &sql, !streaming_fetch)?,
+        None => {
+            extended_transaction::start_execution(server, state, &sql)?;
+            execute_server_sql_with_options(server, state, &sql, !streaming_fetch)?
+        }
     };
     // A rewritten mutation without RETURNING is a multi-query portal, not
     // a fetchable SELECT. Native PostgreSQL completes all its rule actions
@@ -3938,9 +4000,10 @@ pub(crate) fn execute_message(
         let registered_memory = stream.memory_estimate();
         server.register_cursor_memory(registered_memory);
         {
-            let portal = state.portals.get_mut(&portal_name).ok_or_else(|| {
-                PgWireError::Protocol(format!("portal {portal_name:?} not found"))
-            })?;
+            let portal = state
+                .portals
+                .get_mut(&portal_name)
+                .ok_or_else(|| undefined_portal(&portal_name))?;
             portal.replica_watermark = materialization_watermark;
             portal.stream = Some(stream);
             portal.registered_stream_memory = registered_memory;
@@ -3979,7 +4042,7 @@ pub(crate) fn execute_portal_stream_batch(
     let portal = state
         .portals
         .get_mut(portal_name)
-        .ok_or_else(|| PgWireError::Protocol(format!("portal {portal_name:?} not found")))?;
+        .ok_or_else(|| undefined_portal(&portal_name))?;
     let stream = portal
         .stream
         .as_mut()

@@ -1371,6 +1371,88 @@ pub(crate) fn window_keys_are_peers(left: &[SqlValue], right: &[SqlValue]) -> bo
             .all(|(left, right)| values_not_distinct(left, right))
 }
 
+pub(crate) fn validate_postgres_ntile(
+    db: &BicDb,
+    name: &str,
+    function: &Function,
+    args: &[Expr],
+    types: &[Option<String>],
+) -> Result<()> {
+    if let ([arg], [arg_type]) = (args, types) {
+        if crate::planner::is_unknown_literal(arg) {
+            // Unknown literals are coerced during binding, even with an empty
+            // partition. The bucket positivity check belongs to evaluation.
+            if let SqlValue::String(value) = eval_constant_expr(arg)? {
+                pg_integer_input(&value, "int4")?;
+            }
+        } else if let Some(kind) = arg_type.as_deref() {
+            if !ntile_accepts_argument(db, kind)? {
+                return Err(postgres_ntile_undefined(name, types));
+            }
+        }
+        if function.over.is_none() {
+            return Err(SqlError::data_exception_public(
+                "42809",
+                format!("window function {name} requires an OVER clause"),
+                None,
+            ));
+        }
+        return Ok(());
+    }
+    Err(postgres_ntile_undefined(name, types))
+}
+
+fn ntile_accepts_argument(db: &BicDb, kind: &str) -> Result<bool> {
+    if let Some(canonical) = canonical_scalar_pg_type_name(kind) {
+        return Ok(matches!(canonical, "int2" | "int4"));
+    }
+    if kind == "unknown" {
+        return Ok(true);
+    }
+    let mut user_type = load_user_type_column_by_name(db, kind)?;
+    while let Some(UserTypeColumnSchema {
+        array: false,
+        kind:
+            UserTypeKind::Domain {
+                base_type,
+                base_user_type,
+                ..
+            },
+        ..
+    }) = user_type
+    {
+        user_type = match base_user_type {
+            Some(nested) => Some(*nested),
+            None => {
+                return Ok(matches!(
+                    canonical_scalar_pg_type_name(&base_type),
+                    Some("int2" | "int4")
+                ))
+            }
+        };
+    }
+    Ok(false)
+}
+
+pub(crate) fn postgres_ntile_undefined(name: &str, types: &[Option<String>]) -> SqlError {
+    let types = types
+        .iter()
+        .map(|kind| {
+            let kind = kind.as_deref().unwrap_or("unknown");
+            pg_type_oid_by_name(kind)
+                .and_then(|oid| pg_format_type(oid, -1))
+                .unwrap_or_else(|| kind.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    SqlError::coded(
+        "42883",
+        format!("function {name}({types}) does not exist"),
+        None,
+        Some("No function matches the given name and argument types. You might need to add explicit type casts.".into()),
+    )
+}
+
 pub(crate) fn window_ntile(position: usize, row_count: usize, buckets: usize) -> usize {
     let small_bucket_size = row_count / buckets;
     let large_bucket_count = row_count % buckets;

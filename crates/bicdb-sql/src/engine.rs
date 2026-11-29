@@ -144,6 +144,16 @@ pub fn parse_postgres_conflict_inference(sql: &str) -> Result<Option<Vec<Stateme
 /// context. Entries remain `None` only when PostgreSQL's unknown-input rules
 /// have no stronger context; the wire layer then applies the protocol default.
 pub fn infer_parameter_types(db: &BicDb, sql: &str) -> Result<Vec<Option<String>>> {
+    infer_parameter_types_with_oids(db, sql, &[])
+}
+
+/// Infer unresolved parameters while retaining declared wire types for
+/// functions whose argument signatures are checked during Parse.
+pub fn infer_parameter_types_with_oids(
+    db: &BicDb,
+    sql: &str,
+    supplied_oids: &[i32],
+) -> Result<Vec<Option<String>>> {
     let _schemas = SqlSchemaCacheScope::new();
     if oracle::collections::declaration(db, sql)?.is_some() {
         return Ok(Vec::new());
@@ -151,8 +161,14 @@ pub fn infer_parameter_types(db: &BicDb, sql: &str) -> Result<Vec<Option<String>
     let statements = parse_inference_statements(db, sql)?;
     let engine = SqlEngine::new(db);
     let mut resolver = ParameterTypeResolver::new(&engine);
+    resolver
+        .supplied_parameter_oids
+        .extend_from_slice(supplied_oids);
     for statement in &statements {
         resolver.statement(statement);
+    }
+    if let Some(error) = resolver.signature_error {
+        return Err(error);
     }
     // The resolver only types the shapes it understands; the parameter count
     // must still cover every placeholder or Bind would reject the statement.
@@ -354,14 +370,15 @@ pub(crate) fn validate_comparison_signatures(
         ComparisonStatement::Update(update) => resolver.update(update),
         ComparisonStatement::Delete(delete) => resolver.delete(delete),
     }
-    resolver.comparison_error.map_or(Ok(()), Err)
+    resolver.signature_error.map_or(Ok(()), Err)
 }
 
 struct ParameterTypeResolver<'engine, 'db> {
     engine: &'engine SqlEngine<'db>,
     types: Vec<Option<String>>,
+    supplied_parameter_oids: Vec<i32>,
     ctes: BTreeMap<String, Vec<(String, Option<String>)>>,
-    comparison_error: Option<SqlError>,
+    signature_error: Option<SqlError>,
     check_comparisons: bool,
     inline_routine_scope: Option<RelationColumns>,
     query_depth: usize,
@@ -372,8 +389,9 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
         Self {
             engine,
             types: Vec::new(),
+            supplied_parameter_oids: Vec::new(),
             ctes: BTreeMap::new(),
-            comparison_error: None,
+            signature_error: None,
             check_comparisons: false,
             inline_routine_scope: None,
             query_depth: 0,
@@ -388,7 +406,7 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
         env: &[RelationColumns],
     ) {
         if !self.check_comparisons
-            || self.comparison_error.is_some()
+            || self.signature_error.is_some()
             || !matches!(
                 op,
                 BinaryOperator::Eq
@@ -405,7 +423,7 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
         }
         let left = self.expr_type(left, env);
         let right = self.expr_type(right, env);
-        self.comparison_error = if self.inline_routine_scope.is_some() {
+        self.signature_error = if self.inline_routine_scope.is_some() {
             inline_routine::validate_catalog_comparison(self.engine, left, op, right).err()
         } else {
             reject_comparison_for_db(self.engine.db_ref(), left.as_deref(), op, right.as_deref())
@@ -1310,10 +1328,10 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
                     .as_deref()
                     .and_then(|pg_type| pg_type.strip_suffix("[]"));
                 if self.check_comparisons
-                    && self.comparison_error.is_none()
+                    && self.signature_error.is_none()
                     && !crate::planner::is_unknown_literal(left)
                 {
-                    self.comparison_error = reject_comparison_for_db(
+                    self.signature_error = reject_comparison_for_db(
                         self.engine.db_ref(),
                         left_type.as_deref(),
                         compare_op,
@@ -1345,7 +1363,7 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
             }
             Expr::InSubquery { expr, subquery, .. } => {
                 if self.check_comparisons
-                    && self.comparison_error.is_none()
+                    && self.signature_error.is_none()
                     && !crate::planner::is_unknown_literal(expr)
                 {
                     let left = self.expr_type(expr, env);
@@ -1354,7 +1372,7 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
                         .query_output_columns(subquery)
                         .and_then(|columns| columns.into_iter().next())
                         .and_then(|(_, kind)| kind);
-                    self.comparison_error = reject_comparison_for_db(
+                    self.signature_error = reject_comparison_for_db(
                         self.engine.db_ref(),
                         left.as_deref(),
                         &BinaryOperator::Eq,
@@ -1384,6 +1402,41 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
             .ok()
             .or_else(|| expected.map(str::to_string));
         let bare_name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+        if bare_name == "ntile" {
+            match oracle::is_oracle_database(self.engine.db_ref()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if self.signature_error.is_none() {
+                        self.signature_error = (|| {
+                            let mut types = arg_types;
+                            for (arg, kind) in args.iter().zip(&mut types) {
+                                if let Some(declared) = self.declared_parameter_type(arg)? {
+                                    *kind = Some(declared);
+                                }
+                            }
+                            validate_postgres_ntile(
+                                self.engine.db_ref(),
+                                &name,
+                                function,
+                                &args,
+                                &types,
+                            )
+                        })()
+                        .err();
+                    }
+                    for arg in &args {
+                        self.expr(arg, env, Some("int4"));
+                    }
+                    return;
+                }
+                Err(error) => {
+                    if self.signature_error.is_none() {
+                        self.signature_error = Some(error);
+                    }
+                    return;
+                }
+            }
+        }
         if self.polymorphic_array_function(bare_name, &args, env, expected) {
             return;
         }
@@ -1471,6 +1524,26 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
         for arg in args {
             self.expr(&arg, env, argument_type);
         }
+    }
+
+    fn declared_parameter_type(&self, expr: &Expr) -> Result<Option<String>> {
+        let Some(oid) = placeholder_index(unwrap_nested_expr(expr))
+            .and_then(|index| index.checked_sub(1))
+            .and_then(|index| self.supplied_parameter_oids.get(index))
+            .copied()
+            .filter(|&oid| oid != 0)
+        else {
+            return Ok(None);
+        };
+        if let Some(spec) = pg_type_spec_by_oid(oid) {
+            return Ok(Some(spec.name.to_string()));
+        }
+        Ok(
+            load_user_type_by_oid(self.engine.db_ref(), i64::from(oid))?.map(|kind| {
+                kind.column_type(kind.array_oid == i64::from(oid))
+                    .formatted_name()
+            }),
+        )
     }
 
     fn polymorphic_array_function(

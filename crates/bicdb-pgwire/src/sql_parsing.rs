@@ -3406,12 +3406,12 @@ fn parse_message_inner(
         block.parameter_types().to_vec()
     } else if let Some(copy) = parse_copy_statement(typed_sql)? {
         if let Some(query) = copy.query {
-            infer_parameter_types(db, &query)?
+            bicdb_sql::infer_parameter_types_with_oids(db, &query, &param_type_oids)?
         } else {
             Vec::new()
         }
     } else {
-        infer_parameter_types(db, typed_sql)?
+        bicdb_sql::infer_parameter_types_with_oids(db, typed_sql, &param_type_oids)?
     };
     param_type_oids = resolve_parameter_type_oids(db, param_type_oids, inferred)?;
     let catalog_entry = (!name.is_empty()

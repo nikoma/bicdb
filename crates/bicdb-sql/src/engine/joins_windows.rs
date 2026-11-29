@@ -2863,6 +2863,18 @@ impl<'db> SqlEngine<'db> {
                 .unwrap_or(Ordering::Equal)
         });
 
+        let name = object_name(&function.name)?.to_ascii_lowercase();
+        let postgres_ntile = matches!(name.as_str(), "ntile" | "pg_catalog.ntile")
+            && !oracle::is_oracle_database(self.db_ref())?;
+        let bucket_arg = if postgres_ntile {
+            let args = function_args(function);
+            let [arg] = args.as_slice() else {
+                return Err(postgres_ntile_undefined(&name, &vec![None; args.len()]));
+            };
+            Some(arg.clone())
+        } else {
+            None
+        };
         let mut result = vec![SqlValue::Null; rows.len()];
         let mut start = 0;
         while start < indices.len() {
@@ -2875,19 +2887,82 @@ impl<'db> SqlEngine<'db> {
             {
                 end += 1;
             }
-            self.evaluate_row_window_partition(
-                function,
-                &spec,
-                rows,
-                columns,
-                &context,
-                &indices[start..end],
-                &order_keys,
-                &mut result,
-            )?;
+            let partition = &indices[start..end];
+            if let Some(arg) = &bucket_arg {
+                self.evaluate_postgres_ntile_partition(
+                    &name,
+                    arg,
+                    rows,
+                    &context,
+                    partition,
+                    &mut result,
+                )?;
+            } else {
+                self.evaluate_row_window_partition(
+                    function,
+                    &spec,
+                    rows,
+                    columns,
+                    &context,
+                    partition,
+                    &order_keys,
+                    &mut result,
+                )?;
+            }
             start = end;
         }
         Ok((result, indices))
+    }
+
+    fn evaluate_postgres_ntile_partition(
+        &self,
+        name: &str,
+        arg: &Expr,
+        rows: &[SlotRow],
+        context: &BoundRowContext,
+        partition: &[usize],
+        result: &mut [SqlValue],
+    ) -> Result<()> {
+        let mut buckets = None;
+        for (position, &index) in partition.iter().enumerate() {
+            if position % 1024 == 0 {
+                self.check_cancellation()?;
+            }
+            let (start, count) = match buckets {
+                Some(initialized) => initialized,
+                None => {
+                    let count = match self.eval_slot_row_value(&rows[index], context, arg)? {
+                        SqlValue::Null => continue,
+                        SqlValue::Int(value) => i32::try_from(value).map_err(|_| {
+                            SqlError::numeric_value_out_of_range("integer out of range")
+                        })?,
+                        SqlValue::String(value) if crate::planner::is_unknown_literal(arg) => {
+                            pg_integer_input(&value, "int4")? as i32
+                        }
+                        _ => {
+                            let kind =
+                                self.infer_slot_row_expr_type(context.row_lookup.columns(), arg);
+                            return Err(postgres_ntile_undefined(name, &[kind]));
+                        }
+                    };
+                    if count <= 0 {
+                        return Err(SqlError::data_exception_public(
+                            "22014",
+                            "argument of ntile must be greater than zero",
+                            None,
+                        ));
+                    }
+                    // PostgreSQL starts at bucket 1 on the first non-NULL
+                    // row. Bucket sizes still use the entire partition.
+                    let initialized = (position, count as usize);
+                    buckets = Some(initialized);
+                    initialized
+                }
+            };
+            result[index] =
+                SqlValue::Int(window_ntile(position - start, partition.len(), count) as i64);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

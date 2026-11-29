@@ -20,6 +20,10 @@ pub(crate) struct StatsObject {
     pub(crate) schema: String,
     /// Physical relation name.
     pub(crate) table: String,
+    /// A durably reserved row-type identity protects new column-only objects
+    /// from following a different relation that reuses the same spelling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relation_row_type_oid: Option<i64>,
     pub(crate) columns: Vec<String>,
     pub(crate) expressions: Vec<String>,
     /// 'd' ndistinct, 'f' dependencies, 'm' mcv, 'e' expressions.
@@ -42,10 +46,55 @@ pub(crate) fn list_stats(db: &BicDb) -> Result<Vec<StatsObject>> {
         .into_iter()
         .map(|record| serde_json::from_value(record.metadata).map_err(SqlError::from))
         .collect::<Result<Vec<StatsObject>>>()?;
-    // Statistics go with their table.
-    objects.retain(|object| relation_exists(db, &object.table));
+    let mut relations = BTreeMap::new();
+    if objects
+        .iter()
+        .any(|object| object.relation_row_type_oid.is_some())
+    {
+        for schema in list_schemas(db)? {
+            if let Some(oid) = schema.row_type_oid {
+                // A missing or ambiguous identity never follows another
+                // relation. Normally the allocator makes the OID unique.
+                relations
+                    .entry(oid)
+                    .and_modify(|name| *name = None)
+                    .or_insert(Some(schema.name));
+            }
+        }
+    }
+    objects.retain_mut(|object| {
+        if let Some(oid) = object.relation_row_type_oid {
+            let Some(Some(name)) = relations.get(&oid) else {
+                return false;
+            };
+            // An actual rename preserves the reserved identity. Use the
+            // current physical name for catalog rows and definition display.
+            object.table.clone_from(name);
+        }
+        relation_exists(db, &object.table)
+    });
     objects.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(objects)
+}
+
+fn reserved_table_identity(db: &BicDb, schema: &TableSchema) -> Result<Option<i64>> {
+    let Some(oid) = schema.row_type_oid else {
+        return Ok(None);
+    };
+    // Renaming / altering an old relation can persist its historical name
+    // hash. Only a real reservation proves DROP cannot reassign its identity.
+    match db.get(USER_TYPE_OID_COLLECTION, &format!("oid:{oid}")) {
+        Ok(Some(record)) => {
+            let reservation: UserTypeOidReservation =
+                serde_json::from_value(record.metadata.clone())?;
+            Ok(
+                (reservation.oid == oid && reservation.version == USER_TYPE_OID_ALLOCATOR_VERSION)
+                    .then_some(oid),
+            )
+        }
+        Ok(None) | Err(BicDbError::CollectionNotFound(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn save(db: &mut BicDb, object: &StatsObject) -> Result<()> {
@@ -233,9 +282,14 @@ fn undefined_object(name: &str) -> SqlError {
 impl SqlSession<'_> {
     fn record_stats_undo(&mut self, schema: &str, name: &str) -> Result<()> {
         if self.tx.is_some() {
-            let previous = list_stats(self.db_ref())?
-                .into_iter()
-                .find(|object| object.schema == schema && object.name == name);
+            // A dropped relation hides its old statistics while a replacement
+            // may take the same statistics key. Rollback must keep the old
+            // raw row so a restored table gets its original object back.
+            let previous = match self.db_ref().get(STATS_COLLECTION, &key(schema, name)) {
+                Ok(Some(record)) => Some(serde_json::from_value(record.metadata.clone())?),
+                Ok(None) | Err(BicDbError::CollectionNotFound(_)) => None,
+                Err(error) => return Err(error.into()),
+            };
             self.ddl_undo
                 .push(crate::session::DdlUndo::RestoreStatistics {
                     schema: schema.to_string(),
@@ -455,10 +509,16 @@ impl SqlSession<'_> {
                 None,
             ));
         }
+        let relation_row_type_oid = if expressions.is_empty() {
+            reserved_table_identity(self.db_ref(), &schema)?
+        } else {
+            None
+        };
         let object = StatsObject {
             name,
             schema: stats_schema,
             table,
+            relation_row_type_oid,
             columns,
             expressions,
             kinds,

@@ -38,6 +38,62 @@ fn with_session(test: impl FnOnce(&mut SqlSession<'_>)) {
 }
 
 #[test]
+fn column_statistics_do_not_follow_a_reused_table_name() {
+    with_session(|session| {
+        let select = "SELECT stxrelid FROM pg_statistic_ext WHERE stxname = 'ab1_a_b_stats'";
+        session
+            .execute("CREATE TABLE ab1 (a integer, b integer)")
+            .unwrap();
+        session
+            .execute("CREATE STATISTICS ab1_a_b_stats ON a, b FROM ab1")
+            .unwrap();
+        let original = rows(session, select);
+        assert_eq!(original.len(), 1);
+
+        session
+            .execute("CREATE VIEW keep_ab1 AS SELECT a FROM ab1")
+            .unwrap();
+        assert!(session.execute("DROP TABLE ab1").is_err());
+        assert_eq!(rows(session, select), original);
+        session.execute("DROP VIEW keep_ab1").unwrap();
+
+        session.execute("BEGIN").unwrap();
+        session.execute("SAVEPOINT old_table").unwrap();
+        session.execute("DROP TABLE ab1").unwrap();
+        session
+            .execute("CREATE TABLE ab1 (a integer, b integer)")
+            .unwrap();
+        assert!(rows(session, select).is_empty());
+        session
+            .execute("CREATE STATISTICS ab1_a_b_stats ON a, b FROM ab1")
+            .unwrap();
+        let replacement = rows(session, select);
+        assert_eq!(replacement.len(), 1);
+        assert_ne!(replacement, original);
+        session.execute("ROLLBACK TO SAVEPOINT old_table").unwrap();
+        assert_eq!(rows(session, select), original);
+        session.execute("COMMIT").unwrap();
+
+        session
+            .execute("ALTER TABLE ab1 RENAME TO old_ab1")
+            .unwrap();
+        assert_eq!(rows(session, select), original);
+        session.execute("DROP TABLE old_ab1").unwrap();
+        session
+            .execute("CREATE TABLE ab1 (a integer, b integer)")
+            .unwrap();
+        assert!(rows(session, select).is_empty());
+
+        // The original PostgreSQL 18.4 regression reuses this statistics name
+        // after dropping and recreating the table.
+        session
+            .execute("CREATE STATISTICS ab1_a_b_stats ON a, b FROM ab1")
+            .unwrap();
+        assert_eq!(rows(session, select).len(), 1);
+    });
+}
+
+#[test]
 fn extended_statistics_deparse_the_exact_catalog_oid() {
     with_session(|session| {
         session

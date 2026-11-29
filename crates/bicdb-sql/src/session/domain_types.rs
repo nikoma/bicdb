@@ -30,7 +30,7 @@ impl DependentView {
     }
 }
 
-fn validate_index_columns(index: &CreateIndex, columns: &[ColumnSchema]) -> Result<()> {
+pub(super) fn validate_index_columns(index: &CreateIndex, columns: &[ColumnSchema]) -> Result<()> {
     let check = |ident: &Ident| {
         let name = ident_value(ident);
         if columns
@@ -78,6 +78,39 @@ fn validate_index_columns(index: &CreateIndex, columns: &[ColumnSchema]) -> Resu
         }
     }
     index.include.iter().try_for_each(check)
+}
+
+/// Bind the PostgreSQL operator class and preserve the ordinary CREATE INDEX
+/// diagnostics for a named class with the wrong access method or input type.
+pub(super) fn bind_index_operator_class(
+    db: &BicDb,
+    access_method: &str,
+    pg_type: &str,
+    name: Option<&str>,
+) -> Result<&'static PgOpclassSpec> {
+    if let Some(name) = name {
+        if let Some(class) = pg_opclass_named_for_type(db, access_method, pg_type, name)? {
+            return Ok(class);
+        }
+        let bare_name = name.rsplit('.').next().unwrap_or(name);
+        if pg_opclass_specs().iter().any(|spec| {
+            spec.method_oid == access_method_oid(access_method) && spec.name == bare_name
+        }) {
+            return Err(SqlError::data_exception(
+                "42804",
+                format!("operator class \"{name}\" does not accept data type {pg_type}"),
+                Some(pg_type.to_string()),
+            ));
+        }
+        return Err(SqlError::undefined_object(format!(
+            "operator class \"{name}\" does not exist for access method \"{access_method}\""
+        )));
+    }
+    pg_default_opclass_for_type(db, access_method, pg_type)?.ok_or_else(|| {
+        SqlError::undefined_object(format!(
+            "data type {pg_type} has no default operator class for access method \"{access_method}\""
+        ))
+    })
 }
 
 impl<'db> SqlSession<'db> {
@@ -458,7 +491,23 @@ impl<'db> SqlSession<'db> {
             .unwrap_or(requested);
         require_user_relation_name(&view)?;
         self.require_schema_create_privilege(&relation_schema_name(&create_view.name))?;
-        if load_schema(self.db_ref(), &view)?.is_some()
+        let occupied_other_kind = !oracle::is_oracle_database(self.db_ref())?
+            && load_view(self.db_ref(), &view)?.is_none()
+            && relation_namespace_occupied(
+                self.db_ref(),
+                &relation_schema_name(&create_view.name),
+                &view,
+            )?;
+        if occupied_other_kind && create_view.if_not_exists {
+            crate::statement_context::relation_exists_skipping(&view);
+            return Ok(SqlResult::command(if create_view.materialized {
+                "CREATE MATERIALIZED VIEW"
+            } else {
+                "CREATE VIEW"
+            }));
+        }
+        if occupied_other_kind
+            || load_schema(self.db_ref(), &view)?.is_some()
             || load_sequence(self.db_ref(), &view)?.is_some()
             || user_collection_names(self.db_ref())
                 .iter()
@@ -726,6 +775,22 @@ impl<'db> SqlSession<'db> {
         };
         self.require_schema_create_privilege(&relation_schema_name(name))?;
         let sequence_name = relation_name(name)?;
+        if !oracle::is_oracle_database(self.db_ref())?
+            && relation_namespace_occupied(
+                self.db_ref(),
+                &relation_schema_name(name),
+                &sequence_name,
+            )?
+        {
+            if if_not_exists {
+                crate::statement_context::relation_exists_skipping(&sequence_name);
+                return Ok(SqlResult::command("CREATE SEQUENCE"));
+            }
+            return Err(SqlError::InvalidSql(format!(
+                "relation \"{}\" already exists",
+                catalog_display_name(&sequence_name)
+            )));
+        }
         let mut sequence =
             sequence_from_options(sequence_name, &sequence_data_type, sequence_options)?;
         if if_not_exists && load_sequence(self.db_ref(), &sequence.name)?.is_some() {
@@ -858,6 +923,7 @@ impl<'db> SqlSession<'db> {
         cascade: bool,
         purge: bool,
     ) -> Result<bool> {
+        self.db_ref().require_no_concurrent_sql_index_owner(table)?;
         let partitions = list_schemas(self.db_ref())?
             .into_iter()
             .filter(|schema| {
@@ -925,13 +991,12 @@ impl<'db> SqlSession<'db> {
                     .iter()
                     .map(relation_name)
                     .collect::<Result<Vec<_>>>()?;
-                for name in names {
-                    let table = relation_name(name)?;
-                    // DROP TABLE destroys a relation outright and had no
-                    // ownership check: any authenticated role could delete
-                    // any tenant's table.
-                    self.require_table_ownership(&table, "drop it")?;
-                    if !self.drop_table_and_partitions(&table, &dropping, cascade, purge)? {
+                for table in &dropping {
+                    self.require_table_ownership(table, "drop it")?;
+                    self.db_ref().require_no_concurrent_sql_index_owner(table)?;
+                }
+                for table in &dropping {
+                    if !self.drop_table_and_partitions(table, &dropping, cascade, purge)? {
                         if !if_exists {
                             return Err(SqlError::RaisedException {
                                 sqlstate: "42P01".to_string(),
@@ -1989,6 +2054,10 @@ impl<'db> SqlSession<'db> {
                 return Ok(SqlResult::command("ALTER TABLE"));
             }
         }
+        let target = relation_name(&alter_table.name)?;
+        self.require_table_ownership(&target, "ALTER TABLE")?;
+        self.db_ref()
+            .require_no_concurrent_sql_index_owner(&target)?;
         if let Some(result) = self.execute_inherited_alter_table(alter_table)? {
             return Ok(result);
         }
@@ -2010,14 +2079,7 @@ impl<'db> SqlSession<'db> {
                 return Ok(SqlResult::command("ALTER TABLE"));
             }
         }
-        // CR-3: ALTER TABLE reaches DISABLE ROW LEVEL SECURITY and OWNER TO,
-        // so an ungated path let any user switch off a table's RLS or take it
-        // over outright.
-        {
-            let target = relation_name(&alter_table.name)?;
-            self.require_table_ownership(&target, "ALTER TABLE")?;
-        }
-        let mut table = relation_name(&alter_table.name)?;
+        let mut table = target;
         let mut schema = load_schema(self.db_ref(), &table)?
             .ok_or_else(|| SqlError::InvalidCollection(table.clone()))?;
         Self::reject_typed_table_change(&schema, &alter_table.operations)?;
@@ -3987,6 +4049,14 @@ impl<'db> SqlSession<'db> {
                     .transpose()?
                     .unwrap_or_else(|| format!("idx_{}_{}", table, view.indexes.len() + 1));
 
+                let namespace = relation_catalog_namespace(self.db_ref(), &view.name)?;
+                if self.require_index_target_namespace(
+                    &namespace,
+                    &index_name,
+                    create_index.if_not_exists,
+                )? {
+                    return Ok(SqlResult::command("CREATE INDEX"));
+                }
                 if !self
                     .db_ref()
                     .index_definitions()
@@ -4098,6 +4168,13 @@ impl<'db> SqlSession<'db> {
                 },
                 Ok,
             )?;
+        if self.require_index_target_namespace(
+            &schema.schema_name,
+            &index_name,
+            create_index.if_not_exists,
+        )? {
+            return Ok(SqlResult::command("CREATE INDEX"));
+        }
         if !self
             .db_ref()
             .index_definitions()
@@ -4271,45 +4348,14 @@ impl<'db> SqlSession<'db> {
             let Some(pg_type) = projected_expr_pg_type(&column.column.expr, Some(&schema)) else {
                 continue;
             };
-            if let Some(operator_class) = column.operator_class.as_ref() {
-                let operator_class = operator_class.to_string();
-                if pg_opclass_named_for_type(
-                    self.db_ref(),
-                    &access_method,
-                    &pg_type,
-                    &operator_class,
-                )?
-                .is_none()
-                {
-                    let bare_name = operator_class.rsplit('.').next().unwrap_or(&operator_class);
-                    let exists = pg_opclass_specs().iter().any(|spec| {
-                        spec.method_oid == access_method_oid(&access_method)
-                            && spec.name == bare_name
-                    });
-                    if exists {
-                        return Err(SqlError::data_exception(
-                            "42804",
-                            format!(
-                                "operator class \"{operator_class}\" does not accept data type {pg_type}"
-                            ),
-                            Some(pg_type),
-                        ));
-                    }
-                    return Err(SqlError::undefined_object(format!(
-                        "operator class \"{operator_class}\" does not exist for access method \"{access_method}\""
-                    )));
-                }
-                selected_operator_classes.push(operator_class);
-            } else {
-                let Some(default) =
-                    pg_default_opclass_for_type(self.db_ref(), &access_method, &pg_type)?
-                else {
-                    return Err(SqlError::undefined_object(format!(
-                        "data type {pg_type} has no default operator class for access method \"{access_method}\""
-                    )));
-                };
-                selected_operator_classes.push(default.name.to_string());
-            }
+            let spelling = column.operator_class.as_ref().map(ToString::to_string);
+            let class = bind_index_operator_class(
+                self.db_ref(),
+                &access_method,
+                &pg_type,
+                spelling.as_deref(),
+            )?;
+            selected_operator_classes.push(spelling.unwrap_or_else(|| class.name.to_string()));
         }
         if let Some(pg_type) = create_index.columns.iter().find_map(|column| {
             type_without_comparison_operators(

@@ -454,7 +454,7 @@ impl<'db> SqlEngine<'db> {
         } else {
             relation_schemas(self.db_ref())?
         };
-        let catalog_indexes = catalog_indexes(&schemas, self.db_ref());
+        let catalog_indexes = postgres_catalog_indexes(&schemas, self.db_ref())?;
         let table_oids = table_oids(self.db_ref());
         let triggers = list_triggers(self.db_ref())?;
         let mut rows = Vec::new();

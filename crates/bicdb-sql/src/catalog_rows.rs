@@ -4062,7 +4062,8 @@ pub(crate) const PG_BUILTIN_PROC_ROWS: &[(i64, &str, i64, i64)] = &[
     (1016, "pg_table_is_visible", 16, 0),
     (1017, "pg_type_is_visible", 16, 0),
     (1018, "pg_function_is_visible", 16, 0),
-    (1019, "pg_is_other_temp_schema", 16, 0),
+    (2854, "pg_my_temp_schema", 26, 0),
+    (2855, "pg_is_other_temp_schema", 16, 1),
     (1020, "has_column_privilege", 16, 0),
     (1021, "pg_get_userbyid", 25, 0),
     (1022, "has_type_privilege", 16, 0),
@@ -4280,6 +4281,17 @@ fn pg_proc_rows_uncached(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> 
                 row.insert("proisstrict".into(), SqlValue::Bool(true));
                 row.insert("proretset".into(), SqlValue::Bool(true));
                 row.insert("proparallel".into(), SqlValue::String("r".into()));
+            }
+            if matches!(oid, 2854 | 2855) {
+                row.insert("prolang".into(), SqlValue::Int(12));
+                row.insert("proisstrict".into(), SqlValue::Bool(true));
+                row.insert("provolatile".into(), SqlValue::String("s".into()));
+                if oid == 2854 {
+                    row.insert("proparallel".into(), SqlValue::String("r".into()));
+                } else {
+                    row.insert("proargtypes".into(), SqlValue::String("26".into()));
+                    row.insert("proparallel".into(), SqlValue::String("s".into()));
+                }
             }
             if oid == 2272 {
                 row.insert("proargtypes".into(), SqlValue::String("25 25".into()));

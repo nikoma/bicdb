@@ -2161,6 +2161,10 @@ fn projected_expr_pg_type_uncached(expr: &Expr, schema: Option<&TableSchema>) ->
         if unqualified_name == "pg_terminate_backend" && matches!(argument_nodes.len(), 1 | 2) {
             return Some("bool".to_string());
         }
+        if let Some(pg_type) = temp_schema_function_pg_type(unqualified_name, argument_nodes.len())
+        {
+            return Some(pg_type.into());
+        }
         if unqualified_name == "pg_backend_pid" && argument_nodes.is_empty() {
             return Some("int4".to_string());
         }

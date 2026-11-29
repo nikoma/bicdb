@@ -2,6 +2,13 @@
 //! unchanged — a separate `impl` block on the same type.
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaDrop {
+    Ordinary,
+    TemporaryContents,
+    TemporaryNamespace,
+}
+
 struct DependentView {
     name: String,
     materialized: bool,
@@ -1414,19 +1421,22 @@ impl<'db> SqlSession<'db> {
         names: &[ObjectName],
         cascade: bool,
     ) -> Result<SqlResult> {
-        self.drop_schemas(if_exists, names, cascade, false)
+        self.drop_schemas(if_exists, names, cascade, SchemaDrop::Ordinary)
     }
 
-    /// Drops this session's temporary schema and everything in it, as
-    /// PostgreSQL does when the session ends or runs `DISCARD TEMP`.
-    pub(crate) fn drop_session_temp_schema(&mut self) -> Result<()> {
+    /// DISCARD clears this session's objects and retains its allocated namespace.
+    pub(crate) fn discard_session_temp_objects(&mut self) -> Result<()> {
         let Some(temp) = self.temp_schema_name() else {
             return Ok(());
         };
-        self.drop_temp_schema_named(&temp)
+        self.remove_temp_objects(&temp, SchemaDrop::TemporaryContents)
     }
 
     pub(crate) fn drop_temp_schema_named(&mut self, temp: &str) -> Result<()> {
+        self.remove_temp_objects(temp, SchemaDrop::TemporaryNamespace)
+    }
+
+    fn remove_temp_objects(&mut self, temp: &str, operation: SchemaDrop) -> Result<()> {
         if !crate::search_path::is_temp_schema(temp)
             || load_namespace(self.db_ref(), temp)?.is_none()
         {
@@ -1440,9 +1450,20 @@ impl<'db> SqlSession<'db> {
             .map(|rule| rule.table.clone())
             .collect::<Vec<_>>();
         let name = ObjectName::from(vec![Ident::with_quote('"', temp.to_string())]);
-        self.drop_schemas(true, &[name], true, true)?;
-        crate::query_rules::drop_rules_of_relations(self.db_mut()?, &relations)?;
-        super::temp_tables::forget_on_commit(temp, None);
+        self.drop_schemas(true, &[name], true, operation)?;
+        let rules = crate::query_rules::drop_rules_of_relations(self.db_mut()?, &relations)?;
+        let actions = super::temp_tables::take_on_commit(temp);
+        if self.tx.is_some() {
+            self.ddl_undo
+                .extend(rules.into_iter().map(|(key, rule)| DdlUndo::RestoreRule {
+                    key,
+                    previous: Some(rule),
+                }));
+            self.ddl_undo.push(DdlUndo::RestoreTempOnCommit {
+                schema: temp.to_string(),
+                actions,
+            });
+        }
         Ok(())
     }
 
@@ -1451,8 +1472,9 @@ impl<'db> SqlSession<'db> {
         if_exists: bool,
         names: &[ObjectName],
         cascade: bool,
-        temporary: bool,
+        operation: SchemaDrop,
     ) -> Result<SqlResult> {
+        let temporary = operation != SchemaDrop::Ordinary;
         struct Contents {
             namespace: NamespaceSchema,
             tables: Vec<String>,
@@ -1719,7 +1741,7 @@ impl<'db> SqlSession<'db> {
                 && target.operators.is_empty()
                 && target.sequences.is_empty()
         });
-        if cascade && reportable {
+        if cascade && reportable && operation != SchemaDrop::TemporaryContents {
             let objects = cascaded
                 .into_iter()
                 .flat_map(|(_, objects)| objects)
@@ -1801,6 +1823,9 @@ impl<'db> SqlSession<'db> {
                 .collect::<Vec<_>>();
             if !types.is_empty() {
                 self.execute_drop(ObjectType::Type, true, &types, true, true)?;
+            }
+            if operation == SchemaDrop::TemporaryContents {
+                continue;
             }
             for grant in list_privileges(self.db_ref())? {
                 if grant.object_type == PrivilegeObjectType::Schema && grant.object_name == schema {

@@ -1747,7 +1747,7 @@ impl<'db> SqlSession<'db> {
                     *self.sequence_values.borrow_mut() = SequenceSessionValues::default();
                 }
                 if matches!(object_type, DiscardObject::ALL | DiscardObject::TEMP) {
-                    self.drop_session_temp_schema()?;
+                    self.discard_session_temp_objects()?;
                 }
                 Ok(SqlResult::command(match object_type {
                     DiscardObject::ALL => "DISCARD ALL",

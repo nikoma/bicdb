@@ -3768,6 +3768,9 @@ impl<'db> SqlEngine<'db> {
                 );
             }
         }
+        if let Some(pg_type) = temp_schema_function_pg_type(bare_name, args.len()) {
+            return Some(pg_type.into());
+        }
         if bare_name == "pg_backend_pid" && args.is_empty() {
             return Some("int4".to_string());
         }

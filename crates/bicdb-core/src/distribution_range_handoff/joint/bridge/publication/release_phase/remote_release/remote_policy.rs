@@ -222,7 +222,10 @@ impl NativeJointMemberRelease {
         // both are in.
         let started = Instant::now();
         let (local, window) = std::thread::scope(|scope| {
-            let observe_local = || self.acquire_and_observe(client, metadata_leader, &phase);
+            // Take the strict activation point under the journal already
+            // held by the protected local observation. The legacy path
+            // still re-reads that point in facts_of.
+            let observe_local = || self.acquire_and_observe(client, metadata_leader, &phase, true);
             let local = std::thread::Builder::new()
                 .name("joint-policy-local-phase".into())
                 .spawn_scoped(scope, observe_local);
@@ -261,7 +264,7 @@ impl NativeJointMemberRelease {
             "remote writer policy: first audit window".into()
         });
         // (3) Distinct post-quorum observation, no guard across the I/O.
-        let post = self.acquire_and_observe(client, metadata_leader, &phase)?;
+        let post = self.acquire_and_observe(client, metadata_leader, &phase, false)?;
         post.require_released_open()?;
         let post_quorum = post.committed().metadata_anchor();
         require_post_all(

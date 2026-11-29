@@ -29,6 +29,8 @@ const CATCH_UP: Duration = Duration::from_millis(1500);
 const HANDOVER: Duration = Duration::from_millis(3000);
 /// Budget of one append or of the request itself.
 const REQUEST: Duration = Duration::from_millis(1000);
+/// Bound for obtaining the initial service open before the transfer begins.
+const SERVICE_OPEN: Duration = Duration::from_millis(500);
 
 fn transfer_error(detail: impl Into<String>) -> BicDbError {
     BicDbError::Cluster(format!("metadata leadership transfer: {}", detail.into()))
@@ -50,12 +52,21 @@ impl NativeMetadataControlBackend {
         to: &ClusterNodeId,
         parent: &CancellationToken,
     ) -> Result<NativeMetadataLeadershipTransferReport> {
-        parent.check()?;
-        let actual = self
-            .service
-            .try_lock()
-            .ok_or_else(|| invalid("metadata leadership transfer: service busy"))?
-            .listener_open_guard();
+        let entry = parent.child_with_deadline(Instant::now() + SERVICE_OPEN);
+        let actual = loop {
+            parent.check()?;
+            if entry.check().is_err() {
+                return Err(invalid("metadata leadership transfer: service busy"));
+            }
+            // The operator may arrive while a DATA request owns the service.
+            // Sample the same open within the action budget, before taking
+            // the metadata store lock or opening the transfer window.
+            if let Some(service) = self.service.try_lock_for(Duration::from_millis(5)) {
+                parent.check()?;
+                entry.check()?;
+                break service.listener_open_guard();
+            }
+        };
         let term = {
             let mut store = self.lock_metadata(parent)?;
             store.require_listener_database(&actual)?;

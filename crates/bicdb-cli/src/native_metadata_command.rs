@@ -4,7 +4,8 @@ use bicdb_core::NativeMetadataLearnerHost;
 use bicdb_core::{
     CancellationToken, ClusterNetworkTransportConfig, ClusterNode, ClusterNodeId,
     NativeMetadataBootstrapPlan, NativeMetadataHost, NativeMetadataHostAction,
-    NativeMetadataHostPhase, ReplicationTlsConfig, TcpClusterBootstrapClient,
+    NativeMetadataHostPhase, NativeMetadataHostStatus, NativeRangeMoveStatus, ReplicationTlsConfig,
+    TcpClusterBootstrapClient,
 };
 use clap::{Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -328,6 +329,71 @@ struct Reply<'a, T: Serialize> {
     error: Option<String>,
     data_serving: bool,
 }
+/// The result recorded when the host consumes a MoveRange or AbortMoveRange
+/// sequence. Later writes can advance host.range_move while this result stays
+/// attached to the same sequence.
+#[derive(Serialize)]
+struct RangeMoveAck {
+    range_move: Option<NativeRangeMoveStatus>,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct InitialHostReply<'a> {
+    #[serde(flatten)]
+    status: Reply<'a, NativeMetadataHostStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    range_move_ack: Option<&'a RangeMoveAck>,
+}
+
+fn write_initial_status(
+    path: &Path,
+    status: &NativeMetadataHostStatus,
+    sequence: u64,
+    error: Option<String>,
+    range_move_ack: Option<&RangeMoveAck>,
+) -> Result<()> {
+    write(
+        path,
+        &InitialHostReply {
+            status: Reply {
+                version: 1,
+                sequence,
+                process_id: std::process::id(),
+                host: Some(status),
+                error,
+                data_serving: status.data_serving,
+            },
+            range_move_ack,
+        },
+    )
+}
+
+fn acknowledged_range_move(
+    reply: &serde_json::Value,
+    sequence: u64,
+) -> Result<Option<&serde_json::Value>> {
+    if reply["sequence"].as_u64() != Some(sequence) {
+        return Ok(None);
+    }
+    let (error, range_move) = if let Some(ack) = reply.get("range_move_ack") {
+        (
+            ack.get("error")
+                .context("native range move acknowledgement lacks a verdict")?,
+            &ack["range_move"],
+        )
+    } else {
+        // Compatibility with hosts that write version 1 without a snapshot.
+        (&reply["error"], &reply["host"]["range_move"])
+    };
+    ensure!(error.is_null(), "native range move refused: {error}");
+    ensure!(
+        range_move.is_object(),
+        "native range move acknowledgement lacks the range move status"
+    );
+    Ok(Some(range_move))
+}
+
 /// What the operator's command file holds for a host that last applied the
 /// sequence `applied`.
 enum Pending {
@@ -685,18 +751,9 @@ pub fn run(command: Command) -> Result<()> {
             // reply takes the error field.
             let mut reopen_error: Option<String> = None;
             let mut status = host.status(&lifetime)?;
-            write(
-                &status_file,
-                &Reply {
-                    version: 1,
-                    sequence: 0,
-                    process_id: std::process::id(),
-                    host: Some(&status),
-                    error: None,
-                    data_serving: status.data_serving,
-                },
-            )?;
+            write_initial_status(&status_file, &status, 0, None, None)?;
             let mut sequence = 0;
+            let mut range_move_ack = None;
             let mut command_error: Option<String> = None;
             let mut refusal: Option<String> = None;
             let mut move_error: Option<String> = None;
@@ -710,16 +767,12 @@ pub fn run(command: Command) -> Result<()> {
                         if refusal.as_ref() != Some(&text) {
                             eprintln!("native metadata host: {text}");
                             command_error = Some(text.clone());
-                            write(
+                            write_initial_status(
                                 &status_file,
-                                &Reply {
-                                    version: 1,
-                                    sequence,
-                                    process_id: std::process::id(),
-                                    host: Some(&status),
-                                    error: Some(text.clone()),
-                                    data_serving: status.data_serving,
-                                },
+                                &status,
+                                sequence,
+                                Some(text.clone()),
+                                range_move_ack.as_ref(),
                             )?;
                             refusal = Some(text);
                         }
@@ -728,6 +781,11 @@ pub fn run(command: Command) -> Result<()> {
                         refusal = None;
                         let token = lifetime.child_with_deadline(
                             Instant::now() + Duration::from_millis(request.budget_ms),
+                        );
+                        let is_move = matches!(
+                            &request.action,
+                            NativeMetadataHostAction::MoveRange { .. }
+                                | NativeMetadataHostAction::AbortMoveRange { .. }
                         );
                         let error = match host.apply(request.action, &token) {
                             Ok(s) => {
@@ -745,19 +803,23 @@ pub fn run(command: Command) -> Result<()> {
                                 Some(error.to_string())
                             }
                         };
+                        range_move_ack = is_move.then(|| RangeMoveAck {
+                            range_move: if error.is_none() {
+                                status.range_move.clone()
+                            } else {
+                                None
+                            },
+                            error: error.clone(),
+                        });
                         command_error = error.clone();
                         sequence = request.sequence;
                         // No successful phase/readiness claim is inferred on error.
-                        write(
+                        write_initial_status(
                             &status_file,
-                            &Reply {
-                                version: 1,
-                                sequence,
-                                process_id: std::process::id(),
-                                host: Some(&status),
-                                error,
-                                data_serving: status.data_serving,
-                            },
+                            &status,
+                            sequence,
+                            error,
+                            range_move_ack.as_ref(),
                         )?;
                     }
                 }
@@ -852,20 +914,16 @@ pub fn run(command: Command) -> Result<()> {
                     ) {
                         status = next;
                     }
-                    write(
+                    write_initial_status(
                         &status_file,
-                        &Reply {
-                            version: 1,
-                            sequence,
-                            process_id: std::process::id(),
-                            host: Some(&status),
-                            error: if sequence > 0 || refusal.is_some() {
-                                command_error.clone()
-                            } else {
-                                reopen_error.clone()
-                            },
-                            data_serving: status.data_serving,
+                        &status,
+                        sequence,
+                        if sequence > 0 || refusal.is_some() {
+                            command_error.clone()
+                        } else {
+                            reopen_error.clone()
                         },
+                        range_move_ack.as_ref(),
                     )?;
                     last_tick = Instant::now();
                 } else if host.range_move_step_due() {
@@ -879,16 +937,12 @@ pub fn run(command: Command) -> Result<()> {
                                 .child_with_deadline(Instant::now() + Duration::from_millis(250)),
                         ) {
                             status = next;
-                            write(
+                            write_initial_status(
                                 &status_file,
-                                &Reply {
-                                    version: 1,
-                                    sequence,
-                                    process_id: std::process::id(),
-                                    host: Some(&status),
-                                    error: command_error.clone(),
-                                    data_serving: status.data_serving,
-                                },
+                                &status,
+                                sequence,
+                                command_error.clone(),
+                                range_move_ack.as_ref(),
                             )?;
                         }
                     }
@@ -1275,13 +1329,8 @@ pub fn run(command: Command) -> Result<()> {
             loop {
                 let reply: serde_json::Value =
                     serde_json::from_slice(&read_bounded(&status_file, 1024 * 1024)?)?;
-                if reply["sequence"].as_u64() == Some(sequence) {
-                    ensure!(
-                        reply["error"].is_null(),
-                        "native range move refused: {}",
-                        reply["error"]
-                    );
-                    println!("{}", serde_json::to_string(&reply["host"]["range_move"])?);
+                if let Some(range_move) = acknowledged_range_move(&reply, sequence)? {
+                    println!("{}", serde_json::to_string(range_move)?);
                     break;
                 }
                 ensure!(
@@ -1434,4 +1483,104 @@ pub fn run(command: Command) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_move_acknowledgement_survives_rolling_status_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("status.json");
+        let initial_move = NativeRangeMoveStatus {
+            range: bicdb_core::RangeId::new(1).unwrap(),
+            target: ClusterNodeId::new("n4").unwrap(),
+            stage: Some("target_admitted"),
+            next_stage: Some("learner_allocated"),
+            last_error: None,
+            waiting: None,
+            paused: None,
+            notes: Vec::new(),
+            attempts: 1,
+            completed: false,
+            aborted: false,
+            step_in_flight: true,
+        };
+        let mut status = NativeMetadataHostStatus {
+            version: 1,
+            node_id: ClusterNodeId::new("n0").unwrap(),
+            phase: NativeMetadataHostPhase::InitialData,
+            metadata: None,
+            metadata_leader: None,
+            last_metadata_leadership_transfer: None,
+            last_enrolled_learner: None,
+            last_caught_up_learner_store_id: None,
+            last_metadata_maintenance: None,
+            last_metadata_promotion: None,
+            initial_data: None,
+            range_move: Some(initial_move.clone()),
+            data_serving: false,
+            data_refusal: "test",
+        };
+        let ack = RangeMoveAck {
+            range_move: Some(initial_move),
+            error: None,
+        };
+        let read = || -> serde_json::Value {
+            serde_json::from_slice(&read_bounded(&path, 1024 * 1024).unwrap()).unwrap()
+        };
+
+        write_initial_status(&path, &status, 7, None, Some(&ack)).unwrap();
+        let original_reply = read();
+        let exact_move = acknowledged_range_move(&original_reply, 7)
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact_move, &original_reply["host"]["range_move"]);
+
+        let current = status.range_move.as_mut().unwrap();
+        current.stage = Some("learner_allocated");
+        current.next_stage = Some("image_verified");
+        current.attempts += 1;
+        write_initial_status(
+            &path,
+            &status,
+            7,
+            Some("ignored command file typo".into()),
+            Some(&ack),
+        )
+        .unwrap();
+        let advanced_reply = read();
+        assert_ne!(&advanced_reply["host"]["range_move"], exact_move);
+        assert_eq!(
+            advanced_reply["host"]["range_move"]["stage"],
+            "learner_allocated"
+        );
+        assert_eq!(
+            acknowledged_range_move(&advanced_reply, 7).unwrap(),
+            Some(exact_move)
+        );
+        assert!(acknowledged_range_move(&advanced_reply, 8)
+            .unwrap()
+            .is_none());
+
+        let refusal = RangeMoveAck {
+            range_move: None,
+            error: Some("move abort refused".into()),
+        };
+        write_initial_status(&path, &status, 8, None, Some(&refusal)).unwrap();
+        assert!(acknowledged_range_move(&read(), 8)
+            .unwrap_err()
+            .to_string()
+            .contains("move abort refused"));
+
+        write_initial_status(&path, &status, 9, None, None).unwrap();
+        let legacy_reply = read();
+        assert!(legacy_reply.get("range_move_ack").is_none());
+        assert_eq!(
+            acknowledged_range_move(&legacy_reply, 9).unwrap(),
+            Some(&legacy_reply["host"]["range_move"])
+        );
+        assert!(acknowledged_range_move(&legacy_reply, 8).unwrap().is_none());
+    }
 }

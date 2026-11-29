@@ -3,9 +3,11 @@
 //! The SQL parser reads none of these, so they are parsed here from tokens.
 use crate::foreign_data::{
     acl_grant, acl_new_owner, acl_revoke, apply_option_changes, best_grantor,
-    foreign_catalog_record, load_foreign_catalog, role_has_usage, role_is_owner,
-    save_foreign_catalog, AclItem, ForeignCatalog, ForeignDataWrapper, ForeignServer, OptionAction,
-    OptionChange, OptionContext, UserMapping, FOREIGN_DATA_COLLECTION, POSTGRESQL_FDW_VALIDATOR,
+    foreign_catalog_record, load_foreign_catalog, load_legacy_postgres_fdw, role_has_usage,
+    role_is_owner, save_foreign_catalog, AclItem, ForeignCatalog, ForeignDataWrapper,
+    ForeignServer, OptionAction, OptionChange, OptionContext, PostgresFdwExtension, UserMapping,
+    FOREIGN_DATA_COLLECTION, POSTGRESQL_FDW_VALIDATOR, POSTGRES_FDW, POSTGRES_FDW_VALIDATOR,
+    POSTGRES_FDW_VERSION,
 };
 use crate::*;
 use sqlparser::dialect::PostgreSqlDialect;
@@ -373,6 +375,154 @@ impl SqlSession<'_> {
         })
     }
 
+    pub(super) fn create_postgres_fdw(
+        &mut self,
+        extension: ExtensionSchema,
+        if_not_exists: bool,
+    ) -> Result<SqlResult> {
+        let exists = || {
+            SqlError::data_exception_public(
+                "42710",
+                r#"extension "postgres_fdw" already exists"#,
+                None,
+            )
+        };
+        let mut catalog = load_foreign_catalog(self.db_ref(), self.read_tx())?
+            .as_ref()
+            .clone();
+        if catalog.postgres_fdw().is_some() {
+            if !if_not_exists {
+                return Err(exists());
+            }
+            crate::statement_context::report_notice(
+                None,
+                "42710",
+                r#"extension "postgres_fdw" already exists, skipping"#,
+            );
+            return Ok(SqlResult::command("CREATE EXTENSION"));
+        }
+        self.require_extension_creation_authority(POSTGRES_FDW)?;
+        if load_extension(self.db_ref(), POSTGRES_FDW)?.is_some() {
+            return Err(exists());
+        }
+        if catalog.wrapper(POSTGRES_FDW).is_some() {
+            return Err(SqlError::data_exception_public(
+                "42710",
+                r#"foreign-data wrapper "postgres_fdw" already exists"#,
+                None,
+            ));
+        }
+        if extension
+            .version
+            .as_deref()
+            .is_some_and(|version| version != POSTGRES_FDW_VERSION)
+        {
+            return Err(SqlError::Unsupported(format!(
+                "only postgres_fdw extension version {POSTGRES_FDW_VERSION} is supported"
+            )));
+        }
+        let legacy = load_legacy_postgres_fdw(self.db_ref(), self.read_tx())?;
+        if let Some(legacy) = &legacy {
+            if !if_not_exists {
+                return Err(exists());
+            }
+            if legacy.name != POSTGRES_FDW
+                || legacy.citext_type.is_some()
+                || legacy
+                    .version
+                    .as_deref()
+                    .is_some_and(|version| version != POSTGRES_FDW_VERSION)
+            {
+                return Err(SqlError::Unsupported(
+                    "postgres_fdw legacy extension does not match an inert version 1.2 declaration"
+                        .into(),
+                ));
+            }
+        }
+        let schema = legacy
+            .as_ref()
+            .map_or(extension.schema.as_str(), |legacy| legacy.schema.as_str());
+        if schema.is_empty()
+            || (!matches!(schema, "pg_catalog" | "information_schema")
+                && load_namespace(self.db_ref(), schema)?.is_none())
+        {
+            return Err(SqlError::data_exception_public(
+                "3F000",
+                format!(r#"schema "{schema}" does not exist"#),
+                None,
+            ));
+        }
+        if schema == "pg_temp" || crate::search_path::is_temp_schema(schema) {
+            return Err(SqlError::Unsupported(
+                "postgres_fdw requires a permanent installation schema".into(),
+            ));
+        }
+        self.require_schema_create_privilege(schema)?;
+        let owner = self.current_role();
+        let oid = catalog.allocate_oid("wrapper");
+        catalog.wrappers.push(ForeignDataWrapper {
+            name: POSTGRES_FDW.into(),
+            oid,
+            owner: owner.clone(),
+            validator: Some(POSTGRES_FDW_VALIDATOR.into()),
+            postgres_fdw: Some(PostgresFdwExtension {
+                schema: schema.to_owned(),
+                owner,
+            }),
+            options: Vec::new(),
+            acl: None,
+            comment: None,
+        });
+        self.store_postgres_fdw_install(catalog, legacy.is_some())?;
+        Ok(SqlResult::command("CREATE EXTENSION"))
+    }
+
+    fn store_postgres_fdw_install(&mut self, catalog: ForeignCatalog, repair: bool) -> Result<()> {
+        self.require_transaction_write()?;
+        if self.tx.is_none() && self.parent_tx.is_some() {
+            return Err(SqlError::Unsupported(
+                "foreign-data catalog writes require a writable session transaction".into(),
+            ));
+        }
+        let db = self.db_mut()?;
+        db.enable_sql_postgres_fdw_wrapper_catalog_v1()?;
+        db.create_collection(FOREIGN_DATA_COLLECTION)?;
+        let record = foreign_catalog_record(&catalog)?;
+        let install = |tx: &mut Transaction| -> Result<()> {
+            let mark = tx.rollback_mark();
+            tx.insert(FOREIGN_DATA_COLLECTION, record)?;
+            if repair {
+                if let Err(error) = tx.delete(EXTENSION_COLLECTION, POSTGRES_FDW) {
+                    tx.rollback_to_mark(mark)?;
+                    return Err(error.into());
+                }
+            }
+            Ok(())
+        };
+        if let Some(tx) = self.tx.as_mut() {
+            return install(tx);
+        }
+        let mut tx = self.db_ref().begin_transaction()?;
+        install(&mut tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn drop_postgres_fdw(&mut self, cascade: bool) -> Result<bool> {
+        let catalog = load_foreign_catalog(self.db_ref(), self.read_tx())?;
+        let Some((wrapper, extension)) = catalog.postgres_fdw() else {
+            return Ok(false);
+        };
+        self.require_object_ownership(&extension.owner, "extension postgres_fdw", "drop it")?;
+        self.drop_wrapper_dependencies(
+            catalog.as_ref().clone(),
+            &[wrapper.name.clone()],
+            cascade,
+            "extension postgres_fdw",
+        )?;
+        Ok(true)
+    }
+
     fn store_foreign_catalog(&mut self, catalog: ForeignCatalog) -> Result<()> {
         self.require_transaction_write()?;
         if self.tx.is_none() {
@@ -464,6 +614,11 @@ impl SqlSession<'_> {
         if tokens.eat_keywords(&["drop", "foreign", "data", "wrapper"]) {
             return self.drop_wrappers(&mut tokens).map(Some);
         }
+        if tokens.eat_keywords(&["create", "foreign", "table"]) {
+            return Err(SqlError::Unsupported(
+                "CREATE FOREIGN TABLE requires a foreign-data wrapper transport".into(),
+            ));
+        }
         if tokens.eat_keywords(&["create", "server"]) {
             return self.create_server(&mut tokens).map(Some);
         }
@@ -531,6 +686,7 @@ impl SqlSession<'_> {
             oid,
             owner: self.current_role(),
             validator,
+            postgres_fdw: None,
             options,
             acl: None,
             comment: None,
@@ -654,6 +810,11 @@ impl SqlSession<'_> {
             )?,
             None => wrapper.options.clone(),
         };
+        if wrapper.postgres_fdw.is_some() && validator != wrapper.validator {
+            return Err(SqlError::Unsupported(
+                "changing the postgres_fdw extension validator is not supported".into(),
+            ));
+        }
         let target = catalog.wrapper_mut(&name).expect("wrapper found above");
         target.validator = validator;
         target.options = options;
@@ -677,7 +838,7 @@ impl SqlSession<'_> {
 
     fn drop_wrappers(&mut self, tokens: &mut Tokens) -> Result<SqlResult> {
         let (if_exists, names, cascade) = Self::drop_target_list(tokens)?;
-        let mut catalog = load_foreign_catalog(self.db_ref(), self.read_tx())?
+        let catalog = load_foreign_catalog(self.db_ref(), self.read_tx())?
             .as_ref()
             .clone();
         let mut dropped = Vec::new();
@@ -695,11 +856,30 @@ impl SqlSession<'_> {
             if !role_is_owner(self.db_ref(), &self.current_role(), &wrapper.owner)? {
                 return Err(must_own_wrapper(&name));
             }
+            if wrapper.postgres_fdw.is_some() {
+                return Err(SqlError::dependent_objects_still_exist(format!(
+                    "cannot drop foreign-data wrapper {name} because extension postgres_fdw requires it"
+                )));
+            }
             dropped.push(name);
         }
+        if !dropped.is_empty() {
+            let object = format!("foreign-data wrapper {}", dropped[0]);
+            self.drop_wrapper_dependencies(catalog, &dropped, cascade, &object)?;
+        }
+        Ok(SqlResult::command("DROP FOREIGN DATA WRAPPER"))
+    }
+
+    fn drop_wrapper_dependencies(
+        &mut self,
+        mut catalog: ForeignCatalog,
+        dropped: &[String],
+        cascade: bool,
+        object: &str,
+    ) -> Result<()> {
         let mut dependents = Vec::new();
         let mut details = Vec::new();
-        for name in &dropped {
+        for name in dropped {
             for server in catalog
                 .servers
                 .iter()
@@ -727,16 +907,10 @@ impl SqlSession<'_> {
         if !dependents.is_empty() && !cascade {
             return Err(SqlError::coded(
                 "2BP01",
-                format!(
-                    "cannot drop foreign-data wrapper {} because other objects depend on it",
-                    dropped[0]
-                ),
+                format!("cannot drop {object} because other objects depend on it"),
                 Some(details.join("\n")),
                 Some("Use DROP ... CASCADE to drop the dependent objects too.".to_string()),
             ));
-        }
-        if dropped.is_empty() {
-            return Ok(SqlResult::command("DROP FOREIGN DATA WRAPPER"));
         }
         crate::statement_context::notice_drop_cascades(&dependents);
         let servers = catalog
@@ -754,8 +928,7 @@ impl SqlSession<'_> {
         catalog
             .wrappers
             .retain(|wrapper| !dropped.contains(&wrapper.name));
-        self.store_foreign_catalog(catalog)?;
-        Ok(SqlResult::command("DROP FOREIGN DATA WRAPPER"))
+        self.store_foreign_catalog(catalog)
     }
 
     fn create_server(&mut self, tokens: &mut Tokens) -> Result<SqlResult> {
@@ -1220,6 +1393,12 @@ impl SqlSession<'_> {
                 "3F000",
                 format!("schema \"{schema}\" does not exist"),
                 None,
+            ));
+        }
+        if server.wrapper == POSTGRES_FDW && catalog.postgres_fdw().is_some() {
+            return Err(SqlError::Unsupported(
+                "postgres_fdw IMPORT FOREIGN SCHEMA requires a foreign-data wrapper transport"
+                    .into(),
             ));
         }
         Err(SqlError::object_not_in_prerequisite_state(format!(

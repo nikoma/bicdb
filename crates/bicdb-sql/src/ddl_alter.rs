@@ -4931,10 +4931,16 @@ pub(crate) fn parse_raw_create_extension(sql: &str) -> Result<Option<(ExtensionS
         version: None,
         citext_type: None,
     };
-    if extension.name == crate::citext::NAME {
+    if matches!(
+        extension.name.as_str(),
+        crate::citext::NAME | crate::foreign_data::POSTGRES_FDW
+    ) {
         extension.schema = crate::search_path::current_schema_names(false)
             .into_iter()
-            .next()
+            .find(|schema| {
+                extension.name != crate::foreign_data::POSTGRES_FDW
+                    || !crate::search_path::is_temp_schema(schema)
+            })
             .unwrap_or_default();
     }
     let mut idx = 1;

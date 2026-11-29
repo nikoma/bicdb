@@ -25,6 +25,7 @@ pub const ONLINE_BACKUP_EXTENT_FEATURE_FLAG: &str = "online_backup_extent_tracki
 pub const UNIQUE_NULLS_NOT_DISTINCT_FEATURE_FLAG: &str = "unique_nulls_not_distinct_v1";
 pub const ORACLE_INVALID_ROUTINES_FEATURE_FLAG: &str = "oracle_invalid_routines_v1";
 pub const SQL_CATALOG_INTENTS_FEATURE_FLAG: &str = "sql_catalog_intents_v1";
+pub(crate) const SQL_POSTGRES_FDW_WRAPPER_CATALOG_V1: &str = "sql_postgres_fdw_wrapper_catalog_v1";
 pub const SQL_SCOPED_RECYCLE_MOVE_V1_FEATURE_FLAG: &str = "sql_scoped_recycle_move_v1";
 pub const SQL_PARTITION_EXECUTION_V1_FEATURE_FLAG: &str = "sql_partition_execution_v1";
 pub const SQL_PARTITION_INDEX_V1_FEATURE_FLAG: &str = "sql_partition_index_v1";
@@ -272,6 +273,7 @@ const KNOWN_FEATURE_FLAGS: &[&str] = &[
     PAGED_CONCURRENT_SQL_INDEX_DROP_V1,
     PAGED_ORDINARY_INDEX_CONCURRENT_DROP_V1,
     PAGED_MANAGED_INDEX_REINDEX_V1,
+    SQL_POSTGRES_FDW_WRAPPER_CATALOG_V1,
     SQL_CITEXT_HEAP_V1_FEATURE_FLAG,
     SQL_CITEXT_BTREE_V1_FEATURE_FLAG,
     NATIVE_JOINED_REMOTE_IMAGE_FEATURE_FLAG,
@@ -325,6 +327,7 @@ const KNOWN_FEATURE_FLAGS: &[&str] = &[
 // identity and authority flags do not. This list only includes implemented
 // readers. The contract itself grants no recovery or portable origin authority.
 const REPLICATED_READER_FEATURES: &[&str] = &[
+    SQL_POSTGRES_FDW_WRAPPER_CATALOG_V1,
     SQL_CITEXT_HEAP_V1_FEATURE_FLAG,
     SQL_CITEXT_BTREE_V1_FEATURE_FLAG,
     EXACT_DECIMAL_UNITS_FEATURE_FLAG,

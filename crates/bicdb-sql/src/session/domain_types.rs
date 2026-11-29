@@ -1500,6 +1500,22 @@ impl<'db> SqlSession<'db> {
                         .into(),
                 ));
             }
+            if !temporary
+                && crate::foreign_data::postgres_fdw_depends_on_schema(
+                    self.db_ref(),
+                    self.read_tx(),
+                    &schema,
+                )?
+            {
+                if cascade {
+                    return Err(SqlError::Unsupported(
+                        "DROP SCHEMA CASCADE with an installed postgres_fdw extension is not supported".into(),
+                    ));
+                }
+                return Err(SqlError::dependent_objects_still_exist(format!(
+                    "cannot drop schema {schema} because extension postgres_fdw depends on it"
+                )));
+            }
             let in_schema = |relation: &str| {
                 relation_catalog_namespace(self.db_ref(), relation)
                     .is_ok_and(|namespace| namespace == schema)

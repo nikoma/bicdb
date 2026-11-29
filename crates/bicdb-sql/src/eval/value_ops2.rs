@@ -1813,20 +1813,24 @@ pub(crate) fn cast_expr_value(
                 value => value,
             });
         }
-        if let Some(element_type) = source_type
-            .as_deref()
-            .or(projected_source_type.as_deref())
-            .and_then(|source| source.strip_suffix("[]"))
-        {
+        let array_output = projected_expr_user_type(expr, schema)
+            .as_ref()
+            .and_then(user_type_array_text_output)
+            .or_else(|| {
+                let element = source_type
+                    .as_deref()
+                    .or(projected_source_type.as_deref())?
+                    .strip_suffix("[]")?;
+                Some((
+                    element.to_owned(),
+                    pg_type_delimiter(element).unwrap_or(','),
+                ))
+            });
+        if let Some((element, delimiter)) = array_output {
             if matches!(value, SqlValue::Null) {
                 return Ok(SqlValue::Null);
             }
-            let delimiter = projected_expr_user_type(expr, schema)
-                .filter(|user_type| user_type.array)
-                .map(|user_type| user_type.scalar_delimiter())
-                .or_else(|| pg_type_delimiter(element_type))
-                .unwrap_or(',');
-            return postgres_array_cast_text_value_of(element_type, &value, delimiter)
+            return postgres_array_cast_text_value_of(&element, &value, delimiter)
                 .map(SqlValue::String);
         }
     }
@@ -2106,6 +2110,55 @@ pub(crate) fn cast_expr_value(
 // lower-level body renderer stays prefix-free for the codec's typed header.
 /// The array text of `value` whose elements are `element_type`: float4 and
 /// float8 elements print as float4out/float8out do.
+/// Structural array output for a user array type or a domain over an array.
+/// The caller retains the declared SQL type in result metadata.
+pub(crate) fn user_type_array_text_output(
+    user_type: &UserTypeColumnSchema,
+) -> Option<(String, char)> {
+    if user_type.array {
+        let name = user_type.formatted_name();
+        let element = name.strip_suffix("[]")?;
+        return Some((element.to_owned(), user_type.scalar_delimiter()));
+    }
+    let UserTypeKind::Domain {
+        base_type,
+        base_user_type,
+        ..
+    } = &user_type.kind
+    else {
+        return None;
+    };
+    if let Some(base) = base_user_type.as_deref() {
+        return user_type_array_text_output(base);
+    }
+    let element = base_type.strip_suffix("[]")?;
+    Some((
+        element.to_owned(),
+        pg_type_delimiter(element).unwrap_or(','),
+    ))
+}
+
+pub(crate) fn array_text_output_with_db(
+    db: &BicDb,
+    source: Option<&str>,
+) -> Result<Option<(String, char)>> {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    if let Some(element) = source.strip_suffix("[]") {
+        return Ok(Some((
+            element.to_owned(),
+            pg_type_delimiter_with_db(db, element)?,
+        )));
+    }
+    if pg_type_spec(source).is_some() {
+        return Ok(None);
+    }
+    Ok(load_user_type_column_by_name(db, source)?
+        .as_ref()
+        .and_then(user_type_array_text_output))
+}
+
 pub(crate) fn postgres_array_cast_text_value_of(
     element_type: &str,
     value: &SqlValue,
@@ -3374,19 +3427,16 @@ pub(crate) fn cast_expr_value_with_db_and_source_type(
         .as_deref()
         .is_some_and(|target| matches!(target, "text" | "varchar" | "bpchar" | "name"))
     {
-        if let Some(element_type) = source_pg_type
-            .as_deref()
-            .and_then(|source| source.strip_suffix("[]"))
-        {
+        let array_output = projected_expr_user_type_with_db(db, expr, schema)
+            .as_ref()
+            .and_then(user_type_array_text_output)
+            .map(|output| Ok(Some(output)))
+            .unwrap_or_else(|| array_text_output_with_db(db, source_pg_type.as_deref()))?;
+        if let Some((element, delimiter)) = array_output {
             if matches!(value, SqlValue::Null) {
                 return Ok(SqlValue::Null);
             }
-            let delimiter = projected_expr_user_type_with_db(db, expr, schema)
-                .filter(|user_type| user_type.array)
-                .map(|user_type| user_type.scalar_delimiter())
-                .map(Ok)
-                .unwrap_or_else(|| pg_type_delimiter_with_db(db, element_type))?;
-            return postgres_array_cast_text_value_of(element_type, &value, delimiter)
+            return postgres_array_cast_text_value_of(&element, &value, delimiter)
                 .map(SqlValue::String);
         }
     }

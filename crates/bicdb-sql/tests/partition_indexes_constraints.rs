@@ -58,9 +58,14 @@ fn unnamed_indexes_attach_in_the_owning_temporary_schema() {
             vec![s("prtx2_c_idx"), s("prtx2_2_c_idx")],
         ]
     );
-    let error = sql.execute("DROP INDEX prtx2_1_b_idx").unwrap_err();
-    assert_eq!(error.sqlstate(), "2BP01");
-    sql.execute("DROP INDEX prtx2_b_idx").unwrap();
+    for statement in [
+        "DROP INDEX prtx2_1_b_idx",
+        "DROP INDEX pg_temp.prtx2_1_b_idx",
+    ] {
+        let error = sql.execute(statement).unwrap_err();
+        assert_eq!(error.sqlstate(), "2BP01", "{statement}: {error}");
+    }
+    sql.execute("DROP INDEX pg_temp.prtx2_b_idx").unwrap();
     assert_eq!(
         rows(&mut sql, "SELECT count(*) FROM prtx2 WHERE b = 13"),
         vec![vec![SqlValue::Int(1)]]

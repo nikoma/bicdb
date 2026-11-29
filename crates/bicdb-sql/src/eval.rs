@@ -483,7 +483,7 @@ pub(crate) fn eval_record_function_value(record: &Record, function: &Function) -
     if let Some(value) = eval_range_function_value(&name, &args, &arg_types)? {
         return Ok(value);
     }
-    if let Some(value) = eval_json_function_call_value(function, &args)? {
+    if let Some(value) = eval_json_function_call_value(function, &args, &arg_types)? {
         return Ok(value);
     }
     if let Some(value) = crate::eval_xml_function_value(&name, &args, Some(&arg_types))? {
@@ -933,7 +933,7 @@ pub(crate) fn eval_constant_function_value(function: &Function) -> Result<SqlVal
     if let Some(value) = eval_range_function_value(&name, &args, &arg_types)? {
         return Ok(value);
     }
-    if let Some(value) = eval_json_function_call_value(function, &args)? {
+    if let Some(value) = eval_json_function_call_value(function, &args, &arg_types)? {
         return Ok(value);
     }
     if let Some(value) = crate::eval_xml_function_value(&name, &args, Some(&arg_types))? {

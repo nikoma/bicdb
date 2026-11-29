@@ -221,7 +221,9 @@ impl RangeWriteStore {
         frozen: &FrozenRangeMutationPermit,
     ) -> Result<()> {
         committed.require_current(database)?;
-        self.require_decided_joint_catalogue_base_with_no_image(
+        // The check above already proved this exact receipt's current pointer
+        // and archive on the same database. Continue with the catalogue facts.
+        self.require_decided_joint_catalogue_facts(
             database,
             committed.native_receipt(),
             image,

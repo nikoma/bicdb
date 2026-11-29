@@ -4027,6 +4027,7 @@ pub(crate) fn pg_language_oid(language: &str) -> i64 {
 }
 
 pub(crate) const PG_BUILTIN_PROC_ROWS: &[(i64, &str, i64, i64)] = &[
+    (crate::pg_operators::DCBRT_OID, "dcbrt", 701, 1),
     // Range subtype difference functions (pg_range.rngsubdiff).
     (205, "float4mi", 700, 2),
     (219, "float8mi", 701, 2),
@@ -4236,6 +4237,14 @@ fn pg_proc_rows_uncached(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> 
                 BOOTSTRAP_ROLE_NAME,
                 false,
             );
+            if oid == crate::pg_operators::DCBRT_OID {
+                row.insert("proargtypes".into(), SqlValue::String("701".into()));
+                row.insert("prolang".into(), SqlValue::Int(12));
+                row.insert("proisstrict".into(), SqlValue::Bool(true));
+                row.insert("provolatile".into(), SqlValue::String("i".into()));
+                row.insert("proparallel".into(), SqlValue::String("s".into()));
+                row.insert("procost".into(), SqlValue::Float(1.0));
+            }
             if let Some(args) = crate::pg_large_objects::functions::argument_oids(oid) {
                 row.insert("proargtypes".into(), SqlValue::String(args.into()));
                 row.insert("prolang".into(), SqlValue::Int(12));

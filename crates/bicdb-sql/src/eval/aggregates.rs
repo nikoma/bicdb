@@ -2647,6 +2647,9 @@ fn projected_expr_pg_type_uncached(expr: &Expr, schema: Option<&TableSchema>) ->
             // reverse/btrim/ltrim/rtrim keep their bytea-aware typing below.
             "lpad" | "rpad" | "repeat" => return Some("text".to_string()),
             "starts_with" => return Some("bool".to_string()),
+            "dcbrt" if argument_nodes.len() == 1 && !oracle::simple_case::enabled() => {
+                return Some("float8".into());
+            }
             "ln" | "log" | "log10" | "sqrt" | "round" | "trunc" | "ceil" | "ceiling" | "floor"
             | "power" | "pow"
                 if !oracle::simple_case::enabled() =>

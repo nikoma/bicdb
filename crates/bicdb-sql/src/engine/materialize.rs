@@ -4158,6 +4158,7 @@ impl<'db> SqlEngine<'db> {
             "bicdb_oracle_current_sqlcode" => Some("int4".into()),
             "nextval" | "currval" | "setval" => Some("int8".to_string()),
             "starts_with" => Some("bool".to_string()),
+            "dcbrt" if args.len() == 1 && !oracle::simple_case::enabled() => Some("float8".into()),
             "log" if args.len() == 2 && !oracle::simple_case::enabled() => Some("numeric".into()),
             "pow" | "power" if !oracle::simple_case::enabled() => {
                 let types: Vec<_> = args

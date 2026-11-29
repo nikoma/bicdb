@@ -815,6 +815,40 @@ fn trigram_set(text: &str) -> Result<std::collections::BTreeSet<String>> {
     Ok(set)
 }
 
+fn eval_dcbrt(
+    name: &str,
+    args: &[SqlValue],
+    arg_types: Option<&[Option<String>]>,
+) -> Result<SqlValue> {
+    let source = |index| {
+        arg_types
+            .and_then(|types| types.get(index))
+            .and_then(Option::<String>::as_deref)
+            .unwrap_or("unknown")
+    };
+    if !matches!(args, [_])
+        || !(source(0) == "unknown"
+            || crate::pg_casts::pg_cast_allows(
+                source(0),
+                "float8",
+                crate::pg_casts::PgCastContext::Implicit,
+            ))
+    {
+        let inputs = (0..args.len())
+            .map(|index| common_type_display(source(index)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(SqlError::undefined_function(format!(
+            "function {name}({inputs}) does not exist"
+        )));
+    }
+    match cast_value_to_pg_type(args[0].clone(), "float8")? {
+        SqlValue::Null => Ok(SqlValue::Null),
+        SqlValue::Float(value) => Ok(SqlValue::Float(value.cbrt())),
+        _ => unreachable!("float8 cast result"),
+    }
+}
+
 pub(crate) fn eval_pg_scalar_extra(name: &str, args: &[SqlValue]) -> Result<Option<SqlValue>> {
     eval_pg_scalar_extra_with_types(name, args, None)
 }
@@ -824,6 +858,9 @@ pub(crate) fn eval_pg_scalar_extra_with_types(
     args: &[SqlValue],
     arg_types: Option<&[Option<String>]>,
 ) -> Result<Option<SqlValue>> {
+    if matches!(name, "dcbrt" | "pg_catalog.dcbrt") && !oracle::simple_case::enabled() {
+        return eval_dcbrt(name, args, arg_types).map(Some);
+    }
     if matches!(name, "date_bin" | "pg_catalog.date_bin") {
         return eval_date_bin(args, arg_types).map(Some);
     }

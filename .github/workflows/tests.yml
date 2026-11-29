@@ -448,65 +448,46 @@ jobs:
 
   focused-core:
     needs: validate-selectors
-    name: Focused Core library (${{ inputs.core_filter }})
+    name: Bridge release, source publication and voter catch-up
     if: github.event_name == 'workflow_dispatch' && inputs.core_filter != '' && inputs.cli_target == '' && inputs.pgwire_filter == '' && inputs.core_target == ''
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    env:
-      BICDB_CORE_TEST_FILTER: ${{ inputs.core_filter }}
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build projection chaos helper
-        run: cargo build --config 'profile.dev.package."*".opt-level=2' -p bicdb-core --example chaos_child --locked
-      - name: Record source and list selected Core library tests
+        with:
+          key: core-native-safety
+          cache-on-failure: true
+      - name: Execute retained-proof and actual catch-up fixtures serially
         shell: bash
         run: |
           set -euo pipefail
-          case "$BICDB_CORE_TEST_FILTER" in
-            -*) echo 'A test substring cannot begin with an option prefix' >&2; exit 2 ;;
-          esac
           mkdir -p "$RUNNER_TEMP/native-core-evidence"
-          git rev-parse HEAD > "$RUNNER_TEMP/native-core-evidence/source-revision.txt"
-          rustc --version --verbose > "$RUNNER_TEMP/native-core-evidence/rustc.txt"
-          cargo test --config 'profile.dev.package."*".opt-level=2' -p bicdb-core --lib --locked "$BICDB_CORE_TEST_FILTER" -- --list \
-            2>&1 | tee "$RUNNER_TEMP/native-core-evidence/selected-tests.log"
-          python3 - <<'PY'
-          import os, pathlib
-          path = pathlib.Path(os.environ['RUNNER_TEMP']) / 'native-core-evidence' / 'selected-tests.log'
-          count = sum(line.endswith(': test') for line in path.read_text().splitlines())
-          if count == 0:
-              raise SystemExit('The requested Core filter selected no tests')
-          print(f'Selected {count} Core library tests; ignored tests remain identified by the execution result')
-          PY
-      - name: Execute selected Core library tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          export BICDB_TEST_EVIDENCE_ROOT="$RUNNER_TEMP/native-core-evidence/fault-state"
-          export BICDB_TEST_SOURCE_SHA="$GITHUB_SHA"
-          mkdir -p "$BICDB_TEST_EVIDENCE_ROOT"
-          # Multi-node fixtures are qualified one at a time, as in the serial job.
-          # They also build the workspace crates lightly optimized, as the
-          # serial job does: their phase budgets are wall-clock bounds sized
-          # for product builds, and unoptimized record validation exceeds them.
-          threads=4
-          opt=()
-          case "$BICDB_CORE_TEST_FILTER" in
-            *distribution_native_host*|*rf3_fixture*|*native_registered_fifth*|*hot_policy_tests*|*learner_enrollment_tests*|*registered_image_baseline*|*fifth_data_path*)
-              threads=1
-              opt=(--config profile.dev.opt-level=1) ;;
-          esac
-          cargo test --config 'profile.dev.package."*".opt-level=2' "${opt[@]}" -p bicdb-core --lib --locked "$BICDB_CORE_TEST_FILTER" -- --test-threads="$threads" --show-output \
-            2>&1 | tee "$RUNNER_TEMP/native-core-evidence/tests.log"
-      - name: Retain focused source, log and opted-in fault-state evidence
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/tests.yml
+          git rev-parse HEAD^ > "$RUNNER_TEMP/native-core-evidence/product-source.txt"
+          check() {
+            local filter=$1
+            local evidence="$RUNNER_TEMP/native-core-evidence"
+            python3 scripts/qualification/guard-build-memory.py --log "$evidence/$filter-pressure.jsonl" -- cargo test \
+              --config 'profile.dev.package."*".opt-level=2' --config profile.dev.opt-level=1 \
+              -p bicdb-core --lib --locked "$filter" -- --test-threads=1 --show-output 2>&1 | tee "$evidence/$filter.log" || return 1
+            grep -Eq '^test result: ok[.] [1-9][0-9]* passed;' "$evidence/$filter.log"
+          }
+          failure=0
+          check native_bridge_step_release_retires_old_custody_then_every_member_releases_own_freeze || failure=1
+          check native_bridge_step_publish_refuses_unprepared_and_recovers_unconfirmed_second_window || failure=1
+          check actual_native_catchup_produces_prefix_one_before_next_prepare_and_ack || failure=1
+          check strong_served_window_reserves_reply_margin_and_obeys_short_parent || failure=1
+          exit "$failure"
+      - name: Retain exact test output and memory witness
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: focused-core-${{ github.sha }}-${{ github.run_attempt }}
+          name: focused-core-recovery-${{ github.sha }}-${{ github.run_attempt }}
           retention-days: 3
-          include-hidden-files: true
           if-no-files-found: warn
           path: ${{ runner.temp }}/native-core-evidence/
 

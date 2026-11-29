@@ -257,6 +257,26 @@ fn postgres_concurrent_index_commands_use_standalone_execution_and_safe_describe
     send_query(&mut client, "CREATE INDEX ordinary ON ic(a)");
     let (tags, _) = read_tags_until_ready(&mut client);
     assert!(tags.contains(&b'C') && !tags.contains(&b'E'), "{tags:?}");
+    let ordinary_oid = |client: &mut TcpStream| {
+        send_query(client, "SELECT 'public.ordinary'::regclass::oid");
+        read_query_rows(client)[0][0].clone()
+    };
+    let before_reindex = ordinary_oid(&mut observer);
+    send_query(&mut client, "REINDEX INDEX public.ordinary");
+    let (tags, status) = read_tags_until_ready(&mut client);
+    assert!(tags.contains(&b'C') && !tags.contains(&b'E'), "{tags:?}");
+    assert_eq!(status, b'I');
+    assert_eq!(ordinary_oid(&mut observer), before_reindex);
+    send_query(&mut client, "DROP INDEX CONCURRENTLY public.ordinary");
+    let (tags, status) = read_tags_until_ready(&mut client);
+    assert!(tags.contains(&b'C') && !tags.contains(&b'E'), "{tags:?}");
+    assert_eq!(status, b'I');
+    send_query(
+        &mut observer,
+        "SELECT to_regclass('public.ordinary') IS NULL, \
+         to_regclass('public.retained') IS NOT NULL, (SELECT count(*) FROM ic)",
+    );
+    assert_eq!(read_query_rows(&mut observer), vec![vec!["t", "t", "2"]]);
 
     client.write_all(b"X\0\0\0\x04").unwrap();
     observer.write_all(b"X\0\0\0\x04").unwrap();

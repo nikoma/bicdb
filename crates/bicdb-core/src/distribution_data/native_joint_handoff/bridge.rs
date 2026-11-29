@@ -328,6 +328,85 @@ impl ActualServiceNativeJointPreparedEvidence {
             PreparedHistory::Custody(custody),
         )
     }
+    #[cfg(feature = "tls-replication")]
+    pub(crate) fn observe_current_open_preparation_custody(
+        &self,
+        service: &ClusterDataNodeService,
+        metadata: crate::distribution_consensus::HostMetadataReadObservation,
+        business: Uuid,
+        point: Option<Arc<crate::distribution_data::ActualNativeJointMetadataPoint>>,
+        bridge: &Arc<crate::db::NativeJointServingBridgeReceipt>,
+        custody: &crate::distribution_range_handoff::NativeJointPreparationCustody,
+    ) -> Result<(
+        CommittedNativeJointDecisionObservation,
+        crate::db::NativeJointPhaseOwner,
+    )> {
+        let range = self.committed.data().old_range().id;
+        let closed = match &self.writer_domain {
+            crate::db::NativeJointWriterDomain::Closed(closed)
+                if self
+                    .committed
+                    .native_receipt()
+                    .native_metadata_initialization_version()
+                    == 1 =>
+            {
+                closed
+            }
+            _ => {
+                let committed = self.observe_fresh_committed_with_point(
+                    service, metadata, business, range, point,
+                )?;
+                let writer = self.require_current_under_open_preparation_custody(
+                    service,
+                    &committed,
+                    bridge.clone(),
+                    custody,
+                )?;
+                return Ok((committed, writer));
+            }
+        };
+        self.require_original_writer_lifetime()?;
+        metadata.require_live_request(business)?;
+        if range != closed.range().id {
+            return Err(data_error("CLOSED joint observer selected another range"));
+        }
+        let local = metadata
+            .committed_topology(business)?
+            .nodes
+            .get(&service.node_id)
+            .ok_or_else(|| data_error("CLOSED joint actual local member missing"))?;
+        let database = checked_database_read(&service.db, &service.storage_policy)?;
+        service.require_native_catalog_database(&database)?;
+        let (scope, decision) = bridge.current_read_scope_and_decision(&database)?;
+        if decision.local_node_id() != &service.node_id
+            || decision.native_admission().local_member_incarnation() != local.incarnation
+            || decision.data() != closed.data()
+        {
+            return Err(data_error(
+                "CLOSED Open scope changed actual local decision or member/incarnation",
+            ));
+        }
+        let committed = CommittedNativeJointDecisionObservation::from_actual_service(
+            super::ActualServiceNativeJointCommittedEvidence {
+                database_incarnation: database.incarnation_id().into(),
+                native: decision,
+                metadata,
+                business,
+                metadata_point: point,
+                closed_writer_domain: Some(self.writer_domain.clone()),
+            },
+        )?;
+        // Keep the complete original owner, Frozen, retained preparation
+        // and activation checks under the journal that read the decision.
+        let writer = self.require_local_open_scope_with_preparation_custody(
+            &scope,
+            &service.range_writes,
+            &committed,
+            bridge.clone(),
+            custody,
+        )?;
+        Ok((committed, writer))
+    }
     fn require_current_under_open_history(
         &self,
         service: &ClusterDataNodeService,

@@ -223,39 +223,34 @@ impl NativeJointPreparationCustody {
                 .service
                 .try_lock()
                 .ok_or_else(|| invalid("fresh preparation phase actual service busy"))?;
-            let fresh = self.actual.observe_fresh_committed_with_point(
-                &service,
-                metadata,
-                business,
-                data.old_range().id,
-                point,
-            )?;
-            traced("committed decision observed");
             // The complete protected CURRENT/archive/State/writer check the
             // in-process phase performs for this member under this lock.
-            let writer = match bridge {
-                None => self
-                    .actual
-                    .require_current_under_preparation_custody(&service, &fresh, self)?,
-                Some(bridge) => {
-                    if bridge.data() != data || bridge.local_node_id() != self.local_node_id() {
-                        return Err(invalid(
-                            "fresh open phase bridge belongs to another decision/member",
-                        ));
-                    }
-                    self.actual.require_current_under_open_preparation_custody(
-                        &service,
-                        &fresh,
-                        bridge.clone(),
-                        self,
-                    )?
+            let (fresh, writer) = if let Some(bridge) = bridge {
+                if bridge.data() != data || bridge.local_node_id() != self.local_node_id() {
+                    return Err(invalid(
+                        "fresh open phase bridge belongs to another decision/member",
+                    ));
                 }
-            };
-            traced(if bridge.is_some() {
-                "member and bridge proved current"
+                let observed = self.actual.observe_current_open_preparation_custody(
+                    &service, metadata, business, point, bridge, self,
+                )?;
+                traced("committed decision and member bridge proved current");
+                observed
             } else {
-                "member proved current"
-            });
+                let fresh = self.actual.observe_fresh_committed_with_point(
+                    &service,
+                    metadata,
+                    business,
+                    data.old_range().id,
+                    point,
+                )?;
+                traced("committed decision observed");
+                let writer = self
+                    .actual
+                    .require_current_under_preparation_custody(&service, &fresh, self)?;
+                traced("member proved current");
+                (fresh, writer)
+            };
             if fresh.data() != data {
                 return Err(invalid(
                     "fresh preparation phase changed protected global decision",

@@ -3,6 +3,50 @@ use bicdb_core::{BicDb, Record};
 use std::process::Command;
 
 #[test]
+fn init_concurrent_index_store_persists_identity_and_refuses_existing_data() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("postgres");
+    let initialize = || {
+        Command::new(env!("CARGO_BIN_EXE_bicdb"))
+            .arg("init")
+            .arg(&path)
+            .arg("--postgres-concurrent-indexes")
+            .output()
+            .unwrap()
+    };
+    let outcome = initialize();
+    assert!(
+        outcome.status.success(),
+        "{}",
+        String::from_utf8_lossy(&outcome.stderr)
+    );
+    assert_eq!(
+        bicdb_core::storage_mode(&path).unwrap(),
+        bicdb_core::StorageMode::ServerPaged
+    );
+    let config =
+        bicdb_core::DbConfig::default().with_storage_mode(bicdb_core::StorageMode::ServerPaged);
+    let identity = {
+        let mut db = BicDb::open_with_config(&path, config.clone()).unwrap();
+        assert!(db.local_namespace_identity_feature_active());
+        bicdb_sql::SqlSession::new(&mut db)
+            .execute("CREATE TABLE items(value integer)")
+            .unwrap();
+        let identity = db.local_namespace_identity("items").unwrap().unwrap();
+        db.close().unwrap();
+        identity
+    };
+    let rejected = initialize();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("requires a new or empty"));
+    let db = BicDb::open_with_config(path, config).unwrap();
+    assert_eq!(
+        db.local_namespace_identity("items").unwrap(),
+        Some(identity)
+    );
+}
+
+#[test]
 fn offline_sql_follows_the_persisted_mode_for_reads_and_writes() {
     for mode in [
         bicdb_core::StorageMode::EmbeddedMemory,

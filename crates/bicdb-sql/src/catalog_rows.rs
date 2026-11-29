@@ -680,7 +680,7 @@ pub(crate) fn pg_class_rows_filtered(
         .into_iter()
         .collect::<BTreeSet<_>>();
     let privileges = list_privileges(db)?;
-    let catalog_indexes = catalog_indexes(&schemas, db);
+    let catalog_indexes = postgres_catalog_indexes(&schemas, db)?;
     let indexed_collections = catalog_indexes
         .iter()
         .map(|index| index.collection.clone())
@@ -5707,7 +5707,7 @@ pub(crate) fn pg_index_rows_filtered(
         }
     }
 
-    for index in catalog_indexes(&schemas, db) {
+    for index in postgres_catalog_indexes(&schemas, db)? {
         let table_oid = *table_oids.get(&index.collection).unwrap_or(&0);
         let index_oid = secondary_index_oid(&index.schema_name, &index.name);
         if pg_index_filter_matches(
@@ -5754,6 +5754,9 @@ pub(crate) fn pg_secondary_index_row(
     );
     row.insert("indisvalid".into(), SqlValue::Bool(valid));
     row.insert("indisready".into(), SqlValue::Bool(ready));
+    if let Some(state) = index.concurrent_state {
+        row.insert("indislive".into(), SqlValue::Bool(state.live));
+    }
     if catalog_index_is_deferrable(schemas, index) {
         row.insert("indimmediate".into(), SqlValue::Bool(false));
     }
@@ -5765,6 +5768,9 @@ fn catalog_index_state(
     schemas: &[TableSchema],
     index: &CatalogIndex,
 ) -> Result<(bool, bool)> {
+    if let Some(state) = index.concurrent_state {
+        return Ok((state.valid, state.ready));
+    }
     if index.partition_only {
         if let Some(schema) = schemas
             .iter()
@@ -5881,7 +5887,7 @@ pub(crate) fn pg_views_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>
 
 pub(crate) fn pg_tables_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
     let schemas = relation_schemas(db)?;
-    let catalog_indexes = catalog_indexes(&schemas, db);
+    let catalog_indexes = postgres_catalog_indexes(&schemas, db)?;
     let triggers = list_triggers(db)?;
     let mut rows = Vec::new();
 
@@ -5978,7 +5984,7 @@ pub(crate) fn pg_indexes_rows_filtered(
         ));
     }
 
-    for index in catalog_indexes(&schemas, db) {
+    for index in postgres_catalog_indexes(&schemas, db)? {
         if !catalog_name_matches(schema_names, &index.schema_name)
             || !catalog_name_matches(table_names, &index.collection)
             || !catalog_name_matches(index_names, &index.name)
@@ -6055,7 +6061,7 @@ pub(crate) fn pg_indexdef_for_oid(db: &BicDb, indexrelid: i64) -> Result<Option<
         }
     }
 
-    for index in catalog_indexes(&schemas, db) {
+    for index in postgres_catalog_indexes(&schemas, db)? {
         if secondary_index_oid(&index.schema_name, &index.name) == indexrelid {
             return Ok(Some(catalog_indexdef_string(&index)));
         }
@@ -6083,11 +6089,12 @@ pub(crate) fn pg_indexdef_string(
 }
 
 pub(crate) fn catalog_indexdef_string(index: &CatalogIndex) -> String {
-    let mut definition = if index.partition_only {
+    let mut definition = if index.partition_only || index.concurrent_state.is_some() {
         format!(
-            "CREATE {}INDEX {} ON ONLY {}.{} USING {} ({})",
+            "CREATE {}INDEX {} ON {}{}.{} USING {} ({})",
             if index.unique { "UNIQUE " } else { "" },
             quote_identifier_if_needed(&catalog_display_name(&index.name)),
+            if index.partition_only { "ONLY " } else { "" },
             quote_identifier_if_needed(&index.schema_name),
             quote_identifier_if_needed(&catalog_display_name(&index.collection)),
             index.access_method,
@@ -8611,7 +8618,7 @@ pub(crate) fn postgres_indexes_view_rows_filtered(
         }));
     }
 
-    for index in catalog_indexes(&schemas, db) {
+    for index in postgres_catalog_indexes(&schemas, db)? {
         let identifier = format!("{}.{}", index.schema_name, index.name);
         let (valid, _) = catalog_index_state(db, &schemas, &index)?;
         let exclusion = index.exclusion;
@@ -9454,6 +9461,7 @@ pub(crate) fn index_expression_for_columns(columns: &[String]) -> String {
 }
 
 pub(crate) struct CatalogIndex {
+    concurrent_state: Option<bicdb_core::PagedConcurrentIndexCatalogState>,
     pub(crate) nulls_not_distinct: bool,
     pub(crate) name: String,
     pub(crate) collection: String,
@@ -9516,6 +9524,100 @@ pub(crate) fn default_index_opclass_oids(
         .collect()
 }
 
+pub(crate) fn postgres_catalog_indexes(
+    schemas: &[TableSchema],
+    db: &BicDb,
+) -> Result<Vec<CatalogIndex>> {
+    let mut indexes = catalog_indexes(schemas, db);
+    let managed =
+        db.paged_concurrent_sql_indexes(schemas.iter().map(|schema| schema.name.as_str()))?;
+    if managed.is_empty() {
+        return Ok(indexes);
+    }
+    let schemas_by_name = schemas
+        .iter()
+        .map(|schema| (schema.name.as_str(), schema))
+        .collect::<BTreeMap<_, _>>();
+    for index in managed {
+        let schema = schemas_by_name
+            .get(index.definition.collection.as_str())
+            .copied();
+        validate_concurrent_sql_index_identity(&index, schema)?;
+        let schema = schema.expect("checked bound relation identity");
+        if index.definition.kind != IndexKind::BTree
+            || index.definition.fields.is_empty()
+            || index.definition.exclusion.is_some()
+            || index.definition.predicate.is_some()
+        {
+            return Err(SqlError::InvalidSql(
+                "concurrent SQL index has an unsupported catalog definition".into(),
+            ));
+        }
+        let mut columns = Vec::with_capacity(index.definition.fields.len());
+        let mut operator_classes = Vec::with_capacity(index.definition.fields.len());
+        for field in &index.definition.fields {
+            let IndexField::MetadataPath(path) = field else {
+                return Err(SqlError::InvalidSql(
+                    "concurrent SQL index key is not a column".into(),
+                ));
+            };
+            let [key] = path.as_slice() else {
+                return Err(SqlError::InvalidSql(
+                    "concurrent SQL index key is not a column".into(),
+                ));
+            };
+            let column = schema
+                .column(key)
+                .filter(|column| column.name == *key)
+                .ok_or_else(|| {
+                    SqlError::InvalidSql("concurrent SQL index lost its bound key column".into())
+                })?;
+            let opclass =
+                pg_default_opclass_for_type(db, "btree", &column.pg_type)?.ok_or_else(|| {
+                    SqlError::InvalidSql(
+                        "concurrent SQL index key has no default B-tree class".into(),
+                    )
+                })?;
+            columns.push(column.name.clone());
+            operator_classes.push(opclass.name.to_string());
+        }
+        let same_name = |candidate: &CatalogIndex| {
+            candidate.schema_name == index.identity.schema_name
+                && candidate.name == index.identity.index_name
+        };
+        if indexes.iter().any(same_name) {
+            return Err(SqlError::InvalidSql(
+                "concurrent SQL index has a duplicate catalog name".into(),
+            ));
+        }
+        indexes.push(CatalogIndex {
+            concurrent_state: Some(index.state),
+            nulls_not_distinct: index.definition.nulls_not_distinct,
+            name: index.identity.index_name,
+            collection: schema.name.clone(),
+            schema_name: index.identity.schema_name,
+            unique: index.definition.unique,
+            access_method: "btree".into(),
+            expression: columns
+                .iter()
+                .map(|name| pg_partition_key_identifier(name))
+                .collect::<Vec<_>>()
+                .join(", "),
+            relnatts: columns.len() as i64,
+            indkey: constraint_attnums(schemas, &schema.name, &columns),
+            collations: constraint_collation_oids(schemas, &schema.name, &columns),
+            operator_classes,
+            indexprs: None,
+            partition_only: false,
+            included_columns: Vec::new(),
+            exclusion: false,
+            predicate: None,
+        });
+    }
+    indexes.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(indexes)
+}
+
 pub(crate) fn catalog_indexes(schemas: &[TableSchema], db: &BicDb) -> Vec<CatalogIndex> {
     let executable = db
         .index_definitions()
@@ -9544,6 +9646,7 @@ pub(crate) fn catalog_indexes(schemas: &[TableSchema], db: &BicDb) -> Vec<Catalo
                 continue;
             };
             indexes.push(CatalogIndex {
+                concurrent_state: None,
                 nulls_not_distinct: definition.nulls_not_distinct,
                 name: name.clone(),
                 collection: schema.name.clone(),
@@ -9586,6 +9689,7 @@ pub(crate) fn catalog_indexes(schemas: &[TableSchema], db: &BicDb) -> Vec<Catalo
                     })
                     .collect::<Vec<_>>();
                 indexes.push(CatalogIndex {
+                    concurrent_state: None,
                     nulls_not_distinct: false,
                     name: index.name.clone(),
                     collection: schema.name.clone(),
@@ -9639,6 +9743,7 @@ pub(crate) fn catalog_indexes(schemas: &[TableSchema], db: &BicDb) -> Vec<Catalo
                     &index.included_columns,
                 ));
                 indexes.push(CatalogIndex {
+                    concurrent_state: None,
                     nulls_not_distinct: false,
                     name: index.name.clone(),
                     collection: schema.name.clone(),
@@ -9660,6 +9765,7 @@ pub(crate) fn catalog_indexes(schemas: &[TableSchema], db: &BicDb) -> Vec<Catalo
             }
             if index.metadata_only {
                 indexes.push(CatalogIndex {
+                    concurrent_state: None,
                     nulls_not_distinct: false,
                     name: index.name.clone(),
                     collection: schema.name.clone(),
@@ -9702,6 +9808,7 @@ pub(crate) fn catalog_indexes(schemas: &[TableSchema], db: &BicDb) -> Vec<Catalo
                 &index.included_columns,
             ));
             indexes.push(CatalogIndex {
+                concurrent_state: None,
                 nulls_not_distinct: definition.nulls_not_distinct,
                 name: index.name.clone(),
                 collection: definition.collection.clone(),
@@ -9735,6 +9842,7 @@ pub(crate) fn catalog_indexes(schemas: &[TableSchema], db: &BicDb) -> Vec<Catalo
             };
             let columns = exclusion_constraint_columns(equal_columns, range);
             indexes.push(CatalogIndex {
+                concurrent_state: None,
                 nulls_not_distinct: false,
                 name: name.clone(),
                 collection: schema.name.clone(),

@@ -9986,7 +9986,7 @@ pub struct Transaction {
     // The physical view and vacuum pin have the same lifetime. A detached
     // record snapshot or a snapshot importer can share this exact view.
     paged_snapshot: Option<Arc<bicdb_page::PinnedSnapshot>>,
-    snapshot_export_lifetime: OnceLock<Arc<()>>,
+    snapshot_export_lifetime: OnceLock<Arc<record_read_snapshot::TransactionSnapshotExports>>,
     _not_send: PhantomData<*mut BicDb>,
 }
 
@@ -16827,7 +16827,6 @@ impl Transaction {
         self.active_snapshots.decr_remove(self.snapshot_tx.0);
         self.snapshot_tx = TransactionId(snapshot);
         self.applied_snapshot = applied_snapshot;
-        self.snapshot_export_lifetime.take();
         self.paged_snapshot = paged_snapshot;
         Ok(())
     }

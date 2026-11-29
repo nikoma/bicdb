@@ -31,7 +31,7 @@ pub(super) fn lower_values_slices(
         let name = object_name_parts(name).pop().unwrap_or_default();
         if parse_insert_target(&name)?.is_some_and(|(_, path)| {
             path.iter()
-                .any(|part| matches!(part, InsertTargetPart::Slice))
+                .any(|part| matches!(part, InsertTargetPart::Slice { .. }))
         }) {
             return lower(db, table, insert).map(Some);
         }
@@ -98,13 +98,16 @@ pub(crate) fn lower(db: &BicDb, table: &str, insert: &Insert) -> Result<Insert> 
         };
         let has_array_slice = path
             .iter()
-            .any(|part| matches!(part, InsertTargetPart::Slice))
-            && path
-                .iter()
-                .all(|part| matches!(part, InsertTargetPart::Index(_) | InsertTargetPart::Slice));
+            .any(|part| matches!(part, InsertTargetPart::Slice { .. }))
+            && path.iter().all(|part| {
+                matches!(
+                    part,
+                    InsertTargetPart::Index(_) | InsertTargetPart::Slice { .. }
+                )
+            });
         let target = match path {
             [] => Target::Whole,
-            [InsertTargetPart::Index(_) | InsertTargetPart::Slice, ..]
+            [InsertTargetPart::Index(_) | InsertTargetPart::Slice { .. }, ..]
                 if (actual.pg_type.ends_with("[]") && (path.len() == 1 || has_array_slice))
                     || (actual.pg_type == "jsonb"
                         && path

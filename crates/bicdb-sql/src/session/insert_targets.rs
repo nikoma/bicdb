@@ -26,16 +26,53 @@ enum AssignmentKind {
         attributes: Vec<CompositeAttributeSchema>,
     },
     Index(Expr),
+    ArraySlice(Vec<InsertTargetPart>),
     JsonbKeys(Vec<Expr>),
 }
 
 impl InsertTarget {
+    pub(super) fn validate_subscript_source(&self, source: Option<&str>) -> Result<()> {
+        let Some(source) = source.filter(|source| *source != "unknown") else {
+            return Ok(());
+        };
+        let Some(step) = self.path.last().filter(|step| {
+            matches!(
+                step.kind,
+                AssignmentKind::Index(_) | AssignmentKind::ArraySlice(_)
+            )
+        }) else {
+            return Ok(());
+        };
+        let target = &self.value_type.pg_type;
+        if validate_catalog_cast(source, target, PgCastContext::Assignment).is_ok() {
+            return Ok(());
+        }
+        let display = |name: &str| {
+            pg_type_oid_by_name(name)
+                .and_then(|oid| crate::pg_types::pg_format_type(oid, -1))
+                .unwrap_or_else(|| name.to_owned())
+        };
+        Err(SqlError::coded(
+            "42804",
+            format!(
+                "subscripted assignment to \"{}\" requires type {} but expression is of type {}",
+                step.column.name,
+                display(target),
+                display(source),
+            ),
+            None,
+            Some("You will need to rewrite or cast the expression.".into()),
+        ))
+    }
+
     pub(super) fn check_default(&self) -> Result<()> {
         let message = match self.path.first().map(|step| &step.kind) {
             Some(AssignmentKind::Field { .. }) => "cannot set a subfield to DEFAULT",
-            Some(AssignmentKind::Index(_) | AssignmentKind::JsonbKeys(_)) => {
-                "cannot set an array element to DEFAULT"
-            }
+            Some(
+                AssignmentKind::Index(_)
+                | AssignmentKind::ArraySlice(_)
+                | AssignmentKind::JsonbKeys(_),
+            ) => "cannot set an array element to DEFAULT",
             None => return Ok(()),
         };
         Err(SqlError::Unsupported(message.into()))
@@ -130,11 +167,6 @@ impl InsertTargets {
                             child,
                         )
                     }
-                    InsertTargetPart::Slice => {
-                        return Err(SqlError::Unsupported(
-                            "INSERT array slice targets require shallow VALUES assignment".into(),
-                        ));
-                    }
                     InsertTargetPart::Index(index) if actual.pg_type == "jsonb" => {
                         let mut keys = vec![index];
                         while let Some(InsertTargetPart::Index(index)) =
@@ -144,12 +176,49 @@ impl InsertTargets {
                         }
                         (AssignmentKind::JsonbKeys(keys), actual)
                     }
-                    InsertTargetPart::Index(index) => {
-                        if matches!(parts.peek(), Some(InsertTargetPart::Index(_))) {
+                    subscript @ (InsertTargetPart::Index(_) | InsertTargetPart::Slice { .. }) => {
+                        let mut dimensions = vec![subscript];
+                        while let Some(subscript) = parts.next_if(|part| {
+                            matches!(
+                                part,
+                                InsertTargetPart::Index(_) | InsertTargetPart::Slice { .. }
+                            )
+                        }) {
+                            dimensions.push(subscript);
+                        }
+                        if dimensions
+                            .iter()
+                            .any(|part| matches!(part, InsertTargetPart::Slice { .. }))
+                        {
+                            if !actual.pg_type.ends_with("[]") {
+                                return Err(SqlError::data_exception_public(
+                                    "42804",
+                                    format!("cannot subscript type {}", actual.pg_type),
+                                    None,
+                                ));
+                            }
+                            if dimensions.len() > 6 {
+                                return Err(SqlError::data_exception(
+                                    "54000",
+                                    format!("number of array dimensions ({}) exceeds the maximum allowed (6)", dimensions.len()),
+                                    None,
+                                ));
+                            }
+                            path.push(AssignmentStep {
+                                column: value_type,
+                                kind: AssignmentKind::ArraySlice(dimensions),
+                            });
+                            value_type = actual;
+                            continue;
+                        }
+                        if dimensions.len() != 1 {
                             return Err(SqlError::Unsupported(
                                 "multidimensional INSERT subscripts are unsupported".into(),
                             ));
                         }
+                        let Some(InsertTargetPart::Index(index)) = dimensions.pop() else {
+                            unreachable!("non-slice dimension");
+                        };
                         let mut child = text_column_schema(value_type.name.clone());
                         child.type_modifier = actual.type_modifier.clone();
                         if let Some(ty) = actual.user_type.as_ref().filter(|ty| ty.array) {
@@ -316,6 +385,30 @@ fn assign(
                 .collect::<Result<Vec<_>>>()?;
             eval_jsonb_subscript_assign(&current, &keys, &value)?
         }
+        AssignmentKind::ArraySlice(dimensions) => {
+            let mut bounds = Vec::with_capacity(dimensions.len());
+            for dimension in dimensions {
+                let bound = match dimension {
+                    InsertTargetPart::Index(upper) => {
+                        (Some(1), Some(eval_slice_bound(session, upper)?))
+                    }
+                    InsertTargetPart::Slice { lower, upper } => {
+                        let lower = lower
+                            .as_ref()
+                            .map(|expr| eval_slice_bound(session, expr))
+                            .transpose()?;
+                        let upper = upper
+                            .as_ref()
+                            .map(|expr| eval_slice_bound(session, expr))
+                            .transpose()?;
+                        (lower, upper)
+                    }
+                    InsertTargetPart::Field(_) => unreachable!("slice dimension"),
+                };
+                bounds.push(bound);
+            }
+            assign_postgres_array_slice(&current, &bounds, &value)?
+        }
         AssignmentKind::Index(index) => {
             let index = session.eval_session_expr(index)?;
             let index = sql_value_i64(&index).ok_or_else(|| {
@@ -376,4 +469,30 @@ fn assign(
     } else {
         Ok(updated)
     }
+}
+
+fn eval_slice_bound(session: &mut SqlSession<'_>, expr: &Expr) -> Result<i32> {
+    let wrong_type =
+        || SqlError::data_exception("42804", "array subscript must have type integer", None);
+    if !is_string_literal_expr(expr)
+        && projected_expr_pg_type_with_db(session.db_ref(), expr).is_some_and(|source| {
+            source != "unknown"
+                && validate_catalog_cast(&source, "int4", PgCastContext::Assignment).is_err()
+        })
+    {
+        return Err(wrong_type());
+    }
+    let value = session.eval_session_expr(expr)?;
+    if matches!(value, SqlValue::Null) {
+        return Err(SqlError::data_exception(
+            "22004",
+            "array subscript in assignment must not be null",
+            None,
+        ));
+    }
+    let SqlValue::Int(value) = cast_value_to_pg_type(value, "int4")? else {
+        return Err(wrong_type());
+    };
+    i32::try_from(value)
+        .map_err(|_| SqlError::numeric_value_out_of_range("array subscript is out of range"))
 }

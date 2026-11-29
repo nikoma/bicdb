@@ -1225,11 +1225,12 @@ impl<'db> SqlSession<'db> {
             }
             return self.execute_insert_into_view(insert, view, ctes);
         }
-        let slice_insert = if has_indirection && ctes.is_empty() {
-            super::legacy_insert_targets::lower_values_slices(self.db_ref(), &table, insert)?
-        } else {
-            None
-        };
+        let slice_insert =
+            if has_indirection && ctes.is_empty() && oracle::is_oracle_database(self.db_ref())? {
+                super::legacy_insert_targets::lower_values_slices(self.db_ref(), &table, insert)?
+            } else {
+                None
+            };
         let insert = slice_insert.as_ref().unwrap_or(insert);
         let schema = load_schema_shared(self.db_ref(), &table)?;
         if let Some(schema) = schema.as_deref() {
@@ -1979,11 +1980,15 @@ impl<'db> SqlSession<'db> {
         source: &Query,
         ctes: BTreeMap<String, CteResult>,
     ) -> Result<Vec<Record>> {
+        let postgres = !oracle::is_oracle_database(self.db_ref())?;
         if let SetExpr::Values(values) = source.body.as_ref() {
             for row in &values.rows {
                 for (target, expr) in indirection.targets.iter().zip(row.iter()) {
                     if expr_is_default(expr) {
                         target.check_default()?;
+                    } else if postgres && !is_string_literal_expr(expr) {
+                        let source_type = projected_expr_pg_type_with_db(self.db_ref(), expr);
+                        target.validate_subscript_source(source_type.as_deref())?;
                     }
                 }
             }
@@ -2036,6 +2041,18 @@ impl<'db> SqlSession<'db> {
             self.sql_engine_with_ctes(ctes).execute_query(source)?
         };
         indirection.check_width(result.columns.len())?;
+        if postgres && !matches!(source.body.as_ref(), SetExpr::Values(_)) {
+            for (index, (source_type, target)) in result
+                .column_types
+                .iter()
+                .zip(&indirection.targets)
+                .enumerate()
+            {
+                if !select_output_is_unknown_literal(source, index) {
+                    target.validate_subscript_source(source_type.as_deref())?;
+                }
+            }
+        }
         let mut projected = Vec::with_capacity(result.rows.len());
         for row in result.rows {
             self.cancellation.check()?;

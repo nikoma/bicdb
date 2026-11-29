@@ -748,6 +748,175 @@ pub(crate) fn array_set_slice_nd(
     Ok(())
 }
 
+/// Apply a typed PostgreSQL slice assignment. Bounds are already validated
+/// integers, with None reserved for a syntactically omitted endpoint.
+pub(crate) fn assign_postgres_array_slice(
+    current: &SqlValue,
+    bounds: &[(Option<i32>, Option<i32>)],
+    replacement: &SqlValue,
+) -> Result<SqlValue> {
+    let current_array = array_json_parts(current, "array slice assignment")?;
+    let Some((replacement, _)) = array_json_parts(replacement, "array slice assignment")? else {
+        // A NULL RHS leaves an existing array alone. PostgreSQL substitutes
+        // an empty array for a NULL destination before applying the slice.
+        return Ok(if current_array.is_none() {
+            array_value(Vec::new())
+        } else {
+            current.clone()
+        });
+    };
+    let mut replacement_items = Vec::new();
+    flatten_array_json(replacement, &mut replacement_items);
+
+    let nonempty = current_array.filter(|(array, _)| {
+        array
+            .as_array()
+            .is_some_and(|elements| !elements.is_empty())
+    });
+    let Some((current, lower_bounds)) = nonempty else {
+        let mut lower_bounds = Vec::with_capacity(bounds.len());
+        let mut dimensions = Vec::with_capacity(bounds.len());
+        for &(lower, upper) in bounds {
+            let (Some(lower), Some(upper)) = (lower, upper) else {
+                return Err(SqlError::coded(
+                    "2202E",
+                    "array slice subscript must provide both boundaries",
+                    Some("When assigning to a slice of an empty array value, slice boundaries must be fully specified.".into()),
+                    None,
+                ));
+            };
+            lower_bounds.push(lower);
+            dimensions.push(checked_array_slice_length(lower, upper)?);
+        }
+        let cardinality = dimensions
+            .iter()
+            .try_fold(1_usize, |total, dimension| {
+                total
+                    .checked_mul(*dimension)
+                    .filter(|total| *total <= MAX_ARRAY_CARDINALITY)
+            })
+            .ok_or_else(array_slice_too_large)?;
+        require_array_slice_source_items(&replacement_items, cardinality)?;
+        if cardinality == 0 {
+            return Ok(array_value(Vec::new()));
+        }
+        let mut items = replacement_items.into_iter();
+        let array = reshape_array_slice(&mut items, &dimensions);
+        return Ok(array_json_value_with_lower_bounds(array, lower_bounds));
+    };
+    let dimensions = array_dimensions(current);
+    if bounds.len() > dimensions.len() {
+        return Err(SqlError::data_exception(
+            "2202E",
+            "wrong number of array subscripts",
+            None,
+        ));
+    }
+    let mut selections = Vec::with_capacity(dimensions.len());
+    let mut cardinality = 1_usize;
+    for (dimension, (&length, &old_lower)) in dimensions.iter().zip(&lower_bounds).enumerate() {
+        let old_upper = i32::try_from(i64::from(old_lower) + length as i64 - 1)
+            .map_err(|_| array_slice_too_large())?;
+        let (lower, upper) = bounds.get(dimension).copied().unwrap_or_default();
+        let lower = lower.unwrap_or(old_lower);
+        let upper = upper.unwrap_or(old_upper);
+        if upper < lower {
+            return Err(SqlError::data_exception(
+                "2202E",
+                "upper bound cannot be less than lower bound",
+                None,
+            ));
+        }
+        let span = checked_array_slice_length(lower, upper)?;
+        if dimensions.len() == 1 {
+            require_array_slice_source_items(&replacement_items, span)?;
+            let replacement_count = span;
+            let new_lower = lower.min(old_lower);
+            let new_upper = upper.max(old_upper);
+            let span = checked_array_slice_length(new_lower, new_upper)?;
+            let mut items = vec![JsonValue::Null; span];
+            let old_start = usize::try_from(i64::from(old_lower) - i64::from(new_lower)).unwrap();
+            let new_start = usize::try_from(i64::from(lower) - i64::from(new_lower)).unwrap();
+            items[old_start..old_start + length]
+                .clone_from_slice(current.as_array().expect("array validated"));
+            for (item, replacement) in items[new_start..]
+                .iter_mut()
+                .zip(replacement_items)
+                .take(replacement_count)
+            {
+                *item = replacement.clone();
+            }
+            return Ok(array_json_value_with_lower_bounds(
+                JsonValue::Array(items),
+                vec![new_lower],
+            ));
+        }
+        if lower < old_lower || upper > old_upper {
+            return Err(SqlError::data_exception(
+                "2202E",
+                "array subscript out of range",
+                None,
+            ));
+        }
+        let start = usize::try_from(i64::from(lower) - i64::from(old_lower)).unwrap();
+        selections.push((start, span));
+        cardinality = cardinality
+            .checked_mul(span)
+            .filter(|total| *total <= MAX_ARRAY_CARDINALITY)
+            .ok_or_else(array_slice_too_large)?;
+    }
+    require_array_slice_source_items(&replacement_items, cardinality)?;
+    let replacements = replacement_items
+        .into_iter()
+        .take(cardinality)
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut result = current.clone();
+    let mut replacement_offset = 0;
+    array_set_slice_nd(
+        &mut result,
+        &selections,
+        0,
+        &replacements,
+        &mut replacement_offset,
+    )?;
+    Ok(array_json_value_with_lower_bounds(result, lower_bounds))
+}
+
+fn array_slice_too_large() -> SqlError {
+    SqlError::data_exception("54000", "array size exceeds the maximum allowed", None)
+}
+
+fn checked_array_slice_length(lower: i32, upper: i32) -> Result<usize> {
+    upper.checked_add(1).ok_or_else(array_slice_too_large)?;
+    checked_array_expansion_span(i64::from(lower), i64::from(upper))
+}
+
+fn require_array_slice_source_items(items: &[&JsonValue], count: usize) -> Result<()> {
+    if items.len() < count {
+        return Err(SqlError::data_exception(
+            "2202E",
+            "source array too small",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+fn reshape_array_slice<'a>(
+    items: &mut impl Iterator<Item = &'a JsonValue>,
+    dimensions: &[usize],
+) -> JsonValue {
+    let Some((&length, remaining)) = dimensions.split_first() else {
+        return items.next().expect("validated source cardinality").clone();
+    };
+    JsonValue::Array(
+        (0..length)
+            .map(|_| reshape_array_slice(items, remaining))
+            .collect(),
+    )
+}
+
 /// `j[k1][k2] = v` on jsonb: `jsonb_set(j, ARRAY[k1, k2], v, true)`, with a
 /// NULL target starting from an empty object as PostgreSQL does.
 pub(crate) fn eval_jsonb_subscript_assign(

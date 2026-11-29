@@ -269,7 +269,6 @@ impl NativeJointPreparationCustody {
         client: &TcpClusterRelocationTransport,
         metadata_leader: &ClusterNodeId,
         phase: &crate::CancellationToken,
-        has_first_window: bool,
     ) -> Result<(
         CommittedNativeJointDecisionObservation,
         crate::db::NativeJointPhaseOwner,
@@ -304,7 +303,7 @@ impl NativeJointPreparationCustody {
             &self.actual,
             phase,
             point.as_deref(),
-            has_first_window,
+            true,
         )?;
         crate::distribution_native_host::range_move_trace(started, || {
             "remote open local phase: own store reconciled".into()
@@ -388,7 +387,7 @@ impl NativeJointPreparationCustody {
         // observation once both are in.
         let (local, window) = std::thread::scope(|scope| {
             let observe_local =
-                || self.observe_open_local_phase(bridge, client, metadata_leader, &phase, true);
+                || self.observe_open_local_phase(bridge, client, metadata_leader, &phase);
             let local = std::thread::Builder::new()
                 .name("joint-open-local-phase".into())
                 .spawn_scoped(scope, observe_local);
@@ -588,7 +587,7 @@ impl NativeJointPreparationCustody {
         let phase = request.child_with_deadline(Instant::now() + REMOTE_PHASE_BUDGET);
         let started = Instant::now();
         let (local_phase, local_writer) =
-            self.observe_open_local_phase(bridge, client, metadata_leader, &phase, false)?;
+            self.observe_open_local_phase(bridge, client, metadata_leader, &phase)?;
         if local_phase.data() != data {
             return Err(invalid(
                 "remote open recovery changed protected global decision",

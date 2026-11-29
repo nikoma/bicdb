@@ -493,12 +493,19 @@ impl NativeJointOpenAdmission {
         match &self.backing {
             #[cfg(feature = "tls-replication")]
             OpenBacking::Remote(remote) => {
-                remote.has_first_window()
-                    && self
-                        .fresh
-                        .native_receipt()
-                        .native_metadata_initialization_version()
-                        == 1
+                remote.has_first_window() && self.is_protected_remote_open()
+            }
+            OpenBacking::Local { .. } => false,
+        }
+    }
+    pub(crate) fn is_protected_remote_open(&self) -> bool {
+        match &self.backing {
+            #[cfg(feature = "tls-replication")]
+            OpenBacking::Remote(_) => {
+                self.fresh
+                    .native_receipt()
+                    .native_metadata_initialization_version()
+                    == 1
             }
             OpenBacking::Local { .. } => false,
         }

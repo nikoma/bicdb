@@ -711,7 +711,7 @@ impl ClusterDataNodeService {
         // On a certain Store the refsync is a no-op. The owner check above
         // already proved the same domain and the fresh boundary rechecks it
         // under the journal.
-        let skip_refsync = admission.has_protected_remote_open_window()
+        let skip_refsync = admission.is_protected_remote_open()
             && !self.range_writes.needs_native_joint_activation_refsync();
         if !skip_refsync {
             self.storage_policy.require_database(&database)?;
@@ -737,6 +737,7 @@ impl ClusterDataNodeService {
             .range_writes
             .recover_native_joint_catalogue_activation(&database, admission)?
         {
+            traced("existing activation recovery proofs");
             self.range_writes
                 .current_mut()
                 .install_native_joint_activated_open(
@@ -744,9 +745,10 @@ impl ClusterDataNodeService {
                     &recovered,
                     actual.lease.try_frozen()?,
                 )?;
+            traced("existing activation installed");
             parent.check()?;
             admission.require_live()?;
-            traced("existing activation recovered and installed");
+            traced("existing activation final liveness");
             #[cfg(test)]
             {
                 eprintln!("ACTUAL_JOINT_OPEN_RECOVERED exact-protected-activation=true node={} no-catalogue-rewrite=true",self.node_id);

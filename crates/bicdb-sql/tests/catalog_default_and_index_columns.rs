@@ -40,6 +40,50 @@ fn catalog_default_expressions_preserve_literal_values_and_array_bounds() {
 }
 
 #[test]
+fn catalog_bit_defaults_distinguish_bit_literals_from_strings() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute(
+            "CREATE TABLE bit_defaults (
+                 b1 bit(4) DEFAULT '1001',
+                 b2 bit(4) DEFAULT B'0101',
+                 b3 bit varying(5) DEFAULT '1001',
+                 b4 bit varying(5) DEFAULT B'0101',
+                 b5 varbit DEFAULT (X'9')
+             )",
+        )
+        .unwrap();
+    let rows = session
+        .execute(
+            "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+             WHERE adrelid='bit_defaults'::regclass ORDER BY adnum",
+        )
+        .unwrap()
+        .rows;
+    let definitions: Vec<_> = rows.iter().map(|row| row[0].to_cell()).collect();
+    assert_eq!(
+        definitions,
+        [
+            "'1001'::\"bit\"",
+            "'0101'::\"bit\"",
+            "'1001'::bit varying",
+            "'0101'::\"bit\"",
+            "'1001'::\"bit\"",
+        ],
+    );
+    let stored = session
+        .execute("INSERT INTO bit_defaults DEFAULT VALUES RETURNING *")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        stored[0].iter().map(SqlValue::to_cell).collect::<Vec<_>>(),
+        ["1001", "0101", "1001", "0101", "1001"],
+    );
+}
+
+#[test]
 fn index_definition_column_overload_returns_expressions_instead_of_whole_ddl() {
     let root = tempfile::tempdir().unwrap();
     let mut db =

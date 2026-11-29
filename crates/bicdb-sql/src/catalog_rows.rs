@@ -5269,10 +5269,35 @@ pub(crate) fn column_attrdef_expression(column: &ColumnSchema) -> Result<Option<
             } else {
                 value.to_cell()
             };
-            format!("'{}'::{}", text.replace('\'', "''"), column.pg_type)
+            format!(
+                "'{}'::{}",
+                text.replace('\'', "''"),
+                catalog_default_cast_type(column)
+            )
         }
     };
     Ok(Some(SqlValue::String(expression)))
+}
+
+fn catalog_default_cast_type(column: &ColumnSchema) -> &str {
+    if !matches!(column.pg_type.as_str(), "bit" | "varbit") {
+        return &column.pg_type;
+    }
+    let expression = column
+        .default_expr
+        .as_deref()
+        .and_then(|sql| parse_check_expression(sql).ok());
+    match expression.as_ref().map(unwrap_nested_expr) {
+        Some(Expr::Value(value)) => match &value.value {
+            // A PostgreSQL bit or hex literal starts out as bit even when
+            // the column accepts it as bit varying.
+            Value::SingleQuotedByteStringLiteral(_) | Value::HexStringLiteral(_) => "\"bit\"",
+            Value::SingleQuotedString(_) if column.pg_type == "bit" => "\"bit\"",
+            Value::SingleQuotedString(_) => "bit varying",
+            _ => &column.pg_type,
+        },
+        _ => &column.pg_type,
+    }
 }
 
 pub(crate) fn pg_attrdef_expr(sequence: &str) -> SqlValue {

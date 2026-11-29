@@ -1719,8 +1719,8 @@ fn native_range_move_five_process_operator_sequence() {
         );
     }
     assert_eq!(
-        requested.stdout, requested.status["host"]["range_move"],
-        "the command prints the host's range_move section"
+        requested.stdout, requested.status["range_move_ack"]["range_move"],
+        "the command prints the complete range move acknowledgement for its sequence"
     );
     assert_eq!(requested.stdout["range"], range.get());
     assert_eq!(requested.stdout["target"], "n4");

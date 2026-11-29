@@ -119,10 +119,40 @@ impl RemoteNewRecipientMetadata {
             let plan = crate::distribution_range_handoff::NativeJointHandoffPlan::from_actual_role_and_own(role, &own, business)?;
             request.require_plan(&plan)?;
         }
-        let database = service
-            .try_lock()
-            .ok_or_else(|| invalid("remote NEW actual service busy before MStore"))?
-            .listener_open_guard();
+        let require_live = || -> Result<()> {
+            parent.check()?;
+            own.require_live_request(business)?;
+            if let Some(role) = &role {
+                role.require_live_request()?;
+            }
+            Ok(())
+        };
+        let mut service_deadline = (Instant::now() + Duration::from_millis(50)).min(own.deadline());
+        if let Some(deadline) = parent.deadline() {
+            service_deadline = service_deadline.min(deadline);
+        }
+        if let Some(role) = &role {
+            service_deadline = service_deadline.min(role.deadline());
+        }
+        // Sample the listener open before taking MStore or native locks. The
+        // service mutex must be released before binding that identity to MStore.
+        let database = loop {
+            require_live()?;
+            let now = Instant::now();
+            if now >= service_deadline {
+                return Err(invalid("remote NEW actual service busy before MStore"));
+            }
+            let attempt_deadline = (now + Duration::from_millis(5)).min(service_deadline);
+            if let Some(service) = service.try_lock_until(attempt_deadline) {
+                let database = service.listener_open_guard();
+                drop(service);
+                require_live()?;
+                if Instant::now() >= service_deadline {
+                    return Err(invalid("remote NEW actual service busy before MStore"));
+                }
+                break database;
+            }
+        };
         let member = {
             let store = loop {
                 parent.check()?;

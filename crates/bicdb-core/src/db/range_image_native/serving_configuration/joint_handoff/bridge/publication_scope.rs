@@ -152,8 +152,16 @@ impl NativeJointPreparedPublicationScope<'_> {
         if let Some(original) = &self.registered_identity {
             original.require_current(self.database, self.store)?;
         }
-        for (index, expected) in self.catalogue.decisions() {
-            self.committed.require_current_metadata_only()?;
+        let decisions = self.catalogue.decisions();
+        if decisions.is_empty() {
+            return Ok(());
+        }
+        // Check the sealed decision against the same immutable topology once
+        // per scan. Keep checking the original request and MStore point as
+        // each actual history entry is read under this journal.
+        self.committed.require_current_metadata_only()?;
+        for (index, expected) in decisions {
+            self.committed.require_metadata_request_and_point()?;
             if *index == 0 || *index > actual.range_index() {
                 return Err(invalid(
                     "publication retained resolution exceeds actual native materialized cut",
@@ -185,7 +193,7 @@ impl NativeJointPreparedPublicationScope<'_> {
                 ));
             }
         }
-        Ok(())
+        self.committed.require_metadata_request_and_point()
     }
     /// Called ONLY after explicitly reading the current source contract again
     /// after the native write. The old lineage is a comparison baseline, not

@@ -2828,7 +2828,13 @@ pub(crate) fn pg_available_extension_rows(db: &BicDb) -> Result<Vec<BTreeMap<Str
         .collect())
 }
 
-pub(crate) fn pg_extension_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+pub(crate) fn pg_extension_rows(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    use crate::foreign_data::{
+        load_foreign_catalog, load_legacy_postgres_fdw, POSTGRES_FDW, POSTGRES_FDW_VERSION,
+    };
     let mut rows = vec![virtual_row([
         ("oid", SqlValue::Int(PLPGSQL_EXTENSION_OID)),
         ("extname", SqlValue::String("plpgsql".to_string())),
@@ -2839,10 +2845,20 @@ pub(crate) fn pg_extension_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlVa
         ("extconfig", SqlValue::Null),
         ("extcondition", SqlValue::Null),
     ])];
+    let foreign = load_foreign_catalog(db, transaction)?;
+    let installed = foreign.postgres_fdw();
+    let legacy = if installed.is_none() {
+        load_legacy_postgres_fdw(db, transaction)?
+    } else {
+        None
+    };
     rows.extend(
         list_extensions(db)?
             .into_iter()
-            .filter(|extension| !extension.name.eq_ignore_ascii_case("plpgsql"))
+            .filter(|extension| {
+                !extension.name.eq_ignore_ascii_case("plpgsql") && extension.name != POSTGRES_FDW
+            })
+            .chain(legacy)
             .map(|extension| {
                 virtual_row([
                     (
@@ -2879,7 +2895,70 @@ pub(crate) fn pg_extension_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlVa
                 ])
             }),
     );
+    if let Some((_, extension)) = installed {
+        rows.push(virtual_row([
+            ("oid", SqlValue::Int(stable_name_hash(90_000, POSTGRES_FDW))),
+            ("extname", SqlValue::String(POSTGRES_FDW.into())),
+            ("extowner", SqlValue::Int(role_oid(&extension.owner))),
+            (
+                "extnamespace",
+                SqlValue::Int(namespace_oid(&extension.schema)),
+            ),
+            ("extrelocatable", SqlValue::Bool(false)),
+            ("extversion", SqlValue::String(POSTGRES_FDW_VERSION.into())),
+            ("extconfig", SqlValue::Null),
+            ("extcondition", SqlValue::Null),
+        ]));
+    }
     Ok(rows)
+}
+
+pub(crate) fn append_postgres_fdw_dependencies(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+    rows: &mut Vec<BTreeMap<String, SqlValue>>,
+) -> Result<()> {
+    use crate::foreign_data::{
+        load_foreign_catalog, POSTGRES_FDW, SERVER_CATALOG_OID, WRAPPER_CATALOG_OID,
+    };
+    let catalog = load_foreign_catalog(db, transaction)?;
+    let Some((wrapper, _)) = catalog.postgres_fdw() else {
+        return Ok(());
+    };
+    let dependency = |classid, oid, refclassid, refobjid, kind: &str| {
+        virtual_row([
+            ("classid", SqlValue::Int(classid)),
+            ("objid", SqlValue::Int(oid)),
+            ("objsubid", SqlValue::Int(0)),
+            ("refclassid", SqlValue::Int(refclassid)),
+            ("refobjid", SqlValue::Int(refobjid)),
+            ("refobjsubid", SqlValue::Int(0)),
+            ("deptype", SqlValue::String(kind.into())),
+        ])
+    };
+    rows.push(dependency(
+        WRAPPER_CATALOG_OID,
+        wrapper.oid,
+        PG_EXTENSION_CATALOG_OID,
+        stable_name_hash(90_000, POSTGRES_FDW),
+        "e",
+    ));
+    rows.extend(
+        catalog
+            .servers
+            .iter()
+            .filter(|server| server.wrapper == POSTGRES_FDW)
+            .map(|server| {
+                dependency(
+                    SERVER_CATALOG_OID,
+                    server.oid,
+                    WRAPPER_CATALOG_OID,
+                    wrapper.oid,
+                    "n",
+                )
+            }),
+    );
+    Ok(())
 }
 
 type PgDependRows = std::sync::Arc<Vec<BTreeMap<String, SqlValue>>>;

@@ -4138,7 +4138,7 @@ pub(crate) fn virtual_rows(
             }
             Ok(rows)
         }
-        "pg_extension" => pg_extension_rows(db),
+        "pg_extension" => pg_extension_rows(db, transaction),
         "pg_available_extensions" => pg_available_extension_rows(db),
         "pg_class" => pg_class_rows(db),
         "pg_attribute" => pg_attribute_rows(db),
@@ -4198,7 +4198,11 @@ pub(crate) fn virtual_rows(
         "pg_conversion" => Ok(Vec::new()),
         "pg_cast" => pg_cast_rows(db),
         "pg_init_privs" | "pg_transform" => Ok(Vec::new()),
-        "pg_depend" => pg_depend_rows(db),
+        "pg_depend" => {
+            let mut rows = pg_depend_rows(db)?;
+            append_postgres_fdw_dependencies(db, transaction, &mut rows)?;
+            Ok(rows)
+        }
         "pg_db_role_setting" => pg_db_role_setting_rows(db, transaction),
         "pg_inherits" => pg_inherits_rows(db),
         "pg_largeobject_metadata" => {

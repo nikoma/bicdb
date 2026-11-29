@@ -279,6 +279,10 @@ enum Command {
     },
     Init {
         path: PathBuf,
+        /// Initialize a new standalone ServerPaged store with durable
+        /// PostgreSQL concurrent-index identities.
+        #[arg(long)]
+        postgres_concurrent_indexes: bool,
         #[arg(long)]
         encrypted: bool,
         #[arg(long)]
@@ -3690,19 +3694,38 @@ fn main() -> Result<()> {
         }
         Command::Init {
             path,
+            postgres_concurrent_indexes,
             encrypted,
             key,
             key_env,
         } => {
-            let db = if encrypted {
+            let mut config = DbConfig::default();
+            if postgres_concurrent_indexes {
+                match std::fs::read_dir(&path) {
+                    Ok(mut entries) => {
+                        if entries.next().transpose()?.is_some() {
+                            bail!("--postgres-concurrent-indexes requires a new or empty database directory");
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+                config = config
+                    .with_storage_mode(StorageMode::ServerPaged)
+                    .with_fsync(true);
+            }
+            let mut db = if encrypted {
                 BicDb::open_with_encryption(
                     &path,
-                    DbConfig::default(),
+                    config,
                     required_passphrase_config(key, key_env, "BICDB_KEY", "database encryption")?,
                 )?
             } else {
-                BicDb::open(&path)?
+                BicDb::open_with_config(&path, config)?
             };
+            if postgres_concurrent_indexes {
+                db.activate_local_namespace_identity_v1()?;
+            }
             db.flush()?;
             println!("Initialized BicDB at {}", path.display());
             if encrypted {

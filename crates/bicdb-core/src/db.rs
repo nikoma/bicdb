@@ -77,12 +77,22 @@ pub use flashback::{
 mod commit_resolution;
 mod fts_build;
 mod paged_btree_reindex;
+mod paged_concurrent_index;
+#[doc(hidden)]
+pub use paged_concurrent_index::{
+    Baseline as PagedConcurrentIndexBaseline, BaselineBatch as PagedConcurrentIndexBaselineBatch,
+    PagedConcurrentIndexBuildWait, PagedConcurrentIndexCatalogState, PagedConcurrentIndexDrop,
+    PagedConcurrentIndexPublication, PagedConcurrentIndexValidation,
+    PagedConcurrentIndexValidationBatch, PagedConcurrentSqlIndex, PagedConcurrentSqlIndexIdentity,
+    Reservation as PagedConcurrentIndexReservation,
+};
+
 mod paged_full_text_reindex;
 pub use commit_resolution::{CommitResolution, INCARNATION_JOURNAL};
 mod fts_query;
 mod index_binding;
 mod index_build;
-use index_binding::load_btree_bindings;
+use index_binding::load_index_binding_catalog;
 mod integrity_reservations;
 mod pitr_maintenance;
 mod range_image_final_pointer;
@@ -4133,6 +4143,10 @@ pub struct BicDb {
     // Loaded on first raw/bulk admission and kept in step with checkpoint
     // publication. The key is the logical build name, the value its table.
     paged_btree_writer_fences: Mutex<Option<BTreeMap<String, String>>>,
+    // Unpublished build reservations are intentionally separate from the
+    // executable catalog and from every list of indexes maintained by DML.
+    paged_concurrent_index_reservations: BTreeMap<String, paged_concurrent_index::Reservation>,
+    live_paged_concurrent_sql_builds: Arc<paged_concurrent_index::LiveSqlBuilds>,
     // ONLY this BicDb owns a strong token; metadata leases receive Weak.
     native_metadata_open_lifetime: Arc<()>,
     config: DbConfig,
@@ -10018,6 +10032,8 @@ struct IndexCatalog {
     indexes: Vec<IndexDefinition>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     btree_bindings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    paged_concurrent_index_reservations: Vec<paged_concurrent_index::Reservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decimal_predicate_semantics_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -11005,6 +11021,7 @@ impl BicDb {
         storage::initialize_backup_write_gate(&path)?;
 
         let encryption = encryption::open_runtime(&path, encryption_config, config.fsync)?;
+        let format_capabilities = format::read_or_legacy_metadata(&path)?.feature_flags;
         let decimal_admission =
             decimal_predicate::check_open_admission(&path, &encryption, &effective_mode, &config)?;
         if effective_mode == StorageMode::ServerPaged
@@ -11042,8 +11059,24 @@ impl BicDb {
             load_fts_generation_catalog(&path.join(DEFAULT_FTS_GENERATION_CATALOG))?;
         // Recovery exports can explicitly omit secondary index definitions.
         // Their atomic binding catalog lives in the same optional file.
+        let reservation_fenced = format_capabilities
+            .contains(format::PAGED_CONCURRENT_INDEX_RESERVATION_V1)
+            || format_capabilities.contains(format::PAGED_ORDINARY_INDEX_CONCURRENT_DROP_V1);
+        let mut index_binding_catalog = if config.load_secondary_indexes || reservation_fenced {
+            load_index_binding_catalog(&path.join(DEFAULT_INDEX_CATALOG), &encryption)?
+        } else {
+            IndexCatalog::default()
+        };
+        let paged_concurrent_index_reservations = paged_concurrent_index::take_reservations(
+            &mut index_binding_catalog,
+            &fts_generations.indexes,
+            &format_capabilities,
+            paged_records.is_some()
+                && config.load_secondary_indexes
+                && format_capabilities.contains(format::LOCAL_NAMESPACE_IDENTITY_FEATURE_FLAG),
+        )?;
         let btree_bindings = if config.load_secondary_indexes {
-            load_btree_bindings(&path.join(DEFAULT_INDEX_CATALOG), &encryption)?
+            index_binding_catalog.btree_bindings
         } else {
             BTreeMap::new()
         };
@@ -11104,7 +11137,6 @@ impl BicDb {
             load_replication_state(&path, &config.replication, tx_recovery.last_commit_seq)?;
         open_trace!("tx_recovery");
         let mut metas = load_catalog(&path.join(DEFAULT_COLLECTION_CATALOG), &encryption)?;
-        let format_capabilities = format::read_or_legacy_metadata(&path)?.feature_flags;
         let local_namespace_identity_active =
             format_capabilities.contains(format::LOCAL_NAMESPACE_IDENTITY_FEATURE_FLAG);
         let native_collection_birth_active =
@@ -11216,6 +11248,13 @@ impl BicDb {
         if let Some(paged) = paged_records.as_ref() {
             paged.set_collection_aliases(storage_aliases.clone());
         }
+        let ready_private_indexes = paged_concurrent_index::ready_indexes_for_replay(
+            &paged_concurrent_index_reservations,
+            &metas,
+            paged_records.as_deref(),
+            &config,
+            tx_recovery.last_commit_seq,
+        )?;
         let mut collections = FxHashMap::default();
         let mut segment_replay = SegmentReplayIndex::default();
         // Which collections carry secondary indexes — read early because the
@@ -11738,6 +11777,7 @@ impl BicDb {
             &mut collections,
             paged_records.as_ref(),
             &paged_durable_defs,
+            &ready_private_indexes,
         )?;
         // In paged mode the row-recovery value is now spent, but the same WAL
         // may also contain committed broker-outbox frames. Do not truncate it
@@ -11969,6 +12009,8 @@ impl BicDb {
             durability: durability.clone(),
             incarnation: incarnation.clone(),
             paged_btree_writer_fences: Mutex::new(None),
+            paged_concurrent_index_reservations,
+            live_paged_concurrent_sql_builds: Arc::default(),
             _directory_lock: Some(Arc::new(directory_lock)),
             native_metadata_open_lifetime: Arc::new(()),
             config,
@@ -14658,6 +14700,7 @@ impl BicDb {
 
     pub(super) fn drop_collection_inner(&mut self, name: &str) -> Result<bool> {
         validate_collection_name(name)?;
+        self.require_no_concurrent_index_baseline(name)?;
         if !self.collections.contains_key(name) {
             return Ok(false);
         }
@@ -14784,6 +14827,7 @@ impl BicDb {
                     .any(|index| index.read().definition.collection == collection)
         };
         if !bypass_is_sound
+            || self.has_concurrent_index_baseline(Some(collection))
             || self
                 .has_paged_btree_writer_fence(Some(collection))
                 .unwrap_or(true)
@@ -22463,6 +22507,7 @@ fn apply_unmaterialized_transaction_log(
     // B-tree index definitions per collection, so replayed writes maintain the
     // durable index entries exactly as the live commit path does.
     paged_durable_defs: &FxHashMap<String, Vec<PagedDurableIndexDef>>,
+    ready_private_indexes: &FxHashMap<String, paged_concurrent_index::ReadyIndex>,
 ) -> Result<()> {
     let mut replayed_collections = FxHashSet::default();
     // MVCC stamps are commit_seq values, so replay committed transactions in
@@ -22545,10 +22590,17 @@ fn apply_unmaterialized_transaction_log(
                     // Logical replay uses the same structural admission as
                     // every writer; durable redo never grants a steal waiver.
                     let (xid, _) = paged.begin();
-                    let index_defs = paged_durable_defs
+                    let published = paged_durable_defs
                         .get(&write.collection)
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
+                    let mut index_defs = std::borrow::Cow::Borrowed(published);
+                    if let Some(ready) = ready_private_indexes
+                        .get(&write.collection)
+                        .filter(|ready| commit_seq > ready.after_commit_seq)
+                    {
+                        index_defs.to_mut().push(ready.definition.clone());
+                    }
                     let pre_snapshot = bicdb_page::Snapshot {
                         xid: 0,
                         xmax: xid,
@@ -22572,7 +22624,7 @@ fn apply_unmaterialized_transaction_log(
                                     paged,
                                     xid,
                                     &write.collection,
-                                    index_defs,
+                                    &index_defs,
                                     previous.as_ref(),
                                     record,
                                     Some((locator, xid)),
@@ -22585,7 +22637,7 @@ fn apply_unmaterialized_transaction_log(
                                         paged,
                                         xid,
                                         &write.collection,
-                                        index_defs,
+                                        &index_defs,
                                         previous,
                                         &write.record_id,
                                     )?;
@@ -27044,6 +27096,7 @@ fn build_compact_impact_blocks(
 
 /// A secondary index whose entries are durably maintained in the page store,
 /// in the same paged transaction as the rows they describe.
+#[derive(Clone)]
 struct PagedDurableIndexDef {
     name: String,
     fields: Vec<IndexField>,

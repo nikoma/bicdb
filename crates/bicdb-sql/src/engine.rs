@@ -654,7 +654,26 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
         let Some((schema_columns, _)) = self.engine.relation_table_columns(&table, &[]) else {
             return;
         };
-        let target_types = if insert.columns.is_empty() {
+        let indirection = if crate::session::insert_targets::has_insert_indirection(insert) {
+            let table = resolve_session_relation_name_if_exists(self.engine.db_ref(), &table);
+            load_schema_shared(self.engine.db_ref(), &table)
+                .ok()
+                .flatten()
+                .and_then(|schema| {
+                    crate::session::insert_targets::InsertTargets::bind(&table, &schema, insert)
+                        .ok()
+                        .flatten()
+                })
+        } else {
+            None
+        };
+        let target_types = if let Some(indirection) = indirection {
+            indirection
+                .targets
+                .into_iter()
+                .map(|target| Some(target.value_type.pg_type))
+                .collect()
+        } else if insert.columns.is_empty() {
             schema_columns
                 .iter()
                 .map(|(_, pg_type)| pg_type.clone())

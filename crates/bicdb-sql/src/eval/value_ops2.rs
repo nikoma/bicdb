@@ -2646,14 +2646,20 @@ pub(crate) fn cast_value_to_domain_array(
                 .collect::<Result<Vec<_>>>()
                 .map(JsonValue::Array),
             value => cast_value_to_domain_scalar(json_to_sql_value(&value), scalar_type)
-                .map(sql_value_to_json),
+                .map(composite_array_element_json),
         }
     }
 
     if matches!(value, SqlValue::Null) {
         return Ok(SqlValue::Null);
     }
-    let value = cast_value_to_array(value, "text")?;
+    // Typed elements can already carry a composite or other non-text value.
+    // Run the domain's base input path on them without first serializing them
+    // as text. Raw PostgreSQL array literals still use the array input parser.
+    let value = match value {
+        SqlValue::Json(value) => SqlValue::Json(value),
+        value => cast_value_to_array(value, "text")?,
+    };
     let scalar_type = UserTypeColumnSchema {
         array: false,
         ..user_type.clone()

@@ -721,16 +721,15 @@ impl ClusterDataNodeService {
             admission.require_local_open_preparation(self)?;
         }
         let database = checked_database_read(&self.db, &self.storage_policy)?;
-        // A certain protected remote Open with a first window does no work
-        // between here and its own kernel owner proof that needs the full
-        // lineage. Refusing recovery or finding no activation writes nothing.
-        // Both recovery and a new activation still prove the actual owner with
-        // this same database guard and Store, then check it under the native
-        // journal. Keep the early current-owner proof when refsync could write
-        // and on all other Open paths.
+        // A certain protected remote Open does no work before its own
+        // kernel owner proof that needs the full lineage. Recovery-only
+        // attempts still re-prove that original owner and its actual durable
+        // activation under the native journal before installation.
+        // Keep the early full owner proof when refsync could write and on
+        // all other Open paths.
         let skip_refsync = admission.is_protected_remote_open()
             && !self.range_writes.needs_native_joint_activation_refsync();
-        if skip_refsync && admission.has_protected_remote_open_window() {
+        if skip_refsync {
             actual.require_phase_writer_lifetime(&actual.writer_domain.phase_owner())?;
         } else {
             actual.require_original_phase_owner(&database, &self.range_writes)?;

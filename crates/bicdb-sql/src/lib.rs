@@ -6628,6 +6628,11 @@ mod cell_rows_tests;
 /// column or function name, else ?column?). `None` when the SQL does not
 /// parse as one query or its select list has a wildcard.
 pub fn query_output_column_names(sql: &str) -> Option<Vec<String>> {
+    query_output_column_names_for_profile(sql, oracle::POSTGRES_PROFILE)
+}
+
+/// Output names from already lowered SQL in the selected wire profile.
+pub fn query_output_column_names_for_profile(sql: &str, profile: &str) -> Option<Vec<String>> {
     use sqlparser::ast::{SelectItem, SetExpr, Statement};
     let statements =
         sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, sql)
@@ -6650,7 +6655,13 @@ pub fn query_output_column_names(sql: &str) -> Option<Vec<String>> {
         .projection
         .iter()
         .map(|item| match item {
-            SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
+            SelectItem::ExprWithAlias { alias, .. } => {
+                Some(if oracle::is_oracle_profile(profile) {
+                    alias.value.clone()
+                } else {
+                    ident_value(alias)
+                })
+            }
             SelectItem::UnnamedExpr(expr) => Some(select_expr_column_name(expr)),
             _ => None,
         })

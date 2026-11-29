@@ -1,3 +1,6 @@
+mod geometric_support;
+use geometric_support::GeometryDisplay;
+
 use bicdb_core::BicDb;
 use bicdb_sql::{SqlSession, SqlValue};
 
@@ -24,7 +27,8 @@ fn postgres_geometric_constructors_accessors_and_transforms_match() {
                         polygon('(0,0),(4,2)'::box)",
             )
             .unwrap()
-            .rows,
+            .rows
+            .with_geometry_display(),
         vec![vec![
             string("(2,1)"),
             string("(2,1)"),
@@ -58,7 +62,8 @@ fn postgres_geometric_constructors_accessors_and_transforms_match() {
                         length('abc'::text)",
             )
             .unwrap()
-            .rows,
+            .rows
+            .with_geometry_display(),
         vec![vec![
             string("(2,1)"),
             string("[(4,2),(0,0)]"),
@@ -90,7 +95,8 @@ fn postgres_geometric_constructors_accessors_and_transforms_match() {
                         '(0,0),(2,2)'::box # '(1,1),(3,3)'::box",
             )
             .unwrap()
-            .rows,
+            .rows
+            .with_geometry_display(),
         vec![vec![
             string("(4,6)"),
             string("(-2,-2)"),
@@ -119,7 +125,8 @@ fn postgres_geometric_operators_match_for_constants_and_rows() {
                         ?| '[(0,0),(0,3)]'::lseg",
             )
             .unwrap()
-            .rows,
+            .rows
+            .with_geometry_display(),
         vec![vec![
             SqlValue::Float(5.0),
             SqlValue::Float(5.0),
@@ -143,7 +150,8 @@ fn postgres_geometric_operators_match_for_constants_and_rows() {
                             '((1,0),(1,1),(0,0))'::polygon",
             )
             .unwrap()
-            .rows,
+            .rows
+            .with_geometry_display(),
         vec![vec![
             SqlValue::Bool(false),
             SqlValue::Bool(true),
@@ -175,7 +183,8 @@ fn postgres_geometric_operators_match_for_constants_and_rows() {
                         '(0,0),(2,2)'::box && '(1,1),(3,3)'::box",
             )
             .unwrap()
-            .rows,
+            .rows
+            .with_geometry_display(),
         vec![vec![SqlValue::Bool(true); 8]],
     );
 
@@ -197,7 +206,8 @@ fn postgres_geometric_operators_match_for_constants_and_rows() {
                         '{0,1,0}'::line ## '[(0,2),(3,2)]'::lseg",
             )
             .unwrap()
-            .rows,
+            .rows
+            .with_geometry_display(),
         vec![vec![
             SqlValue::Float(5.0),
             SqlValue::Float(3.0),
@@ -240,7 +250,8 @@ fn postgres_geometric_operators_match_for_constants_and_rows() {
                  ORDER BY id",
             )
             .unwrap()
-            .rows,
+            .rows
+            .with_geometry_display(),
         vec![vec![string("hit")]],
     );
 }

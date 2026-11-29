@@ -77,7 +77,7 @@ impl<'db> SqlEngine<'db> {
         for definition in indexes.iter().filter(|definition| {
             definition.kind == IndexKind::Spatial
                 && definition.fields.first().is_some_and(|field| {
-                    matches!(field, IndexField::MetadataPath(path) if path.first().is_some_and(|name| name.starts_with("$bicdb_geometric_")))
+                    matches!(field, IndexField::MetadataPath(path) if path.first().is_some_and(|name| name.starts_with(EXACT_GEOMETRIC_PROJECTION_PREFIX)))
                 })
         }) {
             let Some((index, position)) = schema.indexes.iter().find_map(|index| {
@@ -98,7 +98,8 @@ impl<'db> SqlEngine<'db> {
                 continue;
             };
             let source_expression = parse_routine_expr(source_expression_text)?;
-            let Some(indexed_type) = projected_expr_pg_type(&source_expression, Some(schema)) else {
+            let Some(indexed_type) = stored_geometric_index_column_type(&source_expression, schema)
+            else {
                 continue;
             };
             let bound = if full_text_index_expression_matches(source_expression_text, left) {
@@ -117,7 +118,7 @@ impl<'db> SqlEngine<'db> {
                 || !self.expr_is_bound_without_table_row(bound)?
                 || !geometric_index_operator_supported(
                     &index.access_method,
-                    &indexed_type,
+                    indexed_type,
                     "<->",
                     "point",
                 )

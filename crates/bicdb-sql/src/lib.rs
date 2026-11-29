@@ -93,6 +93,8 @@ mod identity;
 pub mod oracle;
 mod partition_info;
 mod pg_condition_names;
+mod pg_keywords;
+pub mod pg_notification;
 pub mod sql_text;
 mod stack_depth;
 mod string_constants;
@@ -269,7 +271,10 @@ mod user_aggregates;
 mod user_casts;
 pub use application_copy::{copy_application_tables, ApplicationCopyReport};
 pub(crate) use constraint_nulls::*;
-pub use role_settings::role_session_settings;
+pub use role_settings::{
+    capture_current_catalog_setting, login_session_defaults,
+    resolve_role_setting_subject_for_replay, role_session_settings, CatalogSettingCapture,
+};
 pub(crate) use routine_overloads::*;
 mod statement_cache;
 pub use schema_meta::*;
@@ -291,7 +296,7 @@ mod identifier_truncation;
 mod inheritance;
 mod max_stack_depth;
 mod timeout_guc;
-pub use timeout_guc::postgres_timeout_milliseconds;
+pub use timeout_guc::{normalize_startup_timeout, postgres_timeout_milliseconds};
 mod only_rewrite;
 mod persistence_ddl;
 mod pg_encoding;
@@ -3286,10 +3291,22 @@ pub enum SqlValue {
     JsonText(PgJsonText),
     Json(std::sync::Arc<JsonValue>),
     Geometry(Geometry),
+    #[serde(skip_deserializing, serialize_with = "serialize_sql_pg_geometric")]
+    PgGeometric(std::sync::Arc<PgGeometric>),
     TsQuery(#[serde(serialize_with = "serialize_sql_tsquery")] PgTsQuery),
     Composite(SqlComposite),
     #[serde(skip_deserializing, serialize_with = "serialize_sql_lob")]
     OracleLob(std::sync::Arc<oracle::lobs::Value>),
+}
+
+fn serialize_sql_pg_geometric<S>(
+    value: &PgGeometric,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(&value.to_postgres_text())
 }
 
 fn serialize_sql_lob<S>(
@@ -3425,6 +3442,15 @@ fn sql_value_memory_estimate(value: &SqlValue) -> usize {
         SqlValue::JsonText(value) => value.raw.len() + value.parsed.to_string().len(),
         SqlValue::Json(value) => value.to_string().len(),
         SqlValue::Geometry(value) => format!("{value:?}").len(),
+        SqlValue::PgGeometric(value) => {
+            std::mem::size_of::<PgGeometric>()
+                + match value.as_ref() {
+                    PgGeometric::Path { points, .. } | PgGeometric::Polygon { points } => points
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<PgPoint>()),
+                    _ => 0,
+                }
+        }
         SqlValue::Composite(value) => value
             .fields
             .iter()
@@ -3500,6 +3526,7 @@ impl SqlValue {
             Self::JsonText(value) => value.raw.clone(),
             Self::Json(value) => crate::jsonb::compact_jsonb_cell_text(value),
             Self::Geometry(value) => value.to_wkt(),
+            Self::PgGeometric(value) => value.to_postgres_text(),
             Self::Composite(value) => value.to_postgres_text(),
         }
     }
@@ -3775,7 +3802,7 @@ struct ColumnSchema {
     vector_dim: Option<usize>,
     #[serde(default)]
     default_sequence: Option<String>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_column_default_value")]
     default_value: Option<SqlValue>,
     #[serde(default)]
     default_expr: Option<String>,
@@ -3787,6 +3814,23 @@ struct ColumnSchema {
     /// or read (named and NOT VALID not-null constraints, ...).
     #[serde(default, skip_serializing_if = "ColumnAttributes::is_default")]
     attributes: ColumnAttributes,
+}
+
+// Catalog defaults retain the historical scalar-string layout. Geometry
+// text here is replay input, so it is independent of output precision.
+fn serialize_column_default_value<S>(
+    value: &Option<SqlValue>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match value {
+        Some(SqlValue::PgGeometric(geometry)) => {
+            serializer.serialize_some(&geometry.to_postgres_roundtrip_text())
+        }
+        _ => value.serialize(serializer),
+    }
 }
 
 /// Catalog-level attributes of a column (see [`ColumnSchema::attributes`]).
@@ -4560,6 +4604,11 @@ struct RoleSchema {
     /// Session defaults set by `ALTER ROLE ... SET` (`pg_db_role_setting`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     settings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    database_settings: BTreeMap<String, BTreeMap<String, String>>,
+    /// Cluster defaults set by ALTER ROLE ALL, stored with the bootstrap identity.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    global_settings: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -4638,6 +4687,10 @@ pub enum DatabaseDdl {
         name: String,
         setting: String,
         value: Option<String>,
+    },
+    SetSettingFromCurrent {
+        name: String,
+        setting: String,
     },
     /// `ALTER DATABASE name RESET ALL`.
     ResetAllSettings {

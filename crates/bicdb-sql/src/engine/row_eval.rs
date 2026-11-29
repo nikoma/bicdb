@@ -347,6 +347,8 @@ impl<'db> SqlEngine<'db> {
                     self.env_or_registered_expr_type(left, env, row.keys().map(String::as_str));
                 let right_type =
                     self.env_or_registered_expr_type(right, env, row.keys().map(String::as_str));
+                let [left_type, right_type] =
+                    money_comparison_operand_types(left, right, [left_type, right_type]);
                 reject_comparison_for_db(
                     self.db_ref(),
                     left_type.as_deref(),
@@ -617,6 +619,8 @@ impl<'db> SqlEngine<'db> {
                     env,
                     context.column_keys().iter().map(String::as_str),
                 );
+                let [left_type, right_type] =
+                    money_comparison_operand_types(left, right, [left_type, right_type]);
                 reject_comparison_for_db(
                     self.db_ref(),
                     left_type.as_deref(),
@@ -719,6 +723,8 @@ impl<'db> SqlEngine<'db> {
                     }
                     let left_type = self.row_expr_pg_type(left, context);
                     let right_type = self.row_expr_pg_type(right, context);
+                    let [left_type, right_type] =
+                        money_comparison_operand_types(left, right, [left_type, right_type]);
                     reject_comparison_for_db(
                         self.db_ref(),
                         left_type.as_deref(),
@@ -2583,6 +2589,8 @@ impl<'db> SqlEngine<'db> {
                         self.record_outer_operand_type(table, alias, schema, outer_row, left);
                     let right_type =
                         self.record_outer_operand_type(table, alias, schema, outer_row, right);
+                    let [left_type, right_type] =
+                        money_comparison_operand_types(left, right, [left_type, right_type]);
                     reject_comparison_for_db(
                         self.db_ref(),
                         left_type.as_deref(),
@@ -2817,6 +2825,8 @@ impl<'db> SqlEngine<'db> {
                         right,
                         row.keys().map(String::as_str),
                     );
+                    let [left_type, right_type] =
+                        money_comparison_operand_types(left, right, [left_type, right_type]);
                     reject_comparison_for_db(
                         self.db_ref(),
                         left_type.as_deref(),

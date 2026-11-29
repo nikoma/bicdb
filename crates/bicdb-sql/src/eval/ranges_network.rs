@@ -4228,7 +4228,8 @@ pub(crate) fn compare_expr_values_resolved(
     schema: Option<&TableSchema>,
     types: [Option<String>; 2],
 ) -> Result<Option<bool>> {
-    let [left_expr_type, right_expr_type] = types;
+    let [left_expr_type, right_expr_type] =
+        money_comparison_operand_types(left_expr, right_expr, types);
     reject_undefined_comparison(left_expr_type.as_deref(), op, right_expr_type.as_deref())?;
     if matches!(
         op,
@@ -4471,4 +4472,40 @@ pub(crate) fn compare_expr_values_resolved(
         }));
     }
     compare_values(left, op, right)
+}
+
+/// Only a SQL constant can take the known MONEY operand's type. An
+/// explicitly typed text value or a column with unresolved metadata cannot.
+pub(crate) fn money_comparison_literal(expr: &Expr) -> Option<&ValueWithSpan> {
+    let Expr::Value(literal) = unwrap_nested_expr(expr) else {
+        return None;
+    };
+    matches!(
+        literal.value,
+        Value::Null
+            | Value::SingleQuotedString(_)
+            | Value::EscapedStringLiteral(_)
+            | Value::UnicodeStringLiteral(_)
+            | Value::DollarQuotedString(_)
+    )
+    .then_some(literal)
+}
+
+pub(crate) fn money_comparison_operand_types(
+    left: &Expr,
+    right: &Expr,
+    [mut left_type, mut right_type]: [Option<String>; 2],
+) -> [Option<String>; 2] {
+    if left_type.as_deref() == Some("money")
+        && money_comparison_literal(right).is_some()
+        && !oracle::simple_case::enabled()
+    {
+        right_type = Some("money".into());
+    } else if right_type.as_deref() == Some("money")
+        && money_comparison_literal(left).is_some()
+        && !oracle::simple_case::enabled()
+    {
+        left_type = Some("money".into());
+    }
+    [left_type, right_type]
 }

@@ -6,12 +6,73 @@ use super::*;
 /// applied. The caller still owns catalog access while capturing the source
 /// and applying the batch. The snapshot enumerates candidates and the page
 /// writer gate establishes which heap versions are safe to index.
-struct PagedBTreeBackfillBatch {
+pub(super) struct PagedBTreeBackfillSource {
     paged: Arc<crate::paged_collection::PagedRecords>,
     physical_collection: String,
-    source: bicdb_page::PinnedSnapshot,
+    source: Arc<bicdb_page::PinnedSnapshot>,
+}
+
+pub(super) struct PagedBTreeBackfillBatch {
+    paged: Arc<crate::paged_collection::PagedRecords>,
+    physical_collection: String,
+    source: Arc<bicdb_page::PinnedSnapshot>,
     rows: Vec<(Record, bicdb_page::TupleLocator, bicdb_page::Xid)>,
     max_row_bytes: usize,
+}
+
+impl PagedBTreeBackfillSource {
+    pub(super) fn pin(paged: Arc<crate::paged_collection::PagedRecords>, collection: &str) -> Self {
+        let physical_collection = paged.physical_collection(collection).into_owned();
+        let source = paged.pin_transaction_snapshot();
+        Self {
+            paged,
+            physical_collection,
+            source,
+        }
+    }
+
+    pub(super) fn scan_index(
+        &self,
+        physical_index: &str,
+        after_raw: Option<&[u8]>,
+        limits: PagedBTreeBuildLimits,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>, crate::paged_collection::IndexEntryRef)>> {
+        self.paged.scan_physical_index_batch_after_raw(
+            self.source.snapshot(),
+            physical_index,
+            after_raw,
+            limits.max_batch_rows,
+            limits.max_batch_bytes,
+        )
+    }
+
+    pub(super) fn belongs_to_page_store(
+        &self,
+        paged: &Arc<crate::paged_collection::PagedRecords>,
+    ) -> bool {
+        Arc::ptr_eq(&self.paged, paged)
+    }
+
+    pub(super) fn scan(
+        &self,
+        after_id: Option<&str>,
+        limits: PagedBTreeBuildLimits,
+    ) -> Result<PagedBTreeBackfillBatch> {
+        let rows = self.paged.scan_physical_batch_after_with_heads(
+            self.source.snapshot(),
+            &self.physical_collection,
+            after_id,
+            limits.max_batch_rows,
+            limits.max_batch_bytes,
+        )?;
+        Ok(PagedBTreeBackfillBatch {
+            paged: self.paged.clone(),
+            physical_collection: self.physical_collection.clone(),
+            source: self.source.clone(),
+            rows,
+            max_row_bytes: limits.max_batch_bytes,
+        })
+    }
 }
 
 impl PagedBTreeBackfillBatch {
@@ -21,22 +82,18 @@ impl PagedBTreeBackfillBatch {
         after_id: Option<&str>,
         limits: PagedBTreeBuildLimits,
     ) -> Result<Self> {
-        let physical_collection = paged.physical_collection(collection).into_owned();
-        let source = paged.store().pin_latest_snapshot();
-        let rows = paged.scan_physical_batch_after_with_heads(
-            source.snapshot(),
-            &physical_collection,
-            after_id,
-            limits.max_batch_rows,
-            limits.max_batch_bytes,
-        )?;
-        Ok(Self {
-            paged,
-            physical_collection,
-            source,
-            rows,
-            max_row_bytes: limits.max_batch_bytes,
-        })
+        PagedBTreeBackfillSource::pin(paged, collection).scan(after_id, limits)
+    }
+
+    pub(super) fn last_id(&self) -> Option<&str> {
+        self.rows.last().map(|(record, _, _)| record.id.as_str())
+    }
+
+    pub(super) fn belongs_to_page_store(
+        &self,
+        paged: &Arc<crate::paged_collection::PagedRecords>,
+    ) -> bool {
+        Arc::ptr_eq(&self.paged, paged)
     }
 
     fn apply(
@@ -44,6 +101,17 @@ impl PagedBTreeBackfillBatch {
         db: &BicDb,
         definition: &IndexDefinition,
         durable: &PagedDurableIndexDef,
+    ) -> Result<u64> {
+        self.apply_cancellable(db, definition, durable, None, false)
+    }
+
+    pub(super) fn apply_cancellable(
+        self,
+        db: &BicDb,
+        definition: &IndexDefinition,
+        durable: &PagedDurableIndexDef,
+        cancellation: Option<&CancellationToken>,
+        only_missing: bool,
     ) -> Result<u64> {
         let mut indexed = 0;
         let applied = db.in_paged_transaction(|paged, xid| {
@@ -61,10 +129,13 @@ impl PagedBTreeBackfillBatch {
             // scanned records and TID hints without another descent. Otherwise
             // select the latest committed row under the same writer gate as
             // the entry insert. A deleted row must not be reintroduced.
-            let refetch = (source.xmax != xid || !source.in_flight.is_empty())
+            let latest = (only_missing || source.xmax != xid || !source.in_flight.is_empty())
                 .then(|| paged.latest_snapshot());
             for (scanned, head, head_xmin) in self.rows {
-                let (record, hint) = match &refetch {
+                if let Some(cancellation) = cancellation {
+                    cancellation.check()?;
+                }
+                let (record, hint) = match &latest {
                     None => (scanned, Some((head, head_xmin))),
                     Some(snapshot) => {
                         let Some(record) = paged.get_physical_record_with_limit(
@@ -82,6 +153,20 @@ impl PagedBTreeBackfillBatch {
                 if !record_matches_index_predicate(&record, definition)? {
                     continue;
                 }
+                if only_missing {
+                    let key = encode_index_key(&record_index_key(&record, &durable.fields));
+                    if paged
+                        .get_index_entry(
+                            latest.as_ref().expect("latest snapshot for repair"),
+                            &durable.name,
+                            &key,
+                            &record.id,
+                        )?
+                        .is_some()
+                    {
+                        continue;
+                    }
+                }
                 apply_paged_index_upsert(
                     paged,
                     xid,
@@ -92,6 +177,9 @@ impl PagedBTreeBackfillBatch {
                     hint,
                 )?;
                 indexed += 1;
+            }
+            if let Some(cancellation) = cancellation {
+                cancellation.check()?;
             }
             Ok(())
         })?;
@@ -393,6 +481,7 @@ impl BicDb {
         owner: Option<TransactionId>,
     ) -> Result<PagedBTreeBuildState> {
         self.ensure_writable("begin paged B-tree build")?;
+        self.require_unreserved_paged_index_name(&definition.name)?;
         limits.validate()?;
         validate_index_definition(&definition)?;
         self.ensure_collection(&definition.collection)?;
@@ -554,6 +643,7 @@ impl BicDb {
         now_ms: u64,
         owner: Option<TransactionId>,
     ) -> Result<PagedBTreeBuildAdvance> {
+        self.require_unreserved_paged_index_name(index)?;
         let mut state = self.load_paged_btree_build(index, limits)?;
         if state.phase == PagedBTreeBuildPhase::Complete {
             return Ok(PagedBTreeBuildAdvance::Complete(state));
@@ -998,6 +1088,7 @@ impl BicDb {
         source_signature: &str,
         require_matching_source: bool,
     ) -> Result<FullTextBuildProgress> {
+        self.require_unreserved_paged_index_name(index)?;
         let _build = self.lock_full_text_build(index);
         self.check_recovery_state()?;
         if self.paged_records.is_none() {
@@ -2111,6 +2202,7 @@ impl BicDb {
         budget_documents: u64,
     ) -> Result<FullTextBuildStep> {
         self.ensure_writable("full-text build step")?;
+        self.require_unreserved_paged_index_name(&definition.name)?;
         if definition.kind != IndexKind::FullText {
             return Err(BicDbError::Index(format!(
                 "index `{}` is not full-text",

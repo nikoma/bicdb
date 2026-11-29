@@ -2632,7 +2632,10 @@ impl BicDb {
     pub fn paged_records_handle(&self) -> Option<Arc<crate::paged_collection::PagedRecords>> {
         let paged = self.paged_records.as_ref()?;
         let _admission = self.serializable_commit_admission.try_read()?;
-        if self.has_paged_btree_writer_fence(None).unwrap_or(true) {
+        if self.has_concurrent_index_baseline(None)
+            || self.has_concurrent_sql_index_reservation(None)
+            || self.has_paged_btree_writer_fence(None).unwrap_or(true)
+        {
             return None;
         }
 
@@ -2886,6 +2889,7 @@ impl BicDb {
     /// SQL uses this only before the new table has any pending data writes.
     pub fn create_empty_btree_index(&mut self, definition: IndexDefinition) -> Result<()> {
         self.ensure_writable("initialize empty B-tree index")?;
+        self.require_unreserved_paged_index_name(&definition.name)?;
         if self.write_locks.shards.iter().any(|shard| {
             shard
                 .lock()
@@ -2956,6 +2960,7 @@ impl BicDb {
         owner: Option<TransactionId>,
     ) -> Result<IndexMaintenanceReport> {
         self.ensure_writable("create index online")?;
+        self.require_unreserved_paged_index_name(&definition.name)?;
         validate_index_definition(&definition)?;
         self.ensure_collection(&definition.collection)?;
         self.validate_secure_index_definition(&definition)?;

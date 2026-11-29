@@ -3529,7 +3529,7 @@ pub(crate) fn eval_record_aggregate_function_value(
     if let Some(value) = eval_network_function_value(&name, &args, &arg_types)? {
         return Ok(value);
     }
-    if let Some(value) = eval_json_function_call_value(function, &args)? {
+    if let Some(value) = eval_json_function_call_value(function, &args, &arg_types)? {
         return Ok(value);
     }
     if let Some(value) = crate::eval_xml_function_value(&name, &args, Some(&arg_types))? {

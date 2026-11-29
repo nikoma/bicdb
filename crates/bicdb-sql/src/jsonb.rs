@@ -4,7 +4,7 @@
 //! it does not recognize return `Ok(None)` so the evaluator can continue
 //! dispatching through the other function families.
 
-use crate::{JsonPathElement, PgJsonText, Result, SqlError, SqlValue};
+use crate::{JsonPathElement, PgJsonText, PgTimestamp, Result, SqlError, SqlValue};
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 use sqlparser::ast::{
     BinaryOperator, DataType, Expr, Function, FunctionArg, FunctionArgumentClause,
@@ -362,12 +362,52 @@ pub(crate) fn eval_json_function_value(name: &str, args: &[SqlValue]) -> Result<
     Ok(Some(value))
 }
 
+/// PostgreSQL JSON uses an ISO date/time separator and at least hours and
+/// minutes in the numeric timezone offset, regardless of DateStyle.
+fn json_timestamp_text(value: &str, pg_type: &str) -> Result<Option<String>> {
+    let text = match pg_type {
+        "timestamp" => PgTimestamp::from_postgres_text(value, false)
+            .map_err(|error| crate::eval::postgres_timestamp_input_error(value, error))?
+            .to_iso_text(false),
+        "timestamptz" => {
+            let timestamp = crate::eval::parse_timestamptz(value)
+                .map_err(|error| crate::eval::postgres_timestamptz_input_error(value, error))?;
+            crate::eval::render_timestamptz(timestamp)
+        }
+        _ => return Ok(None),
+    };
+    let Some((date, time)) = text.split_once(' ') else {
+        return Ok(Some(text)); // infinity and -infinity
+    };
+    let (clock, era) = time
+        .strip_suffix(" BC")
+        .map_or((time, ""), |clock| (clock, " BC"));
+    let minutes = if pg_type == "timestamptz"
+        && clock
+            .rfind(['+', '-'])
+            .is_some_and(|sign| clock.len() - sign == 3)
+    {
+        ":00"
+    } else {
+        ""
+    };
+    Ok(Some(format!("{date}T{clock}{minutes}{era}")))
+}
+
 pub(crate) fn eval_json_function_call_value(
     function: &Function,
     args: &[SqlValue],
+    argument_types: &[Option<String>],
 ) -> Result<Option<SqlValue>> {
     let name = function.name.to_string().to_ascii_lowercase();
     let bare_name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+    if let ("to_json" | "to_jsonb", [SqlValue::String(value)], [Some(pg_type)]) =
+        (bare_name, args, argument_types)
+    {
+        if let Some(text) = json_timestamp_text(value, pg_type)? {
+            return eval_json_function_value(bare_name, &[SqlValue::String(text)]);
+        }
+    }
     let normalized_args = normalize_json_literal_arguments(function, bare_name, args)?
         .or_else(|| numeric_arguments_as_json_numbers(function, bare_name, args));
     let args = normalized_args.as_deref().unwrap_or(args);

@@ -3546,7 +3546,7 @@ impl<'db> SqlSession<'db> {
         )? {
             return Ok(value);
         }
-        if let Some(value) = eval_json_function_call_value(function, &args)? {
+        if let Some(value) = eval_json_function_call_value(function, &args, &arg_types)? {
             return Ok(value);
         }
         if let Some(value) = eval_catalog_function_value(&name, &args) {

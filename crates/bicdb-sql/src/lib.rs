@@ -135,6 +135,7 @@ mod pg_casts;
 pub use function_call::{postgres_function_call_signature, PgFunctionCallSignature};
 mod pg_large_objects;
 pub use pg_large_objects::{SqlLargeObjectSavepoint, SqlLargeObjectTransactionCleanup};
+mod operator_type_calls;
 mod pg_opclasses;
 mod pg_operators;
 mod trigram;

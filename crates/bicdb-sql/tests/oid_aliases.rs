@@ -508,3 +508,165 @@ fn operator_references_follow_explicit_catalog_search_order() {
         vec![vec![SqlValue::Int(597), SqlValue::String("||/".into())]]
     );
 }
+
+#[test]
+fn operator_reference_function_notation_is_a_typed_cast() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    let statement = r#"SELECT regoper('||/'), "pg_catalog"."regoperator"('+(integer,integer)'::text),
+                              regoper(NULL), regoper(597::oid), regoper(597::regoperator),
+                              regoper(-1), regoperator(597::regoper)"#;
+    let result = session.execute(statement).unwrap();
+    let columns = [
+        "regoper",
+        "regoperator",
+        "regoper",
+        "regoper",
+        "regoper",
+        "regoper",
+        "regoperator",
+    ];
+    assert_eq!(result.columns, columns);
+    assert_eq!(
+        result.column_types,
+        columns
+            .iter()
+            .map(|kind| Some(kind.to_string()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            SqlValue::Int(597),
+            SqlValue::Int(551),
+            SqlValue::Null,
+            SqlValue::Int(597),
+            SqlValue::Int(597),
+            SqlValue::Int(4_294_967_295),
+            SqlValue::Int(597),
+        ]]
+    );
+
+    let from = "SELECT regoper(v), pg_catalog.regoper(v)::oid FROM (VALUES ('||/'::text)) t(v)";
+    let result = session.execute(from).unwrap();
+    assert_eq!(result.columns, ["regoper", "regoper"]);
+    assert_eq!(
+        result.rows,
+        vec![vec![SqlValue::Int(597), SqlValue::Int(597)]]
+    );
+    for (sql, state) in [
+        ("SELECT regoper(597::bigint)", "42883"),
+        ("SELECT regoper(597::smallint)", "42883"),
+        ("SELECT regoper(true) WHERE false", "42883"),
+        ("SELECT regoper('not an operator')", "42602"),
+        ("SELECT regoper('+')", "42725"),
+    ] {
+        assert_eq!(session.execute(sql).unwrap_err().sqlstate(), state, "{sql}");
+    }
+    drop(session);
+    let describe = |query| bicdb_sql::infer_query_result_columns_for_describe(&db, query);
+    assert_eq!(
+        describe(statement).unwrap().unwrap(),
+        columns
+            .into_iter()
+            .map(|kind| (kind.to_string(), Some(kind.to_string())))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        describe(from).unwrap().unwrap(),
+        vec![
+            ("regoper".into(), Some("regoper".into())),
+            ("regoper".into(), Some("oid".into()))
+        ]
+    );
+    assert_eq!(
+        describe("SELECT regoper('missing')")
+            .unwrap_err()
+            .sqlstate(),
+        "42883"
+    );
+    assert_eq!(
+        describe("SELECT regoper(true) WHERE false")
+            .unwrap_err()
+            .sqlstate(),
+        "42883"
+    );
+    assert_eq!(
+        describe("SELECT regoper('missing'::text)")
+            .unwrap()
+            .unwrap(),
+        vec![("regoper".into(), Some("regoper".into()))]
+    );
+    assert_eq!(bicdb_sql::pg_type_oid_by_name("regoper"), Some(2203));
+    assert_eq!(bicdb_sql::pg_type_oid_by_name("regoperator"), Some(2204));
+}
+
+#[test]
+fn operator_reference_notation_prefers_exact_visible_routines() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session.execute(
+        "CREATE SCHEMA operator_cast_scope;
+         CREATE FUNCTION operator_cast_scope.regoper(text) RETURNS bigint LANGUAGE SQL AS 'SELECT 73::bigint';
+         CREATE FUNCTION operator_cast_scope.regoper(bigint) RETURNS int LANGUAGE SQL AS 'SELECT 94';
+         SET search_path TO operator_cast_scope, pg_catalog"
+    ).unwrap();
+    let sql = "SELECT regoper('||/')::oid, regoper('||/'::text), regoper(597::bigint),
+                      pg_catalog.regoper('||/'::text)";
+    let result = session.execute(sql).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            SqlValue::Int(597),
+            SqlValue::Int(73),
+            SqlValue::Int(94),
+            SqlValue::Int(597)
+        ]]
+    );
+    let visible_gucs = session.session_gucs().clone();
+    session
+        .execute(
+            "CREATE FUNCTION operator_cast_scope.regoper(text, integer DEFAULT 0)
+             RETURNS integer LANGUAGE SQL AS 'SELECT 42'",
+        )
+        .unwrap();
+    assert_eq!(
+        session
+            .execute("SELECT regoper('||/'::text)")
+            .unwrap_err()
+            .sqlstate(),
+        "42725"
+    );
+    assert_eq!(
+        session.execute("SELECT regoper('||/')").unwrap().rows,
+        vec![vec![SqlValue::Int(597)]]
+    );
+    session
+        .execute(
+            "DROP FUNCTION operator_cast_scope.regoper(text, integer);
+                  SET search_path TO pg_catalog, public",
+        )
+        .unwrap();
+    assert_eq!(
+        session.execute("SELECT regoper('||/'::text)").unwrap().rows,
+        vec![vec![SqlValue::Int(597)]]
+    );
+    drop(session);
+    let described = bicdb_sql::infer_query_result_columns_for_describe_with_session(
+        &db,
+        "SELECT regoper('||/'::text), pg_catalog.regoper('||/'::text)",
+        &visible_gucs,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        described,
+        vec![
+            ("regoper".into(), Some("int8".into())),
+            ("regoper".into(), Some("regoper".into()))
+        ]
+    );
+}

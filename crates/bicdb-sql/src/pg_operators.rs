@@ -178,6 +178,15 @@ fn display_type(pg_type: &str) -> &str {
     pg_cast_display_type(pg_type)
 }
 
+/// Effective PostgreSQL operator and routine search path, excluding temporary schemas.
+pub(crate) fn operator_catalog_search_path() -> Vec<String> {
+    let path = crate::search_path::active_path();
+    crate::search_path::activity_lookup_path(path.as_deref())
+        .into_iter()
+        .filter(|schema| !crate::search_path::is_temp_schema(schema))
+        .collect()
+}
+
 fn catalog_alias_oid(
     db: &BicDb,
     schema: Option<&str>,
@@ -185,16 +194,9 @@ fn catalog_alias_oid(
     signature: Option<(Option<&str>, &str)>,
     input: Option<&str>,
 ) -> Result<Option<i64>> {
-    let path = schema.map_or_else(
-        || {
-            let path = crate::search_path::active_path();
-            crate::search_path::activity_lookup_path(path.as_deref())
-                .into_iter()
-                .filter(|schema| !crate::search_path::is_temp_schema(schema))
-                .collect()
-        },
-        |schema| vec![schema.to_string()],
-    );
+    let path = schema.map_or_else(operator_catalog_search_path, |schema| {
+        vec![schema.to_string()]
+    });
     let authored = user_operators(db)?;
     let mut visible = BTreeMap::new();
     for schema in &path {

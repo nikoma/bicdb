@@ -1545,6 +1545,12 @@ impl<'db> SqlSession<'db> {
         )?;
         let _citext = crate::citext::ScalarScope::enter(citext_bound.is_some());
         let statement = citext_bound.as_deref().unwrap_or(statement);
+        let operator_casts = if let Statement::Query(query) = statement {
+            crate::operator_type_calls::bind_query(&self.sql_engine(), query)?.map(Statement::Query)
+        } else {
+            None
+        };
+        let statement = operator_casts.as_ref().unwrap_or(statement);
         // User-defined operators bind to their functions before execution.
         let bound = match crate::pg_operators::operators_to_bind(self.db_ref(), statement)? {
             Some(operators) => crate::pg_operators::bind_statement_operators(

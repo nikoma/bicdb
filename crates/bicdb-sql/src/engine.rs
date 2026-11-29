@@ -234,7 +234,9 @@ pub fn infer_query_result_columns(
             return Ok(None);
         };
         let engine = SqlEngine::new(db);
-        Ok(engine.query_output_columns(&query))
+        let bound = crate::operator_type_calls::bind_describe_query(&engine, &query, None)?;
+        let query = bound.as_deref().unwrap_or(&query);
+        Ok(engine.query_output_columns(query))
     })
 }
 
@@ -324,6 +326,11 @@ fn infer_describe_columns(
             return Ok(None);
         }
         let engine = SqlEngine::new(db);
+        let bound = crate::operator_type_calls::bind_describe_query(&engine, &query, session)?;
+        let query = bound.as_deref().unwrap_or(&query);
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            unreachable!("operator type-call binding preserves SELECT");
+        };
         let mut columns = if explicit_from
             && select.projection.iter().any(|item| {
                 matches!(
@@ -331,9 +338,9 @@ fn infer_describe_columns(
                     SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
                 )
             }) {
-            engine.query_describe_output_columns(&query)
+            engine.query_describe_output_columns(query)
         } else {
-            engine.query_output_columns(&query)
+            engine.query_output_columns(query)
         };
         if new_projection
             && columns
@@ -343,7 +350,7 @@ fn infer_describe_columns(
             return Ok(None);
         }
         if let Some(columns) = columns.as_mut() {
-            crate::citext::describe_projection_types(db, &query, session, columns)?;
+            crate::citext::describe_projection_types(db, query, session, columns)?;
         }
         Ok(columns)
     })
@@ -5865,6 +5872,8 @@ impl<'db> SqlEngine<'db> {
             .as_ref()
             .map(|_| crate::eval::suspend_expr_type_scope());
         let query = citext_bound.as_deref().unwrap_or(query);
+        let operator_casts = crate::operator_type_calls::bind_query(self, query)?;
+        let query = operator_casts.as_deref().unwrap_or(query);
         validate_comparison_signatures(self, ComparisonStatement::Query(query))?;
         let bound_units = self.bind_exact_units_scales(query)?;
         let query = bound_units.as_ref().unwrap_or(query);

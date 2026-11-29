@@ -4572,6 +4572,18 @@ pub(crate) fn acl_value(grants: Vec<PrivilegeGrant>) -> Result<SqlValue> {
     acl_value_with_grantor(grants, &current_role_name())
 }
 
+fn acl_role_name(name: &str) -> String {
+    // ACL items use their own role-name syntax and allow SQL keywords unquoted.
+    if name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        name.to_string()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
 pub(crate) fn acl_value_with_grantor(
     grants: Vec<PrivilegeGrant>,
     grantor: &str,
@@ -4587,26 +4599,22 @@ pub(crate) fn acl_value_with_grantor(
             .insert(privilege_acl_code(&grant.privilege).to_string());
     }
     let privilege_order = "arwdDxtmXUCTc";
-    let grantor = pg_quote_ident(grantor);
-    let entries = by_grantee
-        .into_iter()
-        .map(|(grantee, privileges)| {
-            let mut privileges = privileges.into_iter().collect::<Vec<_>>();
-            privileges.sort_by_key(|privilege| {
-                privilege_order
-                    .find(privilege.as_str())
-                    .unwrap_or(privilege_order.len())
-            });
-            let grantee = if grantee.eq_ignore_ascii_case("public") {
-                String::new()
-            } else {
-                pg_quote_ident(&grantee)
-            };
-            format!("{grantee}={}/{grantor}", privileges.concat())
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    Ok(SqlValue::String(format!("{{{entries}}}")))
+    let grantor = acl_role_name(grantor);
+    let entries = by_grantee.into_iter().map(|(grantee, privileges)| {
+        let mut privileges = privileges.into_iter().collect::<Vec<_>>();
+        privileges.sort_by_key(|privilege| {
+            privilege_order
+                .find(privilege.as_str())
+                .unwrap_or(privilege_order.len())
+        });
+        let grantee = if grantee.eq_ignore_ascii_case("public") {
+            String::new()
+        } else {
+            acl_role_name(&grantee)
+        };
+        format!("{grantee}={}/{grantor}", privileges.concat())
+    });
+    Ok(crate::foreign_data::text_array_value(entries))
 }
 
 pub(crate) fn privilege_acl_code(privilege: &str) -> &str {

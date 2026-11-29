@@ -846,10 +846,6 @@ impl RangeWriteStore {
                 "untracked/unfinished slots cannot acquire an abort writer-start fence",
             ));
         }
-        database.validate_native_abort_start_history(
-            source,
-            self.catalog.ranges.get(&range.id).map(|r| &r.entries),
-        )?;
         if let Some(existing) = self
             .catalog
             .native_abort_protocol
@@ -878,7 +874,14 @@ impl RangeWriteStore {
                 "abort format upgrade cannot invalidate another legacy image intent",
             ));
         }
-        database.start_native_abort_slot(command, &domain, source, range, authority)?;
+        database.start_native_abort_slot(
+            command,
+            &domain,
+            source,
+            range,
+            self.catalog.ranges.get(&range.id).map(|r| &r.entries),
+            authority,
+        )?;
         crate::format::enable_native_abort_history(&self.root)?;
         self.catalog.format_version = self.catalog.format_version.max(NATIVE_ABORT_CATALOG_FORMAT);
         self.catalog
@@ -1318,6 +1321,8 @@ impl RangeWriteStore {
                     &domain,
                     &source,
                     role.current_range(),
+                    // Recovery already proved the complete prefix under its fence.
+                    None,
                     authority,
                 )?;
                 // Import the actual newly protected restrictive start. It

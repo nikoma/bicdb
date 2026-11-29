@@ -300,18 +300,21 @@ impl BicDb {
         domain: &NativeAbortDomain,
         source: &SourceRangeImageLineage,
         current_range: &RangeDescriptor,
+        entries: Option<&BTreeMap<u64, RangeWriteLogEntry>>,
         authority: &RangeMutationAuthority<'_>,
     ) -> Result<()> {
         self.require_installed_native_writer_database_for_range(current_range)?;
         self.range_mutations.validate(command.range_id, authority)?;
-        self.validate_source_range_image_lineage_contract(
+        let (birth, store_id) = self.abort_slot_identity()?;
+        let journal = self.try_native_image_journal()?;
+        // The protected lineage, Pending check and raw history comparison
+        // must all precede slot publication under this journal guard.
+        self.require_native_abort_start_history_under_journal(
+            &journal,
             source,
             command.range_id,
-            source.range_index(),
+            entries,
         )?;
-        let (birth, store_id) = self.abort_slot_identity()?;
-        let _journal = self.try_native_image_journal()?;
-        self.validate_source_range_image_lineage(source, command.range_id, source.range_index())?;
         if self
             .read_native_range_image_record::<NativeAbortSlotRecord>(&slot_key(
                 command.range_id,

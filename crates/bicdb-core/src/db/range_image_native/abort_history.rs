@@ -81,22 +81,18 @@ impl NativeNoEffectIntentRecord {
     }
 }
 impl BicDb {
-    pub(crate) fn validate_native_abort_start_history(
+    fn require_native_abort_start_history_under_journal(
         &self,
+        journal: &NativeImageJournalGuard<'_>,
         source: &SourceRangeImageLineage,
+        range: RangeId,
         entries: Option<&BTreeMap<u64, RangeWriteLogEntry>>,
     ) -> Result<()> {
-        self.validate_source_range_image_lineage_contract(
-            source,
-            source.base.range.id,
-            source.range_index(),
-        )?;
+        journal.require_database(self)?;
+        self.validate_source_range_image_lineage(source, range, source.range_index())?;
         for (index, entry) in entries.into_iter().flat_map(|entries| entries.iter()) {
-            let actual = self.read_native_history_entry(
-                source.base.range.id,
-                source.history_generation(),
-                *index,
-            )?;
+            let actual =
+                self.read_native_history_entry(range, source.history_generation(), *index)?;
             let matches = match (entry.state, &actual.outcome) {
                 (
                     RangeWriteState::Applied,
@@ -113,11 +109,7 @@ impl BicDb {
                 ));
             }
         }
-        self.validate_source_range_image_lineage_contract(
-            source,
-            source.base.range.id,
-            source.range_index(),
-        )
+        Ok(())
     }
     pub(crate) fn persist_native_transaction_no_effect(
         &self,

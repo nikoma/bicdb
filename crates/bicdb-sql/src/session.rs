@@ -25,6 +25,7 @@ mod foreign_data_ddl;
 #[doc(hidden)]
 pub use concurrent_index_drop::{PreparedConcurrentIndexDrop, PreparedOrdinaryConcurrentIndexDrop};
 mod index_drop;
+pub(crate) use index_drop::unsupported_reindex_index_scope;
 mod inheritance_dml;
 pub(crate) mod insert_overriding;
 mod instead_of_triggers;
@@ -1279,6 +1280,7 @@ pub struct SqlSession<'db> {
     pub(crate) parent_tx: Option<&'db Transaction>,
     pub(crate) savepoints: Vec<SavepointMark>,
     active_subtransaction: bool,
+    pub(crate) implicit_simple_batch: bool,
     pub(crate) ddl_undo: Vec<DdlUndo>,
     /// Relations this transaction created or truncated, in order (COPY
     /// FREEZE's condition). Carried with the DDL undo log.
@@ -2782,6 +2784,7 @@ impl<'db> SqlSession<'db> {
             parent_tx: None,
             savepoints: Vec::new(),
             active_subtransaction: false,
+            implicit_simple_batch: false,
             ddl_undo: Vec::new(),
             fresh_relations: Vec::new(),
             settings: SqlSettings::default(),
@@ -3066,6 +3069,14 @@ impl<'db> SqlSession<'db> {
     /// Carry the transport's active savepoint into the statement session.
     pub fn with_host_subtransaction(mut self, active: bool) -> Self {
         self.active_subtransaction = active;
+        self
+    }
+
+    /// Set only for a host-owned PostgreSQL simple-query batch. Explicit
+    /// transaction blocks and extended-query execution use their own scope.
+    #[doc(hidden)]
+    pub fn with_implicit_simple_batch(mut self, active: bool) -> Self {
+        self.implicit_simple_batch = active;
         self
     }
 

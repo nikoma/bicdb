@@ -435,6 +435,10 @@ impl NativeJointMemberRelease {
                 metadata_point,
             )?;
             evidence.require_original_writer_identity(&member.writer)?;
+            // The service just checked the durable activation under its
+            // actual historical cut. Compare it to the retained exact
+            // member/decision before releasing this service guard.
+            self.require_retained_release_binding(&evidence)?;
             Ok(evidence)
         })
     }
@@ -462,14 +466,30 @@ impl NativeJointMemberRelease {
         });
         result
     }
-    fn facts_of(
+    fn require_retained_release_binding(
         &self,
         evidence: &ActualServiceNativeJointReleaseEvidence,
-    ) -> Result<NativeJointReleasePhaseFacts> {
+    ) -> Result<String> {
         evidence.require_live()?;
         evidence.committed().require_current_metadata_only()?;
         let member = self.member();
         let activation_sha256 = evidence.activation().activation_sha256()?;
+        if activation_sha256 != self.activation_sha256
+            || evidence.native().checksum_sha256() != member.native.checksum_sha256()
+            || evidence.committed().data() != self.data()
+        {
+            return Err(invalid(
+                "fresh release phase changed this member's durable activation/bridge/decision",
+            ));
+        }
+        Ok(activation_sha256)
+    }
+    fn facts_of(
+        &self,
+        evidence: &ActualServiceNativeJointReleaseEvidence,
+    ) -> Result<NativeJointReleasePhaseFacts> {
+        let activation_sha256 = self.require_retained_release_binding(evidence)?;
+        let member = self.member();
         // The durable catalogue fact, re-read from this member's own store.
         // Once the range serves again, ordinary client requests hold this
         // member's data service for the time of one apply. This read was
@@ -488,11 +508,7 @@ impl NativeJointMemberRelease {
                 .ok_or_else(|| invalid("release phase durable activation service busy"))?;
             service.durable_native_joint_activation_sha256(member.native.clone())?
         };
-        if activation_sha256 != self.activation_sha256
-            || durable.as_deref() != Some(activation_sha256.as_str())
-            || evidence.native().checksum_sha256() != member.native.checksum_sha256()
-            || evidence.committed().data() != self.data()
-        {
+        if durable.as_deref() != Some(activation_sha256.as_str()) {
             return Err(invalid(
                 "fresh release phase changed this member's durable activation/bridge/decision",
             ));
@@ -588,10 +604,10 @@ impl NativeJointMemberRelease {
             let worker = std::thread::Builder::new()
                 .name("joint-release-remote-phase".into())
                 .spawn_scoped(scope, collect);
-            let local = self.observe(host, business, phase).and_then(|local| {
-                self.facts_of(&local)?;
-                Ok(local)
-            });
+            // This admission keeps the actual observation, not emitted
+            // phase facts. Its durable binding was checked under the service
+            // guard, and the later guarded release checks it again.
+            let local = self.observe(host, business, phase);
             let window = match worker {
                 Ok(worker) => worker
                     .join()

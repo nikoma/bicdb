@@ -381,6 +381,13 @@ impl ClusterDataNodeService {
     ) -> Result<()> {
         committed.require_native_publication_metadata(db, &self.range_writes)
     }
+    pub(crate) fn checked_native_joint_release_database(
+        &self,
+    ) -> Result<parking_lot::RwLockReadGuard<'_, BicDb>> {
+        let database = checked_database_read(&self.db, &self.storage_policy)?;
+        self.require_native_catalog_database(&database)?;
+        Ok(database)
+    }
     pub(crate) fn require_fresh_native_joint_release(
         &self,
         admission: &crate::distribution_range_handoff::NativeJointReleaseAdmission,
@@ -401,13 +408,16 @@ impl ClusterDataNodeService {
         admission: &crate::distribution_range_handoff::NativeJointReleaseAdmission,
         original: &crate::distribution_range_consensus::NativeJointCatalogueActivationReceipt,
     ) -> Result<()> {
-        let database = checked_database_read(&self.db, &self.storage_policy)?;
-        self.require_native_catalog_database(&database)?;
-        admission.writer_domain().require_current(
-            &database,
-            &self.range_writes,
-            admission.native().data().activation_range(),
-        )?;
+        let database = self.checked_native_joint_release_database()?;
+        if !admission.is_protected_remote_release() {
+            admission.writer_domain().require_current(
+                &database,
+                &self.range_writes,
+                admission.native().data().activation_range(),
+            )?;
+        }
+        // The kernel revalidates the exact pre/post writer and Dropped
+        // continuity under this scope before acquiring the arm publication.
         let scope = admission.native().historical_cut_scope(&database)?;
         self.range_writes
             .arm_native_joint_from_fresh_release(&scope, admission, original)

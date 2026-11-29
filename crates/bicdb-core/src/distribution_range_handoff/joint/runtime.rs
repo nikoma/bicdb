@@ -224,21 +224,36 @@ impl NativeJointHandoffRuntime {
                     .service
                     .try_lock()
                     .ok_or_else(|| invalid("fresh joint release local service busy"))?;
-                service.require_fresh_native_joint_release(
-                    admission,
-                    crate::distribution_data::NativeJointReleaseOwnerView::Frozen(frozen),
-                )?;
-                admission.require_live()?;
                 let database_arc = service.database();
-                let database = database_arc
-                    .try_read()
-                    .ok_or_else(|| invalid("fresh survivor release actual DB busy"))?;
+                let database = if admission.is_protected_remote_release() {
+                    // No work before the definitive cut needs its own
+                    // physical proof. Hold the checked DB and service from
+                    // that cut through the exact Frozen owner transition.
+                    service.checked_native_joint_release_database()?
+                } else {
+                    service.require_fresh_native_joint_release(
+                        admission,
+                        crate::distribution_data::NativeJointReleaseOwnerView::Frozen(frozen),
+                    )?;
+                    admission.require_live()?;
+                    database_arc
+                        .try_read()
+                        .ok_or_else(|| invalid("fresh survivor release actual DB busy"))?
+                };
+                let started = std::time::Instant::now();
                 let physical = admission.native().historical_cut_scope(&database)?;
-                admission.require_local_with_scope(
+                let proved = admission.require_local_with_scope(
                     &service,
                     &physical,
                     crate::distribution_data::NativeJointReleaseOwnerView::Frozen(frozen),
-                )?;
+                );
+                crate::distribution_native_host::range_move_trace(started, || {
+                    format!(
+                        "release survivor: definitive Frozen scope ok={}",
+                        proved.is_ok()
+                    )
+                });
+                proved?;
                 let dropped = {
                     let _version = admission.native_publication_guard()?;
                     std::mem::replace(
@@ -269,7 +284,15 @@ impl NativeJointHandoffRuntime {
             invalid("fresh joint release dropped owner; same-open retry retained")
         })?;
         admission.require_live()?;
-        service.arm_fresh_native_joint_release(admission, &retained)
+        let started = std::time::Instant::now();
+        let armed = service.arm_fresh_native_joint_release(admission, &retained);
+        crate::distribution_native_host::range_move_trace(started, || {
+            format!(
+                "release survivor: arm exact Dropped scope ok={}",
+                armed.is_ok()
+            )
+        });
+        armed
     }
     pub(crate) fn new(service: Arc<Mutex<ClusterDataNodeService>>) -> Result<Self> {
         let (gate, node) = {

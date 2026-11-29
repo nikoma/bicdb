@@ -168,14 +168,14 @@ impl<'db> SqlSession<'db> {
             match action {
                 OnCommitAction::DeleteRows => {
                     // A read-only commit of an empty table writes nothing.
-                    let probe =
-                        self.execute_text_statements(&format!("SELECT 1 FROM {name} LIMIT 1"))?;
+                    let probe = self
+                        .execute_text_statements(&format!("SELECT 1 FROM {name} LIMIT 1"), false)?;
                     if !probe.rows.is_empty() {
-                        self.execute_text_statements(&format!("TRUNCATE {name}"))?;
+                        self.execute_text_statements(&format!("TRUNCATE {name}"), false)?;
                     }
                 }
                 OnCommitAction::Drop if drop_tables => {
-                    self.execute_text_statements(&format!("DROP TABLE {name}"))?;
+                    self.execute_text_statements(&format!("DROP TABLE {name}"), false)?;
                     forget_on_commit(&temp, Some(&table));
                 }
                 OnCommitAction::Drop => {}

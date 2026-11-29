@@ -879,6 +879,16 @@ fn column_statistics_target_refuses_embedded_transaction_and_text_batch() {
             .0,
             "25001"
         );
+        // The last statement still belongs to the submitted batch even
+        // when an earlier COMMIT ended its explicit transaction.
+        assert_eq!(
+            error(
+                session,
+                "BEGIN; COMMIT; ALTER TABLE ab1 ALTER a SET STATISTICS 7"
+            )
+            .0,
+            "25001"
+        );
         assert_eq!(session
             .execute("SELECT attstattarget FROM pg_attribute WHERE attrelid = 'ab1'::regclass AND attname = 'a'")
             .unwrap().rows, vec![vec![SqlValue::Null]]);

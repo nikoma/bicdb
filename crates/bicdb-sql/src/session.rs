@@ -4206,14 +4206,16 @@ impl<'db> SqlSession<'db> {
                             let _path_scope = crate::search_path::PathScope::enter(path);
                             session.conflict_arbiter_memo.borrow_mut().take();
                             drop(preprocessing_reads);
-                            last =
-                                Some(session.execute_text_statements(
-                                    bound.as_deref().unwrap_or(statement),
-                                )?);
+                            // Binding separates the text, but a standalone-only
+                            // statement still belongs to the submitted batch.
+                            last = Some(session.execute_text_statements(
+                                bound.as_deref().unwrap_or(statement),
+                                !oracle,
+                            )?);
                         }
                         last.ok_or_else(|| SqlError::InvalidSql("empty SQL statement".into()))?
                     }
-                    None => session.execute_text_statements(sql)?,
+                    None => session.execute_text_statements(sql, false)?,
                 };
                 session.apply_bytea_output(&mut result);
                 Ok(result)
@@ -4292,7 +4294,7 @@ impl<'db> SqlSession<'db> {
 
     /// Statement text through the profiled executor; a read-only transaction
     /// checks a single statement before it runs.
-    fn execute_text_statements(&mut self, sql: &str) -> Result<SqlResult> {
+    fn execute_text_statements(&mut self, sql: &str, in_text_batch: bool) -> Result<SqlResult> {
         let _random = crate::pg_random::RandomScope::enter(&self.random_state);
         let _xml_settings = crate::xml::XmlSettingsScope::enter(&self.session_gucs);
         let _preflight = self.prepare_catalog_preflight_text(sql)?;
@@ -4309,7 +4311,7 @@ impl<'db> SqlSession<'db> {
         let _authored_text_search =
             crate::fts::authored::Scope::enter(self.db_ref(), &self.session_gucs)?;
         if !self.transaction_read_only() {
-            return self.execute_profiled(sql);
+            return self.execute_profiled(sql, in_text_batch);
         }
         let options = postgres_transaction_deferrability(sql)?;
         let parse_sql = options
@@ -4323,7 +4325,7 @@ impl<'db> SqlSession<'db> {
         if let Some(statement) = statements.first() {
             self.ensure_read_only_statement(statement)?;
         }
-        self.execute_profiled(sql)
+        self.execute_profiled(sql, in_text_batch)
     }
 
     /// True only after restoring a failed preview statement's pending work.
@@ -4426,7 +4428,7 @@ impl<'db> SqlSession<'db> {
         }
     }
 
-    fn execute_profiled(&mut self, sql: &str) -> Result<SqlResult> {
+    fn execute_profiled(&mut self, sql: &str, in_text_batch: bool) -> Result<SqlResult> {
         let mut profile = SqlProfileScope::new(sql);
         let schema_generation = self.db_ref().collection_generation(SCHEMA_COLLECTION);
         let mut schema_cache = SqlSchemaSessionCacheScope::new(
@@ -4435,7 +4437,7 @@ impl<'db> SqlSession<'db> {
             &mut self.schema_cache,
             &mut self.schema_list_cache,
         );
-        let result = self.execute_inner(sql);
+        let result = self.execute_inner_with_text_batch(sql, in_text_batch);
         let schema_generation = self.db_ref().collection_generation(SCHEMA_COLLECTION);
         schema_cache.finish(
             schema_generation,
@@ -4522,6 +4524,14 @@ impl<'db> SqlSession<'db> {
     }
 
     pub(crate) fn execute_inner(&mut self, sql: &str) -> Result<SqlResult> {
+        self.execute_inner_with_text_batch(sql, false)
+    }
+
+    fn execute_inner_with_text_batch(
+        &mut self,
+        sql: &str,
+        in_text_batch: bool,
+    ) -> Result<SqlResult> {
         if self.event_trigger_ddl_depth == 0
             && !event_triggers::list_event_triggers(self.db_ref())?.is_empty()
         {
@@ -4529,12 +4539,14 @@ impl<'db> SqlSession<'db> {
             if tag == Some("CREATE INDEX") && has_concurrent_index_creation_prefix(sql) {
                 return Err(concurrent_index_creation_error(self.tx.is_some()));
             }
-            return self.with_ddl_event_triggers(tag, |session| session.execute_inner_body(sql));
+            return self.with_ddl_event_triggers(tag, |session| {
+                session.execute_inner_body(sql, in_text_batch)
+            });
         }
-        self.execute_inner_body(sql)
+        self.execute_inner_body(sql, in_text_batch)
     }
 
-    fn execute_inner_body(&mut self, sql: &str) -> Result<SqlResult> {
+    fn execute_inner_body(&mut self, sql: &str, in_text_batch: bool) -> Result<SqlResult> {
         self.cancellation.check()?;
         let _statement_transaction = crate::statement_context::StatementTransactionScope::enter(
             self.tx.as_ref().or(self.parent_tx).map(|tx| tx.id().0),
@@ -4646,7 +4658,7 @@ impl<'db> SqlSession<'db> {
             return Ok(result);
         }
 
-        if let Some(result) = self.execute_raw_alter_column_identity(sql, false)? {
+        if let Some(result) = self.execute_raw_alter_column_identity(sql, in_text_batch)? {
             return Ok(result);
         }
 

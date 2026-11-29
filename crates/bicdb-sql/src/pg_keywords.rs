@@ -23,6 +23,13 @@ pub(crate) fn accepts_column_identifier(word: &str) -> bool {
         .map_or(true, |index| matches!(KEYWORDS[index].1, b'U' | b'C'))
 }
 
+/// PostgreSQL's NonReservedWord also accepts type/function-name keywords.
+pub(crate) fn accepts_non_reserved_word(word: &str) -> bool {
+    KEYWORDS
+        .binary_search_by_key(&word, |entry| entry.0)
+        .map_or(true, |index| KEYWORDS[index].1 != b'R')
+}
+
 pub(crate) fn rows() -> Vec<Vec<SqlValue>> {
     KEYWORDS
         .iter()

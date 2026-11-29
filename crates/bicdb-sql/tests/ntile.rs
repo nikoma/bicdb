@@ -72,6 +72,11 @@ fn postgres_ntile_binds_integer_and_reports_stock_errors() {
         .unwrap()
         .rows
         .is_empty());
+    let empty = session
+        .execute("SELECT ntile(0) OVER () WHERE NULL::boolean")
+        .unwrap();
+    assert!(empty.rows.is_empty());
+    assert_eq!(empty.column_types, [Some("int4".into())]);
     session
         .execute("CREATE DOMAIN bucket_count AS integer")
         .unwrap();
@@ -85,6 +90,7 @@ fn postgres_ntile_binds_integer_and_reports_stock_errors() {
 
     for (sql, code) in [
         ("SELECT ntile(0) OVER ()", "22014"),
+        ("SELECT ntile(0) OVER () WHERE true", "22014"),
         ("SELECT ntile(-1) OVER ()", "22014"),
         ("SELECT ntile(2::bigint) OVER ()", "42883"),
         ("SELECT ntile(2147483648) OVER ()", "42883"),

@@ -87,6 +87,15 @@ impl<'db> SqlEngine<'db> {
         query: &Query,
     ) -> Result<SqlResult> {
         let mut rows = vec![SlotRow::new()];
+        if !oracle::simple_case::enabled() {
+            if let Some(selection) = &select.selection {
+                // A FROM-less SELECT supplies one implicit row. WHERE must
+                // filter that row before any window evaluates its arguments.
+                if sql_value_truth(self.eval_select_output_expr(selection)?)? != Some(true) {
+                    rows.clear();
+                }
+            }
+        }
         let mut columns = Vec::new();
         self.apply_row_windows(select, query, &mut rows, &mut columns)?;
         self.apply_row_order_by(

@@ -1530,37 +1530,39 @@ impl<'db> SqlSession<'db> {
                 let object = format!("database {name}");
                 self.require_object_ownership(&current_owner, &object, "change its owner")?;
                 self.require_settable_new_owner(&owner, &object)?;
-                save_database_owner(self.db_mut()?, &name, &owner)?;
+                if self.tx.as_ref().is_some_and(|tx| tx.has_pending_writes(DATABASE_COLLECTION)) {
+                    let mut database = self.database_for_setting_change(&name)?;
+                    database.owner = owner;
+                    self.write_database_for_setting_change(database)?;
+                } else {
+                    save_database_owner(self.db_mut()?, &name, &owner)?;
+                }
                 Ok(Some(SqlResult::command("ALTER DATABASE")))
             }
             DatabaseDdl::SetTablespace { name } => {
                 ensure_database_exists(self.db_ref(), &name)?;
                 Ok(Some(SqlResult::command("ALTER DATABASE")))
             }
-            DatabaseDdl::SetSetting { name, .. } | DatabaseDdl::ResetAllSettings { name } => {
-                // PostgreSQL: the database owner or a superuser may set its session defaults.
-                let owner = list_databases(self.db_ref())?
-                    .into_iter()
-                    .find(|database| database.name.eq_ignore_ascii_case(&name))
-                    .map(|database| database.owner)
-                    .ok_or_else(|| {
-                        SqlError::InvalidSql(format!("database \"{name}\" does not exist"))
-                    })?;
-                self.require_object_ownership(&owner, &format!("database {name}"), "alter it")?;
-                match &command {
-                    DatabaseDdl::SetSetting { setting, value, .. } => {
-                        if is_protected_security_setting(setting) {
-                            return Err(protected_security_setting_error(setting));
-                        }
-                        save_database_setting(
-                            self.db_mut()?,
-                            &name,
-                            Some(setting),
-                            value.as_deref(),
-                        )?;
-                    }
-                    _ => save_database_setting(self.db_mut()?, &name, None, None)?,
-                }
+            DatabaseDdl::SetSetting { name, setting, value } => {
+                use crate::role_settings::RoleSettingChange;
+                let change = match value {
+                    Some(value) => RoleSettingChange::Set(setting, value),
+                    None => RoleSettingChange::Reset(Some(setting)),
+                };
+                self.alter_database_session_defaults(&name, change)?;
+                Ok(Some(SqlResult::command("ALTER DATABASE")))
+            }
+            DatabaseDdl::SetSettingFromCurrent { name, setting } => {
+                self.alter_database_session_defaults(
+                    &name, crate::role_settings::RoleSettingChange::FromCurrent(setting),
+                )?;
+                Ok(Some(SqlResult::command("ALTER DATABASE")))
+            }
+            DatabaseDdl::ResetAllSettings { name } => {
+                self.alter_database_session_defaults(
+                    &name,
+                    crate::role_settings::RoleSettingChange::Reset(None),
+                )?;
                 Ok(Some(SqlResult::command("ALTER DATABASE")))
             }
             DatabaseDdl::Drop { name, if_exists, .. } => {
@@ -2390,7 +2392,7 @@ impl<'db> SqlSession<'db> {
                     || index.kind == IndexKind::Spatial
                         && index.collection.eq_ignore_ascii_case(table)
                         && index.fields.first().is_some_and(|field| {
-                            matches!(field, IndexField::MetadataPath(path) if path.first().is_some_and(|name| name.starts_with("$bicdb_geometric_")))
+                            matches!(field, IndexField::MetadataPath(path) if path.first().is_some_and(|name| is_geometric_projection_field(name)))
                         })
             })
         {
@@ -2764,10 +2766,14 @@ impl<'db> SqlSession<'db> {
     ) -> Result<SqlResult> {
         self.require_role_management_privilege("alter roles")?;
         let role_name = normalize_role_name(&ident_value(name));
-        let mut role = load_role_schema(self.db_ref(), &role_name)?.ok_or_else(|| {
-            SqlError::UndefinedRole {
-                name: role_name.clone(),
-            }
+        let pending_settings = self.role_catalog_has_pending_settings();
+        let role = if pending_settings {
+            self.role_for_setting_change(&role_name)?
+        } else {
+            load_role_schema(self.db_ref(), &role_name)?
+        };
+        let mut role = role.ok_or_else(|| SqlError::UndefinedRole {
+            name: role_name.clone(),
         })?;
         self.ensure_role_target_manageable(&role, "alter")?;
         if is_predefined_role(&role_name) {
@@ -2778,18 +2784,30 @@ impl<'db> SqlSession<'db> {
                 "ALTER ROLE of predefined role \"{role_name}\" is not supported"
             )));
         }
-        self.capture_role_undo(&role_name)?;
+        if !pending_settings {
+            self.capture_role_undo(&role_name)?;
+        }
         match operation {
             AlterRoleOperation::RenameRole { role_name: new } => {
                 let new_name = normalize_role_name(&ident_value(new));
                 ensure_unreserved_role_name(&new_name)?;
-                if role_exists(self.db_ref(), &new_name)? {
+                let duplicate = if pending_settings {
+                    self.role_for_setting_change(&new_name)?.is_some()
+                } else {
+                    role_exists(self.db_ref(), &new_name)?
+                };
+                if duplicate {
                     return Err(SqlError::DuplicateRole { name: new_name });
                 }
-                self.capture_role_undo(&new_name)?;
-                delete_role_record(self.db_mut()?, &role_name)?;
                 role.name = new_name;
-                create_role_record(self.db_mut()?, role, false)?;
+                if pending_settings {
+                    self.remove_session_role_record(&role_name)?;
+                    self.write_role_setting_record(role)?;
+                } else {
+                    self.capture_role_undo(&role.name)?;
+                    delete_role_record(self.db_mut()?, &role_name)?;
+                    create_role_record(self.db_mut()?, role, false)?;
+                }
             }
             AlterRoleOperation::WithOptions { options } => {
                 if options.iter().any(|option| {
@@ -2827,8 +2845,12 @@ impl<'db> SqlSession<'db> {
                         }
                     }
                 }
-                delete_role_record(self.db_mut()?, &role_name)?;
-                create_role_record(self.db_mut()?, role, false)?;
+                if pending_settings {
+                    self.write_role_setting_record(role)?;
+                } else {
+                    delete_role_record(self.db_mut()?, &role_name)?;
+                    create_role_record(self.db_mut()?, role, false)?;
+                }
             }
             other => {
                 return Err(SqlError::Unsupported(format!(
@@ -3314,7 +3336,7 @@ fn with_cast_type_modifiers(mut result: SqlResult, query: &Query) -> SqlResult {
 
 /// Whether `member` holds ADMIN OPTION on `role` through any chain of
 /// memberships (PostgreSQL's `is_admin_of_role`, superusers aside).
-fn role_admin_of(memberships: &[RoleMembership], member: &str, role: &str) -> bool {
+pub(crate) fn role_admin_of(memberships: &[RoleMembership], member: &str, role: &str) -> bool {
     let member = normalize_role_name(member);
     let role = normalize_role_name(role);
     if member == role {

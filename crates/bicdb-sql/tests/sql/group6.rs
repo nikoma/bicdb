@@ -2302,6 +2302,38 @@ fn plpgsql_routines_are_registered_and_missing_languages_return_undefined_object
 }
 
 #[test]
+fn postgres_routine_language_literals_preserve_decoded_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+
+    for (name, language) in [
+        ("escaped_language", r"E'\x73ql'"),
+        ("dollar_language", "$lang$sql$lang$"),
+        ("unicode_language", r"U&'s\0071l'"),
+    ] {
+        session
+            .execute(&format!(
+                "CREATE FUNCTION {name}() RETURNS int AS 'SELECT 17' LANGUAGE {language}"
+            ))
+            .unwrap();
+        assert_eq!(
+            session.execute(&format!("SELECT {name}()")).unwrap().rows,
+            [[SqlValue::Int(17)]]
+        );
+    }
+    for language in ["E'SQL'", "$lang$SQL$lang$", r"U&'S\0051L'"] {
+        let error = session
+            .execute(&format!(
+                "CREATE PROCEDURE missing_language() AS 'SELECT 17' LANGUAGE {language}"
+            ))
+            .unwrap_err();
+        assert_eq!(error.sqlstate(), "42704");
+        assert_eq!(error.to_string(), "language \"SQL\" does not exist");
+    }
+}
+
+#[test]
 fn postgres_create_function_returns_table_is_metadata_only() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = BicDb::open(dir.path()).unwrap();

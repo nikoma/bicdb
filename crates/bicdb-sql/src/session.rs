@@ -81,6 +81,7 @@ mod primary_key_updates;
 mod privilege_projection;
 mod raw_ddl_analyze;
 mod raw_index_fts;
+pub(crate) use raw_index_fts::role_admin_of;
 mod read_only;
 mod row_assignments;
 mod row_triggers;
@@ -173,6 +174,24 @@ pub(crate) fn is_trusted_postgres_extension(name: &str) -> bool {
 /// The temporary-object schema of backend `pid`.
 pub fn temp_schema_for_backend(pid: i32) -> String {
     format!("pg_temp_{pid}")
+}
+
+/// PostgreSQL stores application names as clipped, printable ASCII identifiers.
+pub fn postgres_application_name(name: &str) -> String {
+    let mut end = name.len().min(63);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut result = String::with_capacity(end);
+    for byte in name.as_bytes()[..end].iter().copied() {
+        if (32..=126).contains(&byte) {
+            result.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(result, "\\x{byte:02x}");
+        }
+    }
+    result
 }
 
 pub fn is_protected_security_setting(name: &str) -> bool {
@@ -283,7 +302,7 @@ pub(crate) fn bind_trusted_security_settings(
     }
 }
 
-fn protected_security_setting_error(name: &str) -> SqlError {
+pub(crate) fn protected_security_setting_error(name: &str) -> SqlError {
     SqlError::BicDb(BicDbError::Authorization(format!(
         "{name} is a protected session attribute"
     )))
@@ -1258,6 +1277,8 @@ pub struct SqlSession<'db> {
     pub(crate) fresh_relations: Vec<String>,
     pub(crate) settings: SqlSettings,
     pub(crate) session_gucs: Arc<HashMap<String, String>>,
+    pub(crate) catalog_setting_capture: Option<CatalogSettingCapture>,
+    startup_gucs: Option<Arc<HashMap<String, String>>>,
     pub(crate) guc_transaction_start: Option<SqlSessionGucSnapshot>,
     pub(crate) transaction_timestamp_micros: Option<i64>,
     pub(crate) guc_local_restore: HashMap<String, Option<String>>,
@@ -1313,6 +1334,7 @@ pub struct SqlSession<'db> {
 pub struct SqlSessionGucState {
     settings: SqlSettings,
     session_gucs: Arc<HashMap<String, String>>,
+    startup_gucs: Option<Arc<HashMap<String, String>>>,
     transaction_start: Option<SqlSessionGucSnapshot>,
     transaction_timestamp_micros: Option<i64>,
     local_restore: HashMap<String, Option<String>>,
@@ -1364,6 +1386,17 @@ impl SqlSessionGucState {
         if !is_protected_security_setting(&key) {
             Arc::make_mut(&mut self.session_gucs).insert(key, value);
         }
+    }
+
+    /// Records the authenticated connection's defaults at login.
+    pub fn set_startup_gucs(&mut self, mut defaults: HashMap<String, String>) {
+        strip_protected_security_settings(&mut defaults);
+        Arc::make_mut(&mut self.session_gucs).extend(
+            defaults
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+        self.startup_gucs = Some(Arc::new(defaults));
     }
 
     fn strip_protected_security_settings(&mut self) {
@@ -1443,6 +1476,9 @@ impl SqlSessionGucState {
     /// savepoints) share until a setting changes.
     pub fn note_shared_maps(&self, counted: &mut FxHashSet<usize>) {
         counted.insert(Arc::as_ptr(&self.session_gucs) as usize);
+        if let Some(defaults) = &self.startup_gucs {
+            counted.insert(Arc::as_ptr(defaults) as usize);
+        }
         if let Some(start) = &self.transaction_start {
             counted.insert(Arc::as_ptr(&start.session_gucs) as usize);
         }
@@ -1466,6 +1502,12 @@ impl SqlSessionGucState {
     ) -> usize {
         std::mem::size_of::<Self>()
             .saturating_add(map_estimate(&self.session_gucs))
+            .saturating_add(
+                self.startup_gucs
+                    .as_ref()
+                    .map(&mut map_estimate)
+                    .unwrap_or_default(),
+            )
             .saturating_add(
                 self.transaction_start
                     .as_ref()
@@ -2466,6 +2508,7 @@ pub(crate) struct SavepointMark {
     pub(crate) transaction: bicdb_core::TransactionRollbackMark,
     pub(crate) pg_large_objects: SqlLargeObjectSavepoint,
     pub(crate) ddl_undo_len: usize,
+    pub(crate) notifications_len: usize,
     pub(crate) settings: SqlSettings,
     pub(crate) session_gucs: Arc<HashMap<String, String>>,
     pub(crate) guc_local_restore: HashMap<String, Option<String>>,
@@ -2734,6 +2777,8 @@ impl<'db> SqlSession<'db> {
             fresh_relations: Vec::new(),
             settings: SqlSettings::default(),
             session_gucs: Arc::new(HashMap::new()),
+            catalog_setting_capture: None,
+            startup_gucs: None,
             guc_transaction_start: None,
             transaction_timestamp_micros: None,
             guc_local_restore: HashMap::new(),
@@ -2764,6 +2809,9 @@ impl<'db> SqlSession<'db> {
     /// `ALTER DATABASE name SET setting = value` defaults: any setting this session has not set itself
     /// starts at the database's value, and `RESET` returns to it (PostgreSQL's per-database defaults).
     pub(crate) fn apply_database_setting_defaults(&mut self) {
+        if self.startup_gucs.is_some() {
+            return;
+        }
         let name = current_database_from_gucs(&self.session_gucs);
         let Ok(settings) = database_settings(self.db_ref(), &name) else {
             return;
@@ -2897,6 +2945,7 @@ impl<'db> SqlSession<'db> {
     fn install_session_guc_state(&mut self, state: SqlSessionGucState) {
         self.settings = state.settings;
         self.session_gucs = state.session_gucs;
+        self.startup_gucs = state.startup_gucs;
         self.guc_transaction_start = state.transaction_start;
         self.transaction_timestamp_micros = state.transaction_timestamp_micros;
         self.guc_local_restore = state.local_restore;
@@ -2915,6 +2964,7 @@ impl<'db> SqlSession<'db> {
         let mut state = SqlSessionGucState {
             settings: self.settings,
             session_gucs: std::mem::take(&mut self.session_gucs),
+            startup_gucs: std::mem::take(&mut self.startup_gucs),
             transaction_start: self.guc_transaction_start.take(),
             transaction_timestamp_micros: self.transaction_timestamp_micros.take(),
             local_restore: std::mem::take(&mut self.guc_local_restore),
@@ -3169,6 +3219,7 @@ impl<'db> SqlSession<'db> {
         SqlSessionGucState {
             settings: self.settings,
             session_gucs: self.session_gucs.clone(),
+            startup_gucs: self.startup_gucs.clone(),
             transaction_start: self.guc_transaction_start.clone(),
             transaction_timestamp_micros: self.transaction_timestamp_micros,
             local_restore: self.guc_local_restore.clone(),
@@ -3309,6 +3360,7 @@ impl<'db> SqlSession<'db> {
         &mut self,
         execute: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        let notifications_len = self.pending_notifications.len();
         if let Some(transaction) = self.tx.as_ref().map(Transaction::rollback_mark) {
             let large_objects = self.pg_large_objects.savepoint()?;
             let ddl_undo_len = self.ddl_undo.len();
@@ -3316,6 +3368,7 @@ impl<'db> SqlSession<'db> {
             let mut gucs = self.session_guc_state();
             let result = execute(self);
             if result.is_err() {
+                self.pending_notifications.truncate(notifications_len);
                 self.pg_large_objects.restore(large_objects)?;
                 if let Some(tx) = self.tx.as_mut() {
                     tx.rollback_to_mark(transaction)?;
@@ -3341,6 +3394,7 @@ impl<'db> SqlSession<'db> {
                 Ok(result)
             }
             Err(error) => {
+                self.pending_notifications.truncate(notifications_len);
                 self.rollback_current_transaction()?;
                 Err(error)
             }
@@ -5498,6 +5552,7 @@ impl<'db> SqlSession<'db> {
             transaction: tx.rollback_mark(),
             pg_large_objects: self.pg_large_objects.savepoint()?,
             ddl_undo_len: self.ddl_undo.len(),
+            notifications_len: self.pending_notifications.len(),
             settings: self.settings,
             session_gucs: self.session_gucs.clone(),
             guc_local_restore: self.guc_local_restore.clone(),
@@ -5535,6 +5590,8 @@ impl<'db> SqlSession<'db> {
         self.session_gucs = session_gucs;
         self.guc_local_restore = guc_local_restore;
         self.guc_local_settings_restore = guc_local_settings_restore;
+        self.pending_notifications
+            .truncate(self.savepoints[position].notifications_len);
         self.savepoints.truncate(position + 1);
         descriptor_rollback?;
         write_rollback?;
@@ -6462,9 +6519,10 @@ impl<'db> SqlSession<'db> {
     pub(crate) fn apply_ddl_undo(&mut self, undo: DdlUndo) -> Result<()> {
         match undo {
             DdlUndo::RestoreRole { name, previous } => {
-                delete_role_record(self.db_mut()?, &name)?;
                 if let Some(role) = previous {
-                    create_role_record(self.db_mut()?, role, false)?;
+                    save_role_record(self.db_mut()?, role)?;
+                } else {
+                    delete_role_record(self.db_mut()?, &name)?;
                 }
             }
             DdlUndo::RestoreMembership {
@@ -7388,21 +7446,9 @@ impl<'db> SqlSession<'db> {
             Arc::make_mut(&mut self.session_gucs).retain(|key, _| {
                 preserved.contains(&key.as_str())
                     || key == POSTGRES_VERSION_BANNER_GUC
-                    || key.starts_with(crate::datestyle_output::STARTUP_DEFAULT_PREFIX)
                     || is_protected_security_setting(key)
             });
-            // Settings given at connection start reset to those values.
-            let defaults = self
-                .session_gucs
-                .iter()
-                .filter_map(|(key, value)| {
-                    key.strip_prefix(crate::datestyle_output::STARTUP_DEFAULT_PREFIX)
-                        .map(|name| (name.to_string(), value.clone()))
-                })
-                .collect::<Vec<_>>();
-            for (name, value) in defaults {
-                Arc::make_mut(&mut self.session_gucs).insert(name, value);
-            }
+            self.restore_startup_gucs();
             self.settings = SqlSettings::default();
             return Ok(targets);
         }
@@ -7433,7 +7479,10 @@ impl<'db> SqlSession<'db> {
     }
 
     fn apply_database_setting_default(&mut self, setting: &str) {
-        if self.session_gucs.contains_key(setting) || is_protected_security_setting(setting) {
+        if self.startup_gucs.is_some()
+            || self.session_gucs.contains_key(setting)
+            || is_protected_security_setting(setting)
+        {
             return;
         }
         let name = current_database_from_gucs(&self.session_gucs);
@@ -7509,21 +7558,7 @@ impl<'db> SqlSession<'db> {
             | "max_stack_depth"
             | "timezone" => {
                 // A setting given at connection start resets to that value.
-                let startup = self
-                    .session_gucs
-                    .get(&format!(
-                        "{}{setting}",
-                        crate::datestyle_output::STARTUP_DEFAULT_PREFIX
-                    ))
-                    .cloned();
-                match startup {
-                    Some(value) => {
-                        Arc::make_mut(&mut self.session_gucs).insert(setting.clone(), value);
-                    }
-                    None => {
-                        Arc::make_mut(&mut self.session_gucs).remove(&setting);
-                    }
-                }
+                self.reset_session_guc_value(&setting);
                 // Output and text search read these per thread.
                 crate::set_extra_float_digits(crate::extra_float_digits_setting(
                     &self.session_gucs,
@@ -7534,7 +7569,7 @@ impl<'db> SqlSession<'db> {
                 Ok(())
             }
             other if planner_gucs::is_planner_guc(other) => {
-                Arc::make_mut(&mut self.session_gucs).remove(other);
+                self.reset_session_guc_value(other);
                 Ok(())
             }
             "bicdb.vector_search" => {
@@ -7555,7 +7590,7 @@ impl<'db> SqlSession<'db> {
                 "parameter \"{setting}\" cannot be changed"
             )))),
             other if other.contains('.') => {
-                Arc::make_mut(&mut self.session_gucs).remove(other);
+                self.reset_session_guc_value(other);
                 Ok(())
             }
             other => Err(SqlError::Unsupported(format!(
@@ -7565,10 +7600,35 @@ impl<'db> SqlSession<'db> {
         Ok(targets)
     }
 
+    fn reset_session_guc_value(&mut self, name: &str) {
+        let gucs = Arc::make_mut(&mut self.session_gucs);
+        if let Some(value) = self
+            .startup_gucs
+            .as_ref()
+            .and_then(|defaults| defaults.get(name))
+        {
+            gucs.insert(name.to_string(), value.clone());
+        } else {
+            gucs.remove(name);
+        }
+    }
+
+    fn restore_startup_gucs(&mut self) {
+        if let Some(defaults) = &self.startup_gucs {
+            Arc::make_mut(&mut self.session_gucs).extend(
+                defaults
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone())),
+            );
+        }
+    }
+
     fn discard_all(&mut self) -> Result<()> {
         if self.in_transaction() {
-            return Err(SqlError::InvalidSql(
-                "DISCARD ALL cannot run inside a transaction block".to_string(),
+            return Err(SqlError::data_exception_public(
+                "25001",
+                "DISCARD ALL cannot run inside a transaction block",
+                None,
             ));
         }
         let transport: Vec<_> = [SESSION_CLIENT_ADDRESS_GUC, SESSION_CLIENT_HOST_GUC]
@@ -7621,6 +7681,7 @@ impl<'db> SqlSession<'db> {
                 .insert("bicdb.sql_profile".to_string(), sql_profile);
         }
         Arc::make_mut(&mut self.session_gucs).extend(transport);
+        self.restore_startup_gucs();
         self.guc_transaction_start = None;
         self.transaction_timestamp_micros = None;
         self.guc_local_restore.clear();

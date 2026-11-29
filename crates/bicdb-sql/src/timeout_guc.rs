@@ -21,6 +21,11 @@ pub(crate) fn is_timeout(name: &str) -> bool {
     )
 }
 
+/// Validates a timeout supplied in the PostgreSQL startup packet.
+pub fn normalize_startup_timeout(name: &str, value: &str) -> Result<Option<String>> {
+    is_timeout(name).then(|| normalize(name, value)).transpose()
+}
+
 /// Millisecond duration for a previously assigned PostgreSQL timeout.
 pub fn postgres_timeout_milliseconds(value: &str) -> Option<u32> {
     u32::try_from(parse(value).ok()?).ok()

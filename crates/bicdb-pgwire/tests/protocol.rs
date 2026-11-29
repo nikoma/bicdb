@@ -5667,6 +5667,104 @@ fn dynamic_column_oid_is_value_independent() {
 }
 
 #[test]
+fn describing_postgres_command_portals_has_no_execution_side_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let path = dir.path().to_path_buf();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        bicdb_pgwire::handle_client(stream, path).unwrap();
+    });
+
+    let mut client = TcpStream::connect(address).unwrap();
+    startup(&mut client);
+    read_until_ready(&mut client);
+
+    let table_count = "SELECT count(*) FROM pg_class WHERE relname = 'portal_describe_rows'";
+    for (statement, probe, before, after, executed_status) in [
+        (
+            "CREATE TABLE portal_describe_rows(id int PRIMARY KEY)",
+            table_count,
+            "0",
+            "1",
+            b'I',
+        ),
+        (
+            "SET application_name = 'portal describe test'",
+            "SHOW application_name",
+            "",
+            "portal describe test",
+            b'I',
+        ),
+        ("BEGIN", "SELECT 1", "1", "1", b'T'),
+    ] {
+        send_parse(&mut client, "portal_command", statement, &[]);
+        send_bind(&mut client, "", "portal_command", &[]);
+        send_describe_portal(&mut client, "");
+        send_sync(&mut client);
+        let (tags, status) = read_tags_until_ready(&mut client);
+        assert_eq!(tags, [b'1', b'2', b'n'], "{statement}");
+        assert_eq!(status, b'I', "{statement}");
+        send_query(&mut client, probe);
+        assert_eq!(read_query_rows(&mut client), vec![vec![before]], "{probe}");
+
+        send_bind(&mut client, "", "portal_command", &[]);
+        send_describe_portal(&mut client, "");
+        send_execute(&mut client, "");
+        send_sync(&mut client);
+        let (tags, status) = read_tags_until_ready(&mut client);
+        assert!(
+            tags.contains(&b'n') && tags.contains(&b'C') && !tags.contains(&b'E'),
+            "{statement}: {tags:?}"
+        );
+        assert_eq!(status, executed_status, "{statement}");
+        send_query(&mut client, probe);
+        assert_eq!(read_query_rows(&mut client), vec![vec![after]], "{probe}");
+        send_close(&mut client, b'S', "portal_command");
+        send_sync(&mut client);
+        assert!(!read_tags_until_ready(&mut client).0.contains(&b'E'));
+    }
+    send_query(&mut client, "ROLLBACK");
+    assert_eq!(read_tags_until_ready(&mut client).1, b'I');
+    for (format, oid, id) in [("JSON", 114, 1), ("XML", 142, 2)] {
+        let sql = format!(
+            "EXPLAIN (ANALYZE, FORMAT {format}) INSERT INTO portal_describe_rows VALUES ({id})"
+        );
+        let probe = format!("SELECT count(*) FROM portal_describe_rows WHERE id = {id}");
+        send_parse(&mut client, "portal_explain", &sql, &[]);
+        send_describe_statement(&mut client, "portal_explain");
+        send_sync(&mut client);
+        let (rows, oids) = read_query_rows_and_oids(&mut client);
+        assert!(rows.is_empty());
+        assert_eq!(oids, vec![oid]);
+        send_query(&mut client, &probe);
+        assert_eq!(read_query_rows(&mut client), vec![vec!["0"]]);
+
+        send_bind(&mut client, "", "portal_explain", &[]);
+        send_describe_portal(&mut client, "");
+        send_sync(&mut client);
+        let (rows, oids) = read_query_rows_and_oids(&mut client);
+        assert!(rows.is_empty());
+        assert_eq!(oids, vec![oid]);
+        send_query(&mut client, &probe);
+        assert_eq!(read_query_rows(&mut client), vec![vec!["0"]]);
+
+        send_bind(&mut client, "", "portal_explain", &[]);
+        send_execute(&mut client, "");
+        send_sync(&mut client);
+        assert_eq!(read_query_rows(&mut client).len(), 1);
+        send_query(&mut client, &probe);
+        assert_eq!(read_query_rows(&mut client), vec![vec!["1"]]);
+        send_close(&mut client, b'S', "portal_explain");
+        send_sync(&mut client);
+        assert!(!read_tags_until_ready(&mut client).0.contains(&b'E'));
+    }
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn extended_query_with_select_describes_rows_before_execute() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

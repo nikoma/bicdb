@@ -10201,6 +10201,7 @@ thread_local! {
 #[cfg(test)]
 mod partition_correlation_tests {
     use super::*;
+    use bicdb_core::DbConfig;
 
     fn set_up(session: &mut SqlSession<'_>) {
         for sql in [

@@ -347,8 +347,11 @@ impl<'db> SqlEngine<'db> {
                     self.env_or_registered_expr_type(left, env, row.keys().map(String::as_str));
                 let right_type =
                     self.env_or_registered_expr_type(right, env, row.keys().map(String::as_str));
-                let [left_type, right_type] =
-                    money_comparison_operand_types(left, right, [left_type, right_type]);
+                let [left_type, right_type] = money_comparison_operand_types(
+                    left,
+                    right,
+                    [left_type.as_deref(), right_type.as_deref()],
+                );
                 reject_comparison_for_db(
                     self.db_ref(),
                     left_type.as_deref(),
@@ -374,7 +377,7 @@ impl<'db> SqlEngine<'db> {
                 {
                     numeric_combine_pg_type(left_type.as_deref(), right_type.as_deref())
                 } else {
-                    left_type.clone().or_else(|| right_type.clone())
+                    left_type.or(right_type).map(str::to_owned)
                 };
                 // character = text resolves to text = text in PostgreSQL: the
                 // character side loses its trailing padding, the text side
@@ -619,8 +622,11 @@ impl<'db> SqlEngine<'db> {
                     env,
                     context.column_keys().iter().map(String::as_str),
                 );
-                let [left_type, right_type] =
-                    money_comparison_operand_types(left, right, [left_type, right_type]);
+                let [left_type, right_type] = money_comparison_operand_types(
+                    left,
+                    right,
+                    [left_type.as_deref(), right_type.as_deref()],
+                );
                 reject_comparison_for_db(
                     self.db_ref(),
                     left_type.as_deref(),
@@ -646,7 +652,7 @@ impl<'db> SqlEngine<'db> {
                 {
                     numeric_combine_pg_type(left_type.as_deref(), right_type.as_deref())
                 } else {
-                    left_type.clone().or_else(|| right_type.clone())
+                    left_type.or(right_type).map(str::to_owned)
                 };
                 let Some(pg_type) = pg_type else {
                     return self.eval_slot_row_truth(row, context, expr);
@@ -723,8 +729,11 @@ impl<'db> SqlEngine<'db> {
                     }
                     let left_type = self.row_expr_pg_type(left, context);
                     let right_type = self.row_expr_pg_type(right, context);
-                    let [left_type, right_type] =
-                        money_comparison_operand_types(left, right, [left_type, right_type]);
+                    let [left_type, right_type] = money_comparison_operand_types(
+                        left,
+                        right,
+                        [left_type.as_deref(), right_type.as_deref()],
+                    );
                     reject_comparison_for_db(
                         self.db_ref(),
                         left_type.as_deref(),
@@ -2589,8 +2598,11 @@ impl<'db> SqlEngine<'db> {
                         self.record_outer_operand_type(table, alias, schema, outer_row, left);
                     let right_type =
                         self.record_outer_operand_type(table, alias, schema, outer_row, right);
-                    let [left_type, right_type] =
-                        money_comparison_operand_types(left, right, [left_type, right_type]);
+                    let [left_type, right_type] = money_comparison_operand_types(
+                        left,
+                        right,
+                        [left_type.as_deref(), right_type.as_deref()],
+                    );
                     reject_comparison_for_db(
                         self.db_ref(),
                         left_type.as_deref(),
@@ -2825,8 +2837,11 @@ impl<'db> SqlEngine<'db> {
                         right,
                         row.keys().map(String::as_str),
                     );
-                    let [left_type, right_type] =
-                        money_comparison_operand_types(left, right, [left_type, right_type]);
+                    let [left_type, right_type] = money_comparison_operand_types(
+                        left,
+                        right,
+                        [left_type.as_deref(), right_type.as_deref()],
+                    );
                     reject_comparison_for_db(
                         self.db_ref(),
                         left_type.as_deref(),

@@ -655,18 +655,13 @@ pub(crate) fn statistics_definition_for_oid(
     } else {
         format!(" ({})", kinds.join(", "))
     };
-    let table = catalog_display_name(&schema.name);
-    let unqualified = relation_name_from_parts(std::slice::from_ref(&table))?;
-    let table_sql = if resolve_relation_name_memoized(db, &unqualified).as_deref()
-        == Some(object.table.as_str())
-    {
-        pg_quote_ident(&table)
+    let table = pg_quote_ident(&catalog_display_name(&schema.name));
+    // Resolve the unqualified spelling under the current statement's search
+    // path. The statistics object still belongs to its original table OID.
+    let table_sql = if resolve_regclass_oid(db, &table)? == Some(table_relation_oid(&schema)) {
+        table
     } else {
-        format!(
-            "{}.{}",
-            pg_quote_ident(&schema.schema_name),
-            pg_quote_ident(&table)
-        )
+        format!("{}.{table}", pg_quote_ident(&schema.schema_name))
     };
     Ok(Some(format!(
         "CREATE STATISTICS {}.{}{kinds} ON {columns} FROM {table_sql}",

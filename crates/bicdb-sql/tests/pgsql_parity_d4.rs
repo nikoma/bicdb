@@ -90,6 +90,31 @@ fn extended_statistics_deparse_the_exact_catalog_oid() {
             rows(session, "SELECT pg_get_statisticsobjdef(oid) FROM pg_catalog.pg_statistic_ext WHERE stxname = 'ab1_a_b_stats'"),
             strings(&[&["CREATE STATISTICS regress_schema_2.ab1_a_b_stats ON a, b FROM public.ab1"]])
         );
+        // The same two exact statistics OIDs resolve against the current
+        // search order each time. Only the table spelling can change.
+        let both = "SELECT pg_catalog.pg_get_statisticsobjdef(oid)
+                    FROM pg_catalog.pg_statistic_ext ORDER BY stxname";
+        assert_eq!(
+            rows(session, both),
+            strings(&[
+                &[
+                    r#"CREATE STATISTICS regress_schema_2."Quoted.Name" (ndistinct, mcv) ON "First", second FROM ab1"#,
+                ],
+                &["CREATE STATISTICS regress_schema_2.ab1_a_b_stats ON a, b FROM public.ab1",],
+            ])
+        );
+        session
+            .execute("SET search_path TO public, regress_schema_2")
+            .unwrap();
+        assert_eq!(
+            rows(session, both),
+            strings(&[
+                &[
+                    r#"CREATE STATISTICS regress_schema_2."Quoted.Name" (ndistinct, mcv) ON "First", second FROM regress_schema_2.ab1"#,
+                ],
+                &["CREATE STATISTICS regress_schema_2.ab1_a_b_stats ON a, b FROM ab1",],
+            ])
+        );
     });
 }
 

@@ -151,13 +151,11 @@ fn role_qualified_default_privileges_respect_effective_membership() {
             .execute(r#"ALTER DEFAULT PRIVILEGES FOR ROLE "grant", acl_owner IN SCHEMA acl_a GRANT UPDATE ON TABLES TO acl_reader"#)
             .unwrap_err();
         assert_eq!(error.sqlstate(), "42501", "{error}");
-        assert!(
-            session
-                .execute("SELECT * FROM pg_catalog.pg_default_acl")
-                .unwrap()
-                .rows
-                .is_empty()
-        );
+        assert!(session
+            .execute("SELECT * FROM pg_catalog.pg_default_acl")
+            .unwrap()
+            .rows
+            .is_empty());
 
         session
             .execute(
@@ -199,12 +197,10 @@ fn role_qualified_default_privileges_respect_effective_membership() {
             .unwrap();
         assert_eq!(
             select.rows,
-            vec![
-                [false, true, true, false, false, false, true, false]
-                    .into_iter()
-                    .map(SqlValue::Bool)
-                    .collect::<Vec<_>>()
-            ]
+            vec![[false, true, true, false, false, false, true, false]
+                .into_iter()
+                .map(SqlValue::Bool)
+                .collect::<Vec<_>>()]
         );
 
         let acls = session

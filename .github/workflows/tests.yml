@@ -99,6 +99,9 @@ jobs:
               raise SystemExit('DB custody requires explicit manual native_metadata_operator_cli target')
           print('Selected: ' + (selected[0] if selected else 'all broad suites'))
           PYCODE
+      - uses: actions/checkout@v4
+      - name: Check workspace test partitioning before starting Cargo jobs
+        run: python3 -m unittest discover -s scripts/platform -p test_workspace_test_shards.py
 
   architecture:
     name: Public repository has no private dependencies

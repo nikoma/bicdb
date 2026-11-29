@@ -23,9 +23,10 @@ class WorkspaceTestShardTests(unittest.TestCase):
             target("paged_recovery_cli", "test", **{"required-features": ["bench"]}),
             target("unused", "example"),
         )
-        engines = [
+        dedicated_packages = [
             package(name, target(name, "lib", doctest=True))
-            for name in sorted(runner.SHARD_PACKAGES["engine-consumers"])
+            for shard, names in runner.SHARD_PACKAGES.items() if shard != "cli"
+            for name in sorted(names)
         ]
         excluded = [
             package(name, target(name, "lib"))
@@ -33,7 +34,7 @@ class WorkspaceTestShardTests(unittest.TestCase):
         ]
         self.exclusions = [pkg["name"] for pkg in excluded]
         members = [
-            *engines, *excluded, cli, package("new-member", target("new-member", "lib"))
+            *dedicated_packages, *excluded, cli, package("new-member", target("new-member", "lib"))
         ]
         external = package("external", target("external", "lib"))
         self.metadata = {

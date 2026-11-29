@@ -4158,7 +4158,7 @@ pub(crate) fn virtual_rows(
             Ok(rows)
         }
         "pg_extension" => pg_extension_rows(db, transaction),
-        "pg_available_extensions" => pg_available_extension_rows(db),
+        "pg_available_extensions" => pg_available_extension_rows(db, transaction),
         "pg_class" => pg_class_rows_in_tx(db, transaction, None, None, None),
         "pg_attribute" => pg_attribute_rows(db, transaction),
         "pg_type" => pg_type_rows_for_db_in_tx(db, transaction),

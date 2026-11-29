@@ -2871,6 +2871,11 @@ const AVAILABLE_POSTGRES_EXTENSIONS: &[(&str, &str, &str)] = &[
     ("pgcrypto", "1.4", "cryptographic functions"),
     ("plpgsql", "1.0", "PL/pgSQL procedural language"),
     (
+        crate::foreign_data::POSTGRES_FDW,
+        crate::foreign_data::POSTGRES_FDW_VERSION,
+        "foreign-data wrapper for remote PostgreSQL servers",
+    ),
+    (
         "uuid-ossp",
         "1.1",
         "generate universally unique identifiers (UUIDs)",
@@ -2892,13 +2897,32 @@ fn default_postgres_extension_version(name: &str) -> Option<&'static str> {
         })
 }
 
-pub(crate) fn pg_available_extension_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+pub(crate) fn pg_available_extension_rows(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    use crate::foreign_data::{
+        load_foreign_catalog, load_legacy_postgres_fdw, POSTGRES_FDW, POSTGRES_FDW_VERSION,
+    };
+
     let installed = list_extensions(db)?;
+    let foreign = load_foreign_catalog(db, transaction)?;
+    let postgres_fdw_version = if foreign.postgres_fdw().is_some() {
+        Some(POSTGRES_FDW_VERSION.to_owned())
+    } else {
+        load_legacy_postgres_fdw(db, transaction)?.map(|extension| {
+            extension
+                .version
+                .unwrap_or_else(|| POSTGRES_FDW_VERSION.to_owned())
+        })
+    };
     Ok(AVAILABLE_POSTGRES_EXTENSIONS
         .iter()
         .map(|&(name, version, comment)| {
             let installed_version = if name == "plpgsql" {
                 Some(version)
+            } else if name == POSTGRES_FDW {
+                postgres_fdw_version.as_deref()
             } else {
                 installed
                     .iter()

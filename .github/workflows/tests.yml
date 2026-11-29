@@ -383,9 +383,14 @@ jobs:
           BICDB_TEST_CLI_RPC_EVIDENCE_ROOT: ${{ runner.temp }}/rest-cli-evidence/rpc-journals
           BICDB_TEST_CLI_EVIDENCE_ROOT: ${{ runner.temp }}/rest-cli-evidence/failure-diagnostics
           WORKSPACE_TEST_SHARD: ${{ matrix.shard }}
-        run: >-
-          python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/workspace.jsonl" -- python3 scripts/platform/run_workspace_tests_bounded.py
-          --exclude bicdb-core --exclude bicdb-sql --exclude bicdb-pgwire --shard "$WORKSPACE_TEST_SHARD"
+        shell: bash
+        run: |
+          options=()
+          if [[ "$WORKSPACE_TEST_SHARD" == cli ]]; then
+            options+=(--keep-going)
+          fi
+          python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/workspace.jsonl" -- python3 scripts/platform/run_workspace_tests_bounded.py \
+            --exclude bicdb-core --exclude bicdb-sql --exclude bicdb-pgwire --shard "$WORKSPACE_TEST_SHARD" "${options[@]}"
       - name: Cluster harness and offline queue contracts
         if: matrix.shard == 'remaining'
         run: |

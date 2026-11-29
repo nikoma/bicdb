@@ -4,7 +4,7 @@
 Cargo normally links every integration binary before running the first test.
 This workspace's runtime dependencies make that exceed a typical runner's disk.
 Discover the real Cargo target graph, execute each target, and remove only the
-successful target's reported test executable. Failed tests stop the run.
+successful target's reported test executable.
 """
 import argparse
 import json
@@ -106,6 +106,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exclude", action="append", default=[])
     parser.add_argument("--shard", choices=(*SHARD_PACKAGES, REMAINING_SHARD))
+    parser.add_argument("--keep-going", action="store_true", help="Run later targets after a failure")
     args = parser.parse_args()
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"], text=True
@@ -117,6 +118,7 @@ def main():
     deps = (Path(os.environ.get("CARGO_TARGET_DIR", metadata["target_directory"])) / "debug/deps").resolve()
     threads = os.environ.get("RUST_TEST_THREADS", "4")
     count = 0
+    failures = []
     for package, command in cargo_test_invocations(packages, threads):
         print("Running:", " ".join(command), flush=True)
         executables = set()
@@ -134,14 +136,21 @@ def main():
                 if executable.parent == deps:
                     executables.add(executable)
         status = process.wait()
+        count += 1
         if status:
-            raise SystemExit(status)
+            if not args.keep_going:
+                raise SystemExit(status)
+            failures.append((command, status))
+            continue
         for executable in executables:
             executable.unlink(missing_ok=True)
-        count += 1
     if args.shard and not count:
         raise SystemExit(f"Workspace shard {args.shard!r} selected no Cargo test targets")
     print(f"Completed {count} Cargo test targets across {len(packages)} workspace packages", flush=True)
+    if failures:
+        for command, status in failures:
+            print(f"Failed ({status}): {' '.join(command)}", flush=True)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

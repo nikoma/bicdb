@@ -7715,8 +7715,13 @@ pub(crate) fn postgres_constraints_view_rows_filtered(
             SqlValue::Int(0) | SqlValue::Null => SqlValue::Null,
             value => value,
         };
-        let definition =
-            constraint_definition_value(&constraint, &column_names, &schema_by_oid, &schemas);
+        let definition = constraint_definition_value(
+            &constraint,
+            &column_names,
+            &schema_by_oid,
+            &schemas,
+            false,
+        );
 
         rows.push(virtual_row([
             ("oid", virtual_cell(&constraint, "oid")),
@@ -7981,15 +7986,16 @@ fn constraint_timing_suffix(constraint: &BTreeMap<String, SqlValue>) -> &'static
     }
 }
 
-pub(crate) fn constraint_definition_value(
+fn constraint_definition_value(
     constraint: &BTreeMap<String, SqlValue>,
     column_names: &[String],
     schema_by_oid: &BTreeMap<i64, &TableSchema>,
     schemas: &[TableSchema],
+    postgres_foreign_key: bool,
 ) -> SqlValue {
-    let columns = column_names.join(", ");
+    let columns = || column_names.join(", ");
     match virtual_cell(constraint, "contype").to_cell().as_str() {
-        "p" => SqlValue::String(format!("PRIMARY KEY ({columns})")),
+        "p" => SqlValue::String(format!("PRIMARY KEY ({})", columns())),
         "u" => {
             let nulls_not_distinct = sql_value_i64(&virtual_cell(constraint, "conrelid"))
                 .and_then(|oid| schema_by_oid.get(&oid))
@@ -8010,12 +8016,13 @@ pub(crate) fn constraint_definition_value(
                         == (true, None)
                 });
             SqlValue::String(format!(
-                "UNIQUE{} ({columns}){}",
+                "UNIQUE{} ({}){}",
                 if nulls_not_distinct {
                     " NULLS NOT DISTINCT"
                 } else {
                     ""
                 },
+                columns(),
                 constraint_timing_suffix(constraint)
             ))
         }
@@ -8038,41 +8045,76 @@ pub(crate) fn constraint_definition_value(
             let Some(foreign_schema) = schema_by_oid.get(&foreign_oid) else {
                 return SqlValue::Null;
             };
-            let mut referred_columns = constraint_column_names(
+            let referred_columns = constraint_column_names(
                 schemas,
                 &foreign_schema.name,
                 &virtual_cell(constraint, "confkey"),
             );
+            let (mut names, mut referred_columns) = if postgres_foreign_key {
+                (
+                    column_names.iter().map(|name| pg_quote_ident(name)).collect(),
+                    referred_columns.iter().map(|name| pg_quote_ident(name)).collect(),
+                )
+            } else {
+                (column_names.to_vec(), referred_columns)
+            };
             // A temporal key's last columns are its periods.
-            let mut columns = columns;
             if virtual_cell(constraint, "conperiod") == SqlValue::Bool(true) {
-                let mut names = column_names.to_vec();
                 if let Some(period) = names.last_mut() {
                     *period = format!("PERIOD {period}");
                 }
-                columns = names.join(", ");
                 if let Some(period) = referred_columns.last_mut() {
                     *period = format!("PERIOD {period}");
                 }
             }
-            let foreign_name = if foreign_schema.schema_name.eq_ignore_ascii_case("public") {
+            let foreign_name = if postgres_foreign_key {
+                let name = pg_quote_ident(&catalog_display_name(&foreign_schema.name));
+                if foreign_schema.schema_name == "public" {
+                    name
+                } else {
+                    format!("{}.{name}", pg_quote_ident(&foreign_schema.schema_name))
+                }
+            } else if foreign_schema.schema_name.eq_ignore_ascii_case("public") {
                 foreign_schema.name.clone()
             } else {
                 format!("{}.{}", foreign_schema.schema_name, foreign_schema.name)
             };
-            SqlValue::String(format!(
-                "FOREIGN KEY ({columns}) REFERENCES {}({}){}",
+            let mut definition = format!(
+                "FOREIGN KEY ({}) REFERENCES {}({})",
+                names.join(", "),
                 foreign_name,
                 referred_columns.join(", "),
-                constraint_timing_suffix(constraint)
-            ))
+            );
+            if postgres_foreign_key {
+                append_foreign_key_actions(&mut definition, constraint);
+            }
+            definition.push_str(constraint_timing_suffix(constraint));
+            if postgres_foreign_key
+                && virtual_cell(constraint, "convalidated") == SqlValue::Bool(false)
+            {
+                definition.push_str(" NOT VALID");
+            }
+            SqlValue::String(definition)
         }
         "n" => column_names
             .first()
             .map(|column| SqlValue::String(format!("NOT NULL {column}")))
             .unwrap_or(SqlValue::Null),
-        "x" => SqlValue::String(format!("EXCLUDE ({columns})")),
+        "x" => SqlValue::String(format!("EXCLUDE ({})", columns())),
         _ => SqlValue::Null,
+    }
+}
+
+fn append_foreign_key_actions(definition: &mut String, constraint: &BTreeMap<String, SqlValue>) {
+    for (label, field) in [("ON UPDATE", "confupdtype"), ("ON DELETE", "confdeltype")] {
+        let action = match virtual_cell(constraint, field).to_cell().as_str() {
+            "r" => "RESTRICT",
+            "c" => "CASCADE",
+            "n" => "SET NULL",
+            "d" => "SET DEFAULT",
+            _ => continue,
+        };
+        definition.push_str(&format!(" {label} {action}"));
     }
 }
 
@@ -8126,10 +8168,8 @@ pub(crate) fn pg_constraint_definition_for_oid(
     let Some(schema) = schema_by_oid.get(&table_oid) else {
         return Ok(None);
     };
-    if matches!(
-        virtual_cell(&constraint, "contype").to_cell().as_str(),
-        "x" | "p" | "u"
-    ) {
+    let kind = virtual_cell(&constraint, "contype").to_cell();
+    if matches!(kind.as_str(), "x" | "p" | "u") {
         let name = virtual_cell(&constraint, "conname").to_cell();
         if let Some(ConstraintSchema::Exclusion {
             access_method,
@@ -8161,28 +8201,22 @@ pub(crate) fn pg_constraint_definition_for_oid(
     }
     let columns =
         constraint_column_names(&schemas, &schema.name, &virtual_cell(&constraint, "conkey"));
-    let SqlValue::String(mut definition) =
-        constraint_definition_value(&constraint, &columns, &schema_by_oid, &schemas)
+    let postgres = matches!(kind.as_str(), "c" | "f") && !oracle::is_oracle_database(db)?;
+    let SqlValue::String(mut definition) = constraint_definition_value(
+        &constraint,
+        &columns,
+        &schema_by_oid,
+        &schemas,
+        kind == "f" && postgres,
+    )
     else {
         return Ok(None);
     };
-    let kind = virtual_cell(&constraint, "contype").to_cell();
-    if kind == "c" && !oracle::is_oracle_database(db)? {
+    if kind == "c" && postgres {
         definition = pg_format_catalog_check_definition(definition, &constraint, pretty);
     }
-    if kind == "f" {
-        for (label, field) in [("ON UPDATE", "confupdtype"), ("ON DELETE", "confdeltype")] {
-            let action = match virtual_cell(&constraint, field).to_cell().as_str() {
-                "r" => Some("RESTRICT"),
-                "c" => Some("CASCADE"),
-                "n" => Some("SET NULL"),
-                "d" => Some("SET DEFAULT"),
-                _ => None,
-            };
-            if let Some(action) = action {
-                definition.push_str(&format!(" {label} {action}"));
-            }
-        }
+    if kind == "f" && !postgres {
+        append_foreign_key_actions(&mut definition, &constraint);
     }
     Ok(Some(definition))
 }

@@ -101,6 +101,47 @@ fn not_null_constraint_definitions_name_the_column_after_the_keywords() {
 }
 
 #[test]
+fn foreign_key_definitions_keep_actions_timing_validation_and_quoted_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    run(
+        &mut db,
+        r#"CREATE TABLE "Parent.Table" ("Key Col" int PRIMARY KEY);
+           CREATE TABLE fk_deparse_probe ("Ref Col" int, ordinary int);
+           ALTER TABLE fk_deparse_probe ADD CONSTRAINT fk_order
+             FOREIGN KEY ("Ref Col") REFERENCES "Parent.Table" ("Key Col")
+             ON UPDATE CASCADE ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED NOT VALID;
+           ALTER TABLE fk_deparse_probe ADD CONSTRAINT fk_control
+             FOREIGN KEY (ordinary) REFERENCES "Parent.Table" ("Key Col");"#,
+    );
+    let sql =
+        "SELECT conname, convalidated, pg_get_constraintdef(oid), pg_get_constraintdef(oid, true)
+                FROM pg_constraint WHERE contype = 'f' AND conrelid = 'fk_deparse_probe'::regclass
+                ORDER BY conname";
+    let control = r#"FOREIGN KEY (ordinary) REFERENCES "Parent.Table"("Key Col")"#;
+    let action = r#"FOREIGN KEY ("Ref Col") REFERENCES "Parent.Table"("Key Col") ON UPDATE CASCADE ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED"#;
+    let not_valid = format!("{action} NOT VALID");
+    assert_eq!(
+        cells(&mut db, sql),
+        [
+            ["fk_control", "true", control, control],
+            ["fk_order", "false", not_valid.as_str(), not_valid.as_str()],
+        ],
+    );
+    run(
+        &mut db,
+        "ALTER TABLE fk_deparse_probe VALIDATE CONSTRAINT fk_order",
+    );
+    assert_eq!(
+        cells(&mut db, sql),
+        [
+            ["fk_control", "true", control, control],
+            ["fk_order", "true", action, action]
+        ],
+    );
+}
+
+#[test]
 fn check_constraint_definitions_observe_pretty_mode_and_validation_flags() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = BicDb::open(dir.path()).unwrap();

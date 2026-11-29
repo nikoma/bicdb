@@ -354,6 +354,34 @@ fn foreign_tables_import_and_handlers_refuse_clearly() {
 }
 
 #[test]
+fn postgres_fdw_availability_tracks_transactional_installation() {
+    with_session(|session| {
+        let available = "SELECT name, default_version, installed_version, comment
+                         FROM pg_catalog.pg_available_extensions WHERE name = 'postgres_fdw'";
+        let expected = |installed_version: &'static str| {
+            vec![vec![
+                "postgres_fdw",
+                "1.2",
+                installed_version,
+                "foreign-data wrapper for remote PostgreSQL servers",
+            ]]
+        };
+        assert_eq!(rows(session, available), expected(""));
+        run(session, "BEGIN");
+        run(session, "CREATE EXTENSION postgres_fdw");
+        assert_eq!(rows(session, available), expected("1.2"));
+        run(session, "ROLLBACK");
+        assert_eq!(rows(session, available), expected(""));
+        run(session, "CREATE EXTENSION postgres_fdw");
+        run(session, "BEGIN");
+        run(session, "DROP EXTENSION postgres_fdw");
+        assert_eq!(rows(session, available), expected(""));
+        run(session, "ROLLBACK");
+        assert_eq!(rows(session, available), expected("1.2"));
+    });
+}
+
+#[test]
 fn postgres_fdw_owns_catalog_wrapper_and_dependent_server() {
     with_session(|session| {
         run(session, "CREATE SCHEMA fdw_catalog");
@@ -472,6 +500,13 @@ fn postgres_fdw_repairs_legacy_catalog_atomically_through_reopen() {
             drop(writer);
             assert!(db.get(LEGACY, "postgres_fdw").unwrap().is_some());
             let mut reader = SqlSession::new(&mut db);
+            assert_eq!(
+                rows(
+                    &mut reader,
+                    "SELECT installed_version FROM pg_available_extensions WHERE name='postgres_fdw'"
+                ),
+                vec![vec!["1.2"]],
+            );
             assert!(rows(&mut reader, "SELECT fdwname FROM pg_foreign_data_wrapper").is_empty());
             assert!(rows(&mut reader, "SELECT srvname FROM pg_foreign_server").is_empty());
             drop(reader);

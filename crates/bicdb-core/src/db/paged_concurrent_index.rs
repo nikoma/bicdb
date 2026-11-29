@@ -360,7 +360,7 @@ impl Reservation {
             ));
         }
         if let Some(origin) = &self.ordinary_drop {
-            if self.physical_index != self.definition.name
+            if !ordinary_drop_physical_name(&self.definition.name, &self.physical_index)
                 || self.reindex_run_id.is_some()
                 || self.sql_identity.is_none()
                 || !self.phase.is_dropping()
@@ -442,6 +442,15 @@ fn validate_definition(definition: &IndexDefinition) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn ordinary_drop_physical_name(logical: &str, physical: &str) -> bool {
+    physical == logical
+        || physical
+            .strip_prefix(logical)
+            .and_then(|suffix| suffix.strip_prefix(".__btree."))
+            .and_then(|suffix| Uuid::parse_str(suffix).ok())
+            .is_some_and(|run| !run.is_nil() && physical == format!("{logical}.__btree.{run}"))
 }
 
 fn validate_ordinary_drop_definition(definition: &IndexDefinition) -> Result<()> {
@@ -553,7 +562,8 @@ pub(super) fn take_reservations(
             ));
         }
         if !names.insert(reservation.definition.name.to_ascii_lowercase())
-            || (!ordinary && !names.insert(reservation.physical_index.to_ascii_lowercase()))
+            || (reservation.physical_index != reservation.definition.name
+                && !names.insert(reservation.physical_index.to_ascii_lowercase()))
             || (reservation.reindex_run_id.is_some()
                 && !names.insert(reservation.effective_physical_index().to_ascii_lowercase()))
             || aliases

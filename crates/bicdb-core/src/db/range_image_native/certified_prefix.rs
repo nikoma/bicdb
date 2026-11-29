@@ -787,6 +787,18 @@ impl BicDb {
         birth: &NativeDatabaseBirth,
         base: &NativeRangeBaseBinding,
     ) -> Result<Option<NativeCertifiedRangePrefix>> {
+        self.read_native_certified_range_prefix_and_joint(birth, base)
+            .map(|(prefix, _)| prefix)
+    }
+
+    fn read_native_certified_range_prefix_and_joint(
+        &self,
+        birth: &NativeDatabaseBirth,
+        base: &NativeRangeBaseBinding,
+    ) -> Result<(
+        Option<NativeCertifiedRangePrefix>,
+        Option<NativeJointServingDomain>,
+    )> {
         let prefix: Option<NativeCertifiedRangePrefix> =
             self.read_native_range_image_record(&prefix_key(base.range.id))?;
         self.validate_native_range_base_history(birth, base)?;
@@ -825,7 +837,7 @@ impl BicDb {
         if let Some(joint) = &joint {
             joint.require_materialized(base, prefix.as_ref())?;
         }
-        Ok(prefix)
+        Ok((prefix, joint))
     }
     /// Read-only protected pending identity, never a materialized floor.
     /// Caller owns the actual native journal across this contract observation.
@@ -1217,8 +1229,9 @@ impl BicDb {
         let base = self
             .actual_native_range_integrity_binding(&birth, record.range_id)?
             .ok_or_else(|| invalid("native completion base disappeared"))?;
-        let old = self.read_native_certified_range_prefix(&birth, &base)?;
-        let joint = self.read_native_joint_serving_domain(&birth, &base)?;
+        // The journal stays held from predecessor verification through the
+        // new prefix write, so use the joint domain checked with that prefix.
+        let (old, joint) = self.read_native_certified_range_prefix_and_joint(&birth, &base)?;
         let previous_index = old
             .as_ref()
             .map_or(base.range_index, |previous| previous.range_index);

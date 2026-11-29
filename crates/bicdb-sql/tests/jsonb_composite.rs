@@ -125,3 +125,83 @@ fn whole_row_conversion_does_not_change_scalar_to_jsonb() {
         ]
     );
 }
+
+#[test]
+fn jsonb_agg_converts_record_arrays_in_derived_whole_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+
+    let result = session
+        .execute(
+            r#"SELECT jsonb_agg(q)
+                 FROM (SELECT $$a$$ || x AS b, y AS c,
+                              ARRAY[ROW(x.*, ARRAY[1,2,3]),
+                                    ROW(y.*, ARRAY[4,5,6])] AS z
+                         FROM generate_series(1,2) x,
+                              generate_series(4,5) y) q"#,
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![SqlValue::json(json!([
+            {"b": "a1", "c": 4, "z": [{"f1": 1, "f2": [1,2,3]}, {"f1": 4, "f2": [4,5,6]}]},
+            {"b": "a1", "c": 5, "z": [{"f1": 1, "f2": [1,2,3]}, {"f1": 5, "f2": [4,5,6]}]},
+            {"b": "a2", "c": 4, "z": [{"f1": 2, "f2": [1,2,3]}, {"f1": 4, "f2": [4,5,6]}]},
+            {"b": "a2", "c": 5, "z": [{"f1": 2, "f2": [1,2,3]}, {"f1": 5, "f2": [4,5,6]}]}
+        ]))]]
+    );
+}
+
+#[test]
+fn jsonb_agg_does_not_interpret_user_json_with_record_carrier_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    let document = json!({
+        "$bicdb_composite": {
+            "type_oid": null,
+            "type_name": "record",
+            "fields": [{"name": "boom", "pg_type": "int4", "value": 7}]
+        }
+    });
+
+    let result = session
+        .execute(&format!(
+            "WITH shadow AS (SELECT '{document}'::jsonb AS doc)
+             SELECT jsonb_agg(q), jsonb_agg(doc)
+             FROM (SELECT doc, ARRAY[ROW(doc, ARRAY[ROW(5)]), NULL::record] AS z FROM shadow) q"
+        ))
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            SqlValue::json(json!([{
+                "doc": document,
+                "z": [{"f1": document, "f2": [{"f1": 5}]}, null]
+            }])),
+            SqlValue::json(json!([document])),
+        ]]
+    );
+
+    let result = session
+        .execute(&format!(
+            "SELECT jsonb_agg(q)
+             FROM (SELECT ROW('{document}'::jsonb) AS q, ARRAY[ROW(5)] AS f1) q"
+        ))
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![SqlValue::json(json!([{"f1": document}]))]]
+    );
+
+    let result = session
+        .execute(
+            r#"SELECT json_agg(j) FROM (VALUES (' { "$bicdb_composite": {"k": 1, "k": 2} } '::json)) v(j)"#,
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0][0].to_cell(),
+        r#"[ { "$bicdb_composite": {"k": 1, "k": 2} } ]"#
+    );
+}

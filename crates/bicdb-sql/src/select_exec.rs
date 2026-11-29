@@ -2869,6 +2869,11 @@ pub(crate) fn row_bound_json_agg_value(
     binary: bool,
     strict: bool,
 ) -> Result<SqlValue> {
+    let record_arrays = if bound.is_none() {
+        jsonb_agg_derived_record_arrays(expr, context, binary)
+    } else {
+        Vec::new()
+    };
     let order_bounds = order_by
         .iter()
         .map(|order| scope.bind(&order.expr))
@@ -2894,7 +2899,7 @@ pub(crate) fn row_bound_json_agg_value(
             .collect::<Result<Vec<_>>>()?;
         entries.push((value, keys));
     }
-    finish_json_agg(entries, distinct, order_by, binary, strict)
+    finish_typed_json_agg(entries, distinct, order_by, binary, strict, &record_arrays)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3191,6 +3196,7 @@ pub(crate) fn row_json_agg_value(
     strict: bool,
 ) -> Result<SqlValue> {
     let (_, context) = engine.bound_row_context(columns);
+    let record_arrays = jsonb_agg_derived_record_arrays(expr, &context, binary);
     let mut entries = Vec::with_capacity(rows.len());
     for (idx, row) in rows.iter().enumerate() {
         if idx % 1024 == 0 {
@@ -3211,7 +3217,7 @@ pub(crate) fn row_json_agg_value(
             .collect::<Result<Vec<_>>>()?;
         entries.push((value, keys));
     }
-    finish_json_agg(entries, distinct, order_by, binary, strict)
+    finish_typed_json_agg(entries, distinct, order_by, binary, strict, &record_arrays)
 }
 
 pub(crate) fn row_xml_agg_value(
@@ -3513,12 +3519,45 @@ pub(crate) fn finish_string_agg(
     }
 }
 
+fn jsonb_agg_derived_record_arrays(
+    expr: &Expr,
+    context: &BoundRowContext,
+    binary: bool,
+) -> Vec<String> {
+    // The bare identifier must denote the whole derived relation. An actual
+    // column named like the relation takes precedence in the evaluator.
+    let Expr::Identifier(alias) = unwrap_nested_expr(expr) else {
+        return Vec::new();
+    };
+    if !binary
+        || alias.value.contains('.')
+        || context
+            .row_lookup
+            .slot_for_key(&ident_value(alias))
+            .is_some()
+    {
+        return Vec::new();
+    }
+    crate::slot_types::derived_record_array_fields(&alias.value).unwrap_or_default()
+}
+
 pub(crate) fn finish_json_agg(
+    entries: Vec<(SqlValue, Vec<SqlValue>)>,
+    distinct: bool,
+    order_by: &[sqlparser::ast::OrderByExpr],
+    binary: bool,
+    strict: bool,
+) -> Result<SqlValue> {
+    finish_typed_json_agg(entries, distinct, order_by, binary, strict, &[])
+}
+
+fn finish_typed_json_agg(
     mut entries: Vec<(SqlValue, Vec<SqlValue>)>,
     distinct: bool,
     order_by: &[sqlparser::ast::OrderByExpr],
     binary: bool,
     strict: bool,
+    record_arrays: &[String],
 ) -> Result<SqlValue> {
     if entries.is_empty() {
         return Ok(SqlValue::Null);
@@ -3540,7 +3579,13 @@ pub(crate) fn finish_json_agg(
     }
     if binary {
         Ok(SqlValue::Json(
-            JsonValue::Array(values.into_iter().map(sql_value_to_json).collect()).into(),
+            JsonValue::Array(
+                values
+                    .into_iter()
+                    .map(|value| jsonb_aggregate_input_value(value, record_arrays))
+                    .collect(),
+            )
+            .into(),
         ))
     } else {
         let raw = format!(
@@ -3555,6 +3600,71 @@ pub(crate) fn finish_json_agg(
             PgJsonText::parse(raw).expect("serialized JSON aggregate is valid"),
         ))
     }
+}
+
+fn jsonb_aggregate_input_value(value: SqlValue, record_arrays: &[String]) -> JsonValue {
+    if record_arrays.is_empty() {
+        return sql_value_to_json(value);
+    }
+    let SqlValue::Composite(row) = value else {
+        return sql_value_to_json(value);
+    };
+    JsonValue::Object(
+        row.fields
+            .into_iter()
+            .map(|field| {
+                let decoded = match &field.value {
+                    SqlValue::Json(array) if record_arrays.contains(&field.name) => {
+                        anonymous_record_array_json(array)
+                    }
+                    _ => None,
+                };
+                (
+                    field.name,
+                    decoded.unwrap_or_else(|| sql_value_to_json(field.value)),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn anonymous_record_array_json(array: &JsonValue) -> Option<JsonValue> {
+    array
+        .as_array()?
+        .iter()
+        .map(|element| match element {
+            JsonValue::Array(_) => anonymous_record_array_json(element),
+            value => anonymous_record_json(value),
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(JsonValue::Array)
+}
+
+fn anonymous_record_json(value: &JsonValue) -> Option<JsonValue> {
+    if value.is_null() {
+        return Some(JsonValue::Null);
+    }
+    let carrier = value.as_object()?;
+    if carrier.len() != 1 {
+        return None;
+    }
+    let record = carrier.get("$bicdb_composite")?.as_object()?;
+    if !record.get("type_oid")?.is_null() || record.get("type_name")?.as_str()? != "record" {
+        return None;
+    }
+    let mut fields = serde_json::Map::new();
+    for field in record.get("fields")?.as_array()? {
+        let name = field.get("name")?.as_str()?;
+        let input = field.get("value")?;
+        let field = match field.get("pg_type")?.as_str()? {
+            "record" => anonymous_record_json(input)?,
+            "record[]" if !input.is_null() => anonymous_record_array_json(input)?,
+            // A JSON field may itself contain an object shaped like a carrier.
+            _ => input.clone(),
+        };
+        fields.insert(name.to_string(), field);
+    }
+    Some(JsonValue::Object(fields))
 }
 
 fn json_aggregate_input_text(value: &SqlValue) -> String {

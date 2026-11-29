@@ -295,7 +295,15 @@ impl ClusterDataNodeService {
                 native.data().activation_range(),
             )?;
         }
-        let scope = native.historical_cut_scope(&database)?;
+        let (scope, observation) = if require_strict_release_point
+            && native.uses_protected_release_observation()
+            && matches!(owner, NativeJointReleaseOwnerView::Dropped(_))
+        {
+            let (scope, stamp) = native.released_observation_cut_scope(&database)?;
+            (scope, Some(stamp))
+        } else {
+            (native.historical_cut_scope(&database)?, None)
+        };
         #[cfg(feature = "tls-replication")]
         let mut scope = scope;
         let committed = match (committed, closed_input) {
@@ -390,6 +398,11 @@ impl ClusterDataNodeService {
         }
         committed.require_current_with_historical_cut_scope(&scope)?;
         let root = database.data_path().canonicalize()?;
+        if let Some(stamp) = observation {
+            stamp.require_current().map_err(|error| {
+                data_error(format!("released joint observation is busy: {error}"))
+            })?;
+        }
         drop(scope);
         drop(database);
         Ok(ActualServiceNativeJointReleaseEvidence {

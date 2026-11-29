@@ -11,6 +11,34 @@ pub(crate) struct NativeJointHistoricalCutScope<'a> {
     closed_decision: Option<NativeJointDecisionReceipt>,
 }
 impl NativeJointServingBridgeReceipt {
+    /// A fresh remote release observation of a dropped owner may contend
+    /// with a live append. Check actual range mutation admission again under
+    /// the journal before reading history, so an observer cannot hold the
+    /// journal through an already admitted append's WAL materialization.
+    pub(crate) fn released_observation_cut_scope<'a>(
+        &'a self,
+        database: &'a BicDb,
+    ) -> Result<(
+        NativeJointHistoricalCutScope<'a>,
+        crate::distribution_range_mutation::NativeRangeReadStamp,
+    )> {
+        let stamp = database
+            .range_mutation_gate()
+            .observe_native_read_stamp(self.record.prepared.range_id)
+            .map_err(|error| invalid(format!("released joint observation is busy: {error}")))?;
+        let journal = database.try_native_image_journal()?;
+        stamp
+            .require_current()
+            .map_err(|error| invalid(format!("released joint observation is busy: {error}")))?;
+        let cut = self
+            .historical_cut_scope_with_journal(database, NativeJointScopeJournal::Owned(journal))?;
+        Ok((cut, stamp))
+    }
+
+    pub(crate) fn uses_protected_release_observation(&self) -> bool {
+        self.native.metadata_initialization_version() == 1
+    }
+
     pub(crate) fn historical_cut_scope<'a>(
         &'a self,
         database: &'a BicDb,

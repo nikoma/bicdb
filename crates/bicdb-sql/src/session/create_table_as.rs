@@ -563,17 +563,219 @@ impl<'a> PreparedCreateTableAs<'a> {
                 "CREATE TABLE AS EXECUTE WITH NO DATA requires a SELECT without FROM, subqueries, or CTEs".into(),
             ));
         }
+        Ok(self.render_select(query))
+    }
+
+    /// Parameter values cannot affect the descriptor of this projection. Check
+    /// literal assignments before replacing placeholders with typed NULLs;
+    /// PostgreSQL checks arguments even when it never runs the SELECT body.
+    pub fn bind_metadata_literals(
+        &self,
+        source: &str,
+        args: &[Expr],
+        oids: &[i32],
+    ) -> Result<String> {
+        if self.with_data() || args.len() != oids.len() {
+            return Err(SqlError::InvalidSql(
+                "invalid prepared metadata binding".into(),
+            ));
+        }
+        let types = args
+            .iter()
+            .zip(oids)
+            .enumerate()
+            .map(|(index, (arg, &oid))| prepared_ctas_literal_type(arg, oid, index + 1))
+            .collect::<Result<Vec<_>>>()?;
+        let mut statements = parse_statements(source)?;
+        let [Statement::Query(query)] = statements.as_mut_slice() else {
+            return Err(ctas_error(
+                "42809",
+                "prepared statement is not a SELECT".into(),
+            ));
+        };
+        if !supports_ctas_metadata_only(query)
+            || query.order_by.is_some()
+            || query.limit_clause.is_some()
+            || query.fetch.is_some()
+            || query.for_clause.is_some()
+            || query.settings.is_some()
+            || query.format_clause.is_some()
+            || !query.pipe_operators.is_empty()
+        {
+            return Err(prepared_ctas_literal_projection_error());
+        }
+        let names = crate::eval::postgres_output_names(query)
+            .ok_or_else(prepared_ctas_literal_projection_error)?;
+        let SetExpr::Select(select) = query.body.as_mut() else {
+            return Err(prepared_ctas_literal_projection_error());
+        };
+        if select.distinct.is_some()
+            || select.top.is_some()
+            || select.selection.is_some()
+            || select.prewhere.is_some()
+            || select.having.is_some()
+            || select.exclude.is_some()
+            || select.qualify.is_some()
+            || select.value_table_mode.is_some()
+            || select.select_modifiers.is_some()
+            || !select.lateral_views.is_empty()
+            || !select.connect_by.is_empty()
+            || !select.named_window.is_empty()
+            || !select.cluster_by.is_empty()
+            || !select.distribute_by.is_empty()
+            || !select.sort_by.is_empty()
+            || !matches!(&select.group_by, GroupByExpr::Expressions(exprs, modifiers) if exprs.is_empty() && modifiers.is_empty())
+        {
+            return Err(prepared_ctas_literal_projection_error());
+        }
+        for (item, name) in select.projection.iter_mut().zip(names) {
+            let unnamed = matches!(&*item, SelectItem::UnnamedExpr(_));
+            let expr = match item {
+                SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+                _ => return Err(prepared_ctas_literal_projection_error()),
+            };
+            if let Expr::Value(value) = prepared_ctas_unnest(expr) {
+                if let Value::Placeholder(ref parameter) = value.value {
+                    let data_type = parameter
+                        .strip_prefix('$')
+                        .and_then(|index| index.parse::<usize>().ok())
+                        .and_then(|index| index.checked_sub(1))
+                        .and_then(|index| types.get(index))
+                        .ok_or_else(prepared_ctas_literal_projection_error)?;
+                    *expr = Expr::Cast {
+                        kind: sqlparser::ast::CastKind::Cast,
+                        expr: Box::new(Expr::Value(Value::Null.into())),
+                        data_type: data_type.clone(),
+                        array: false,
+                        format: None,
+                    };
+                    if unnamed {
+                        *item = SelectItem::ExprWithAlias {
+                            expr: expr.clone(),
+                            alias: Ident::with_quote('"', name),
+                        };
+                    }
+                    continue;
+                }
+            }
+            match PreparedCtasLiteral::parse(expr) {
+                // Leave signed width boundaries to a planner that can type
+                // PostgreSQL's folded constants directly.
+                Some(PreparedCtasLiteral::Integer(value))
+                    if !value
+                        .parse::<i64>()
+                        .is_ok_and(|value| value != i64::MIN && value != i64::from(i32::MIN)) =>
+                {
+                    return Err(prepared_ctas_literal_projection_error());
+                }
+                Some(_) => {}
+                None => return Err(prepared_ctas_literal_projection_error()),
+            }
+        }
+        Ok(self.render_select(query))
+    }
+
+    fn render_select(&self, query: &Query) -> String {
         let parts = &self.0;
         let head = parts.table_head_with_columns;
         let on_commit = parts.on_commit.unwrap_or("");
-        let bound_query = crate::sql_text::sql_text(query.as_ref());
+        let bound_query = crate::sql_text::sql_text(query);
         let data = if parts.with_data {
             "WITH DATA"
         } else {
             "WITH NO DATA"
         };
-        Ok(format!("{head} {on_commit} AS {bound_query} {data}"))
+        format!("{head} {on_commit} AS {bound_query} {data}")
     }
+}
+
+fn prepared_ctas_literal_projection_error() -> SqlError {
+    SqlError::Unsupported(
+        "parameterized CREATE TABLE AS EXECUTE WITH NO DATA requires a direct SELECT of parameters and literals".into(),
+    )
+}
+
+fn prepared_ctas_unnest(mut expr: &Expr) -> &Expr {
+    while let Expr::Nested(nested) = expr {
+        expr = nested;
+    }
+    expr
+}
+
+enum PreparedCtasLiteral<'a> {
+    Null,
+    Boolean,
+    Integer(std::borrow::Cow<'a, str>),
+    String(&'a str),
+}
+
+impl<'a> PreparedCtasLiteral<'a> {
+    fn parse(expr: &'a Expr) -> Option<Self> {
+        let expr = prepared_ctas_unnest(expr);
+        // PostgreSQL folds unary minus on a raw numeric literal in its
+        // grammar. Unary plus can resolve to a user-defined operator.
+        let (expr, negative) = match expr {
+            Expr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr,
+            } => (prepared_ctas_unnest(expr), true),
+            _ => (expr, false),
+        };
+        let Expr::Value(value) = expr else {
+            return None;
+        };
+        match &value.value {
+            Value::Number(digits, false) if digits.bytes().all(|byte| byte.is_ascii_digit()) => {
+                Some(Self::Integer(if negative {
+                    format!("-{digits}").into()
+                } else {
+                    digits.as_str().into()
+                }))
+            }
+            Value::Null if !negative => Some(Self::Null),
+            Value::Boolean(_) if !negative => Some(Self::Boolean),
+            Value::SingleQuotedString(text) if !negative && !text.contains('\\') => {
+                Some(Self::String(text))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn prepared_ctas_literal_type(arg: &Expr, oid: i32, position: usize) -> Result<DataType> {
+    let (data_type, pg_type) = match oid {
+        21 => (DataType::SmallInt(None), "int2"),
+        23 => (DataType::Integer(None), "int4"),
+        20 => (DataType::BigInt(None), "int8"),
+        25 => (DataType::Text, "text"),
+        _ => return Err(SqlError::Unsupported("CREATE TABLE AS EXECUTE WITH NO DATA supports only integer and text literal parameters".into())),
+    };
+    let literal = PreparedCtasLiteral::parse(arg).ok_or_else(|| {
+        SqlError::Unsupported(
+            "CREATE TABLE AS EXECUTE WITH NO DATA requires literal EXECUTE arguments".into(),
+        )
+    })?;
+    match literal {
+        PreparedCtasLiteral::Null => {}
+        PreparedCtasLiteral::Boolean if oid != 25 => {
+            return Err(ctas_error("42804", format!(
+                "parameter ${position} of type boolean cannot be coerced to the expected type {data_type}"
+            )));
+        }
+        PreparedCtasLiteral::Integer(value) if oid != 25 => {
+            crate::eval::pg_integer_input(&value, pg_type)?;
+        }
+        PreparedCtasLiteral::Integer(value) if value.parse::<i64>().is_err() => {
+            return Err(SqlError::Unsupported(
+                "CREATE TABLE AS EXECUTE WITH NO DATA requires a bigint-sized integer literal for a text parameter".into(),
+            ));
+        }
+        PreparedCtasLiteral::String(value) if oid != 25 => {
+            crate::eval::pg_integer_input(value, pg_type)?;
+        }
+        _ => {}
+    }
+    Ok(data_type)
 }
 
 fn prepared_ctas_query_writes(query: &Query) -> bool {

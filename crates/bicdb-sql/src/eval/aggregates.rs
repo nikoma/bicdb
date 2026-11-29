@@ -2118,6 +2118,14 @@ fn projected_expr_pg_type_uncached(expr: &Expr, schema: Option<&TableSchema>) ->
         let argument_nodes = function_arg_list(function);
         let name = object_name(&function.name).ok()?.to_ascii_lowercase();
         let unqualified_name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+        if let Some(arg) = integer_float8_call_argument(function, &name) {
+            if projected_expr_pg_type(arg, schema)
+                .as_deref()
+                .is_some_and(is_integer_float8_input)
+            {
+                return Some("float8".into());
+            }
+        }
         if let Some(pg_type) = crate::pg_hash::scalar_hash_result_type(&name, argument_nodes.len())
         {
             return Some(pg_type.into());

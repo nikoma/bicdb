@@ -1997,6 +1997,9 @@ impl<'db> SqlEngine<'db> {
                 return Ok(value);
             }
         }
+        if let Some(value) = eval_integer_float8_call(function, &name, &args, &arg_types)? {
+            return Ok(value);
+        }
         if let Some(value) = eval_network_function_value(&name, &args, &arg_types)?
             .or(eval_user_range_function_value_for(
                 self.db_ref(),

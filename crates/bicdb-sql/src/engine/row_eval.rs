@@ -2065,6 +2065,9 @@ impl<'db> SqlEngine<'db> {
                 return Ok(value);
             }
         }
+        if let Some(value) = eval_integer_float8_call(function, &name, &args, &arg_types)? {
+            return Ok(value);
+        }
         if self.sequence_values.is_some() && is_sequence_function_name(&name) {
             return SqlSession::for_row_routine_call(self).eval_sequence_values(&name, &args);
         }
@@ -3862,6 +3865,9 @@ impl<'db> SqlEngine<'db> {
             if let Some(value) = self.eval_stored_sql_function_value(&name, &args, &arg_types)? {
                 return Ok(value);
             }
+        }
+        if let Some(value) = eval_integer_float8_call(function, &name, &args, &arg_types)? {
+            return Ok(value);
         }
         if self.sequence_values.is_some() && is_sequence_function_name(&name) {
             return SqlSession::for_row_routine_call(self).eval_sequence_values(&name, &args);

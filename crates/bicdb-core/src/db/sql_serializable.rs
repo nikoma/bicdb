@@ -176,12 +176,16 @@ impl<Collection> Default for Dependencies<Collection> {
 impl<Collection: Ord> Dependencies<Collection> {
     fn begin(&mut self, id: ParticipantId, read_only: bool) {
         self.order += 1;
+        self.register_snapshot(id, read_only, self.order);
+    }
+
+    fn register_snapshot(&mut self, id: ParticipantId, read_only: bool, snapshot: u64) {
         assert!(self
             .participants
             .insert(
                 id,
                 Participant {
-                    snapshot: self.order,
+                    snapshot,
                     read_only,
                     committed: None,
                     prepared: false,
@@ -696,6 +700,21 @@ fn a_late_read_conflicts_with_a_write_invisible_to_its_snapshot() {
     graph.observe_read(3, record_scope(1, "42"));
     assert_eq!(graph.participants[&1].writers, BTreeSet::from([2]));
     assert!(graph.participants[&3].writers.is_empty());
+}
+
+#[test]
+fn an_imported_snapshot_tracks_a_writer_committed_before_import() {
+    let mut graph = Dependencies::default();
+    graph.begin(1, false);
+    let original = graph.participants[&1].snapshot;
+    graph.begin(2, false);
+    let writes = vec![write_footprint(1, "42")];
+    graph.did_commit(graph.prepare_commit(2).unwrap(), writes);
+
+    graph.register_snapshot(3, false, original);
+    graph.abort(1);
+    graph.observe_read(3, record_scope(1, "42"));
+    assert_eq!(graph.participants[&3].writers, BTreeSet::from([2]));
 }
 
 #[test]

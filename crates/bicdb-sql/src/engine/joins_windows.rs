@@ -1114,6 +1114,13 @@ impl<'db> SqlEngine<'db> {
                 .iter()
                 .position(|call| call.projection_index == projection_index)
             {
+                calls[call_index].require_argument_type(|expr| {
+                    row_columns_expr_pg_type(
+                        self.db_ref(),
+                        expr,
+                        row_columns.iter().map(String::as_str),
+                    )
+                })?;
                 let (expr, alias) = match item {
                     SelectItem::UnnamedExpr(expr) => (expr, None),
                     SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),

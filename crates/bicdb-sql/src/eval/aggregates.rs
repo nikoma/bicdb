@@ -1925,6 +1925,9 @@ fn memoized_expr_pg_type(
 }
 
 fn projected_expr_pg_type_uncached(expr: &Expr, schema: Option<&TableSchema>) -> Option<String> {
+    if let Some(pg_type) = crate::engine::jsonb_each_target_pg_type(expr) {
+        return Some(pg_type);
+    }
     #[cfg(test)]
     EXPR_TYPE_UNCACHED_CALLS.with(|calls| calls.set(calls.get() + 1));
     if let Expr::Nested(expr) | Expr::Collate { expr, .. } = expr {

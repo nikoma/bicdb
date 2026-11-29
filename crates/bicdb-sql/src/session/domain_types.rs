@@ -991,6 +991,17 @@ impl<'db> SqlSession<'db> {
                     .iter()
                     .map(relation_name)
                     .collect::<Result<Vec<_>>>()?;
+                for name in &dropping {
+                    if crate::foreign_data::foreign_table(self.db_ref(), self.read_tx(), name)?
+                        .is_some()
+                    {
+                        return Err(SqlError::data_exception_public(
+                            "42809",
+                            format!("\"{}\" is not a table", catalog_display_name(name)),
+                            None,
+                        ));
+                    }
+                }
                 for table in &dropping {
                     self.require_table_ownership(table, "drop it")?;
                     self.db_ref().require_no_concurrent_sql_index_owner(table)?;
@@ -1509,11 +1520,11 @@ impl<'db> SqlSession<'db> {
             {
                 if cascade {
                     return Err(SqlError::Unsupported(
-                        "DROP SCHEMA CASCADE with an installed postgres_fdw extension is not supported".into(),
+                        "DROP SCHEMA CASCADE with postgres_fdw objects is not supported".into(),
                     ));
                 }
                 return Err(SqlError::dependent_objects_still_exist(format!(
-                    "cannot drop schema {schema} because extension postgres_fdw depends on it"
+                    "cannot drop schema {schema} because postgres_fdw objects depend on it"
                 )));
             }
             let in_schema = |relation: &str| {

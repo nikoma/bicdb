@@ -5634,6 +5634,23 @@ impl<'db> SqlSession<'db> {
 
     pub(crate) fn create_session_collection(&mut self, name: &str) -> Result<()> {
         require_user_relation_name(name)?;
+        if self
+            .db_ref()
+            .has_collection(crate::foreign_data::FOREIGN_DATA_COLLECTION)
+        {
+            crate::foreign_data::require_unclaimed_relation_name(
+                self.db_ref(),
+                self.read_tx(),
+                name,
+            )?;
+            let namespace = relation_catalog_namespace(self.db_ref(), name)?;
+            crate::foreign_data::require_unclaimed_type_names(
+                self.db_ref(),
+                self.read_tx(),
+                &namespace,
+                &catalog_display_name(name),
+            )?;
+        }
         let existed = self
             .db_ref()
             .collections()
@@ -6223,6 +6240,11 @@ impl<'db> SqlSession<'db> {
         if_not_exists: bool,
     ) -> Result<()> {
         sequence.owner = current_user_from_gucs(&self.session_gucs);
+        crate::foreign_data::require_unclaimed_relation_name(
+            self.db_ref(),
+            self.read_tx(),
+            &sequence.name,
+        )?;
         let existed = load_sequence(self.db_ref(), &sequence.name)?.is_some();
         create_sequence_if_missing(self.db_mut()?, sequence.clone(), if_not_exists)?;
         if self.tx.is_some() && !existed {
@@ -6290,6 +6312,23 @@ impl<'db> SqlSession<'db> {
     }
 
     pub(crate) fn save_session_view(&mut self, view: &ViewSchema) -> Result<()> {
+        crate::foreign_data::require_unclaimed_relation_name(
+            self.db_ref(),
+            self.read_tx(),
+            &view.name,
+        )?;
+        if self
+            .db_ref()
+            .has_collection(crate::foreign_data::FOREIGN_DATA_COLLECTION)
+        {
+            let namespace = relation_catalog_namespace(self.db_ref(), &view.name)?;
+            crate::foreign_data::require_unclaimed_type_names(
+                self.db_ref(),
+                self.read_tx(),
+                &namespace,
+                &catalog_display_name(&view.name),
+            )?;
+        }
         let previous = load_view(self.db_ref(), &view.name)?;
         let created = previous.is_none();
         save_view(self.db_mut()?, view)?;

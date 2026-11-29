@@ -1685,6 +1685,11 @@ pub(crate) fn truncate_target_tables(
     if_exists: bool,
 ) -> Result<Vec<TruncateTarget>> {
     let table = relation_name(&target.name)?;
+    if crate::foreign_data::foreign_table(db, None, &table)?.is_some() {
+        return Err(SqlError::Unsupported(
+            "foreign table writes are not supported".into(),
+        ));
+    }
     let Some(schema) = load_schema(db, &table)? else {
         if if_exists {
             return Ok(Vec::new());

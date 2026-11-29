@@ -12311,6 +12311,29 @@ impl BicDb {
         ))
     }
 
+    /// Fence readers that do not recognize heapless relation and row-type identities.
+    #[doc(hidden)]
+    pub fn enable_sql_postgres_fdw_table_catalog_v1(&self) -> Result<()> {
+        self.ensure_writable("enable PostgreSQL foreign table catalog")?;
+        self.install_replicated_reader_features(&[
+            format::SQL_POSTGRES_FDW_TABLE_CATALOG_V1.into()
+        ])?;
+        self.check_recovery_state()
+    }
+
+    #[doc(hidden)]
+    pub fn require_sql_postgres_fdw_table_catalog_v1(&self) -> Result<()> {
+        if format::required_reader_features(&self.path)?
+            .iter()
+            .any(|feature| feature == format::SQL_POSTGRES_FDW_TABLE_CATALOG_V1)
+        {
+            return Ok(());
+        }
+        Err(BicDbError::FormatCompatibility(
+            "PostgreSQL foreign table catalog is missing its required reader capability".into(),
+        ))
+    }
+
     pub(crate) fn install_replicated_reader_features(&self, features: &[String]) -> Result<()> {
         if features
             .iter()

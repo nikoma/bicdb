@@ -390,8 +390,11 @@ fn postgres_fdw_owns_catalog_wrapper_and_dependent_server() {
                 "{sql}"
             );
         }
-        assert!(error(session, "CREATE FOREIGN TABLE f(id int) SERVER fs")
-            .contains("requires a foreign-data wrapper transport"));
+        assert!(error(
+            session,
+            "CREATE FOREIGN TABLE f(id int DEFAULT 1) SERVER fs"
+        )
+        .contains("column constraints and options are not supported"));
         assert!(error(
             session,
             "IMPORT FOREIGN SCHEMA r FROM SERVER fs INTO public"
@@ -484,5 +487,100 @@ fn postgres_fdw_repairs_legacy_catalog_atomically_through_reopen() {
             rows(&mut session, "SELECT fdwname, srvname FROM pg_foreign_data_wrapper w JOIN pg_foreign_server s ON w.oid=s.srvfdw"),
             vec![vec!["postgres_fdw", "fs"]],
         );
+    }
+}
+
+#[test]
+fn postgres_foreign_tables_have_catalog_types_and_no_heap() {
+    for mode in [StorageMode::EmbeddedMemory, StorageMode::ServerPaged] {
+        let root = tempfile::tempdir().unwrap();
+        let config = DbConfig::default().with_storage_mode(mode);
+        let mut db = BicDb::open_with_config(root.path(), config.clone()).unwrap();
+        let mut session = SqlSession::new(&mut db);
+        run(&mut session, "CREATE EXTENSION postgres_fdw");
+        run(
+            &mut session,
+            "CREATE SERVER fs FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'x')",
+        );
+        run(&mut session, "CREATE SCHEMA fdw_space");
+        drop(session);
+        let before = db
+            .collections()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut session = SqlSession::new(&mut db);
+        run(&mut session, "BEGIN");
+        run(&mut session, "CREATE FOREIGN TABLE fdw_space.remote_items (id int, label text) SERVER fs OPTIONS (schema_name 'remote_schema', table_name 'source_rows')");
+        assert_eq!(rows(&mut session,
+            "SELECT c.relkind, c.relfilenode, t.typrelid=c.oid, t.typarray=a.oid, a.typelem=t.oid
+             FROM pg_class c JOIN pg_type t ON t.oid=c.reltype
+             JOIN pg_type a ON a.oid=t.typarray WHERE c.relname='remote_items'"
+        ), vec![vec!["f", "0", "true", "true", "true"]]);
+        assert_eq!(
+            rows(
+                &mut session,
+                "SELECT a.attname, a.attnum FROM pg_class c
+             JOIN pg_attribute a ON a.attrelid=c.oid WHERE c.relname='remote_items'
+             AND a.attnum > 0 ORDER BY a.attnum"
+            ),
+            vec![vec!["id", "1"], vec!["label", "2"]]
+        );
+        run(&mut session, "ROLLBACK");
+        assert!(rows(
+            &mut session,
+            "SELECT oid FROM pg_class WHERE relname='remote_items'"
+        )
+        .is_empty());
+        run(
+            &mut session,
+            "CREATE FOREIGN TABLE fdw_space.remote_items (id int, label text) SERVER fs",
+        );
+        drop(session);
+        let after = db
+            .collections()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(after
+            .difference(&before)
+            .all(|name| name == "__bicdb_pg_user_type_oids"));
+        drop(db);
+
+        let mut db = BicDb::open_with_config(root.path(), config).unwrap();
+        let mut session = SqlSession::new(&mut db);
+        assert_eq!(
+            rows(
+                &mut session,
+                "SELECT d.deptype FROM pg_depend d JOIN pg_foreign_table f ON d.objid=f.ftrelid
+             JOIN pg_foreign_server s ON s.oid=f.ftserver AND s.oid=d.refobjid
+             WHERE d.classid=1259 AND d.refclassid=1417 AND s.srvname='fs'"
+            ),
+            vec![vec!["n"]]
+        );
+        assert!(error(&mut session, "SELECT * FROM fdw_space.remote_items")
+            .contains("foreign table scans require an installed runtime transport"));
+        assert_eq!(
+            session
+                .execute("DROP TABLE fdw_space.remote_items")
+                .unwrap_err()
+                .sqlstate(),
+            "42809"
+        );
+        assert_eq!(
+            session.execute("DROP SERVER fs").unwrap_err().sqlstate(),
+            "2BP01"
+        );
+        run(&mut session, "BEGIN");
+        run(&mut session, "DROP SERVER fs CASCADE");
+        assert!(rows(
+            &mut session,
+            "SELECT oid FROM pg_class WHERE relname='remote_items'"
+        )
+        .is_empty());
+        run(&mut session, "ROLLBACK");
+        run(&mut session, "DROP FOREIGN TABLE fdw_space.remote_items");
+        run(&mut session, "DROP SERVER fs");
+        run(&mut session, "DROP EXTENSION postgres_fdw");
     }
 }

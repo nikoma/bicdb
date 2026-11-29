@@ -4140,9 +4140,9 @@ pub(crate) fn virtual_rows(
         }
         "pg_extension" => pg_extension_rows(db, transaction),
         "pg_available_extensions" => pg_available_extension_rows(db),
-        "pg_class" => pg_class_rows(db),
-        "pg_attribute" => pg_attribute_rows(db),
-        "pg_type" => pg_type_rows_for_db(db),
+        "pg_class" => pg_class_rows_in_tx(db, transaction, None, None, None),
+        "pg_attribute" => pg_attribute_rows(db, transaction),
+        "pg_type" => pg_type_rows_for_db_in_tx(db, transaction),
         "pg_proc" => pg_proc_rows(db),
         "pg_language" => pg_language_rows(db),
         "pg_trigger" => pg_trigger_rows(db),
@@ -6212,7 +6212,13 @@ pub(crate) fn virtual_rows_with_selection(
             merge_oid_filter(&mut oids, relid_join_oids);
         }
         if relnames.is_some() || relkinds.is_some() || oids.is_some() {
-            return pg_class_rows_filtered(db, relnames.as_ref(), relkinds.as_ref(), oids.as_ref());
+            return pg_class_rows_in_tx(
+                db,
+                transaction,
+                relnames.as_ref(),
+                relkinds.as_ref(),
+                oids.as_ref(),
+            );
         }
     }
     if stripped == "pg_attribute" {
@@ -6223,7 +6229,7 @@ pub(crate) fn virtual_rows_with_selection(
             stripped,
             &["attrelid"],
         )? {
-            return pg_attribute_rows_for_attrelids(db, &attrelids);
+            return pg_attribute_rows_for_attrelids(db, transaction, &attrelids);
         }
     }
     if stripped == "pg_attrdef" {

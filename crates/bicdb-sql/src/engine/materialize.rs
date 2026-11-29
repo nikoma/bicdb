@@ -3680,6 +3680,10 @@ impl<'db> SqlEngine<'db> {
         }
         let name = object_name(&function.name).ok()?.to_ascii_lowercase();
         let bare_name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+        if function.over.is_some() && is_statistical_window_aggregate(bare_name) {
+            let input = self.infer_env_expr_type(function_arg_list(function).first()?, env)?;
+            return stat_aggregate_result_type(bare_name, Some(&input));
+        }
         // A user-defined function that takes a built-in name's call.
         if bare_name == name
             && crate::routine_overloads::user_function_names(self.db_ref())

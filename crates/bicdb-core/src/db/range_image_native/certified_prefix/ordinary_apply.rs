@@ -48,6 +48,9 @@ impl NativeReplicaMaterialization {
     }
     pub(crate) fn require_current(&self, db: &BicDb) -> Result<()> {
         self.native.require_current(db)?;
+        self.require_current_point(db)
+    }
+    fn require_current_point(&self, db: &BicDb) -> Result<()> {
         let actual = db.current_native_range_source_lineage(self.range.id)?;
         if actual.range_index() != self.index
             || actual.native_receipt_sha256() != self.receipt_sha256
@@ -164,7 +167,9 @@ impl BicDb {
             command_index: command.map(|c| c.index),
             command_sha256: command.map(|c| c.checksum_sha256.clone()),
         };
-        result.require_current(self)?;
+        // The admission above checked the actual birth and READY inventory.
+        // Recheck the materialized point without minting that admission again.
+        result.require_current_point(self)?;
         Ok(result)
     }
     #[cfg(test)]

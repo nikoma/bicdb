@@ -2172,12 +2172,15 @@ pub(crate) fn default_database_schema() -> DatabaseSchema {
 }
 
 pub(crate) fn list_databases(db: &BicDb) -> Result<Vec<DatabaseSchema>> {
+    list_catalog_databases(db, None)
+}
+
+pub(crate) fn list_catalog_databases(
+    db: &BicDb,
+    tx: Option<&Transaction>,
+) -> Result<Vec<DatabaseSchema>> {
     let mut databases = vec![default_database_schema()];
-    let records = match db.scan_collection(DATABASE_COLLECTION) {
-        Ok(records) => records,
-        Err(BicDbError::CollectionNotFound(_)) => Vec::new(),
-        Err(error) => return Err(error.into()),
-    };
+    let records = session_catalog_records(db, tx, DATABASE_COLLECTION)?;
     for record in records {
         let database = serde_json::from_value::<DatabaseSchema>(record.metadata)?;
         if let Some(existing) = databases
@@ -2246,47 +2249,75 @@ pub(crate) fn database_settings(db: &BicDb, name: &str) -> Result<BTreeMap<Strin
     Ok(BTreeMap::new())
 }
 
-/// Sets (`Some`) or clears (`None`) one database-level session default; `None` setting clears all.
-pub(crate) fn save_database_setting(
-    db: &mut BicDb,
-    name: &str,
-    setting: Option<&str>,
-    value: Option<&str>,
-) -> Result<()> {
-    let mut database = list_databases(db)?
-        .into_iter()
-        .find(|database| database.name.eq_ignore_ascii_case(name))
-        .ok_or_else(|| SqlError::InvalidSql(format!("database \"{name}\" does not exist")))?;
-    match (setting, value) {
-        (Some(setting), Some(value)) => {
-            database
-                .settings
-                .insert(setting.to_string(), value.to_string());
-        }
-        (Some(setting), None) => {
-            database.settings.remove(setting);
-        }
-        (None, _) => database.settings.clear(),
-    }
-    save_database(db, database)
-}
-
 /// Removes a database from the catalog; false when it was not there.
 pub(crate) fn delete_database(db: &mut BicDb, name: &str) -> Result<bool> {
-    match db.delete(DATABASE_COLLECTION, &normalize_database_name(name)) {
-        Ok(deleted) => Ok(deleted),
-        Err(BicDbError::CollectionNotFound(_)) => Ok(false),
-        Err(error) => Err(error.into()),
+    let name = normalize_database_name(name);
+    match db.get(DATABASE_COLLECTION, &name) {
+        Ok(Some(_)) => {}
+        Ok(None) | Err(BicDbError::CollectionNotFound(_)) => return Ok(false),
+        Err(error) => return Err(error.into()),
     }
+    let mut updates = Vec::new();
+    for mut role in list_roles(db)? {
+        if role.database_settings.remove(&name).is_some() {
+            updates.push(stored_role_record(role)?);
+        }
+    }
+    if updates.is_empty() {
+        return Ok(db.delete(DATABASE_COLLECTION, &name)?);
+    }
+    // Remove scoped defaults with the database so reuse of its name does
+    // not give a newly created database the previous database's settings.
+    let mut tx = db.begin_transaction()?;
+    tx.batch_insert(ROLE_COLLECTION, updates)?;
+    tx.delete(DATABASE_COLLECTION, &name)?;
+    tx.commit()?;
+    Ok(true)
 }
 
 pub(crate) fn save_database(db: &mut BicDb, database: DatabaseSchema) -> Result<()> {
     ensure_database_collection(db)?;
-    db.insert(
-        DATABASE_COLLECTION,
-        Record::new(normalize_database_name(&database.name))
-            .with_metadata(serde_json::to_value(database)?),
-    )?;
+    db.insert(DATABASE_COLLECTION, stored_database_record(database)?)?;
+    Ok(())
+}
+
+pub(crate) fn stored_database_record(database: DatabaseSchema) -> Result<Record> {
+    Ok(Record::new(normalize_database_name(&database.name))
+        .with_metadata(serde_json::to_value(database)?))
+}
+
+/// Copies shared settings for registered databases into a store before publication.
+pub fn copy_cluster_database_defaults<'a>(
+    source: &BicDb,
+    target: &mut BicDb,
+    databases: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
+    let mut source_defaults = list_databases(source)?
+        .into_iter()
+        .filter(|database| !database.settings.is_empty())
+        .map(|database| (database.name, database.settings))
+        .collect::<BTreeMap<_, _>>();
+    if source_defaults.is_empty() {
+        return Ok(());
+    }
+    let mut target_databases = list_databases(target)?
+        .into_iter()
+        .map(|database| (database.name.clone(), database))
+        .collect::<BTreeMap<_, _>>();
+    for (name, owner) in databases {
+        let Some(settings) = source_defaults.remove(name) else {
+            continue;
+        };
+        let mut database = target_databases
+            .remove(name)
+            .unwrap_or_else(|| DatabaseSchema {
+                name: name.to_string(),
+                owner: owner.to_string(),
+                settings: BTreeMap::new(),
+            });
+        database.settings = settings;
+        save_database(target, database)?;
+    }
     Ok(())
 }
 
@@ -3290,6 +3321,8 @@ pub(crate) fn default_role_schema(name: &str) -> RoleSchema {
         password_set: false,
         valid_until: None,
         settings: BTreeMap::new(),
+        database_settings: BTreeMap::new(),
+        global_settings: BTreeMap::new(),
     }
 }
 
@@ -3312,11 +3345,16 @@ pub(crate) fn create_role_record(
         }
         return Err(SqlError::DuplicateRole { name: role.name });
     }
+    save_role_record(db, role)
+}
+
+pub(crate) fn stored_role_record(role: RoleSchema) -> Result<Record> {
+    Ok(Record::new(&role.name).with_metadata(serde_json::to_value(role)?))
+}
+
+pub(crate) fn save_role_record(db: &mut BicDb, role: RoleSchema) -> Result<()> {
     ensure_role_collection(db)?;
-    db.insert(
-        ROLE_COLLECTION,
-        Record::new(&role.name).with_metadata(serde_json::to_value(role)?),
-    )?;
+    db.insert(ROLE_COLLECTION, stored_role_record(role)?)?;
     Ok(())
 }
 
@@ -3394,20 +3432,40 @@ pub(crate) fn role_exists(db: &BicDb, name: &str) -> Result<bool> {
     }
 }
 
+fn session_catalog_records(
+    db: &BicDb,
+    tx: Option<&Transaction>,
+    name: &str,
+) -> Result<Vec<Record>> {
+    let records = match tx {
+        Some(tx) => tx.scan_collection(name),
+        None => db.scan_collection(name),
+    };
+    match records {
+        Ok(records) => Ok(records),
+        Err(BicDbError::CollectionNotFound(_)) => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) fn list_roles(db: &BicDb) -> Result<Vec<RoleSchema>> {
+    list_catalog_roles(db, None)
+}
+
+pub(crate) fn list_catalog_roles(db: &BicDb, tx: Option<&Transaction>) -> Result<Vec<RoleSchema>> {
     check_sql_catalog_read(db, ROLE_COLLECTION, None)?;
     let mut roles = vec![current_role_schema()];
-    let records = match db.scan_collection(ROLE_COLLECTION) {
-        Ok(records) => records,
-        Err(BicDbError::CollectionNotFound(_)) => Vec::new(),
-        Err(error) => return Err(error.into()),
-    };
+    let records = session_catalog_records(db, tx, ROLE_COLLECTION)?;
     for record in records {
         let role = serde_json::from_value::<RoleSchema>(record.metadata)?;
-        if !roles
-            .iter()
-            .any(|candidate| candidate.name.eq_ignore_ascii_case(&role.name))
+        if let Some(existing) = roles
+            .iter_mut()
+            .find(|candidate| candidate.name.eq_ignore_ascii_case(&role.name))
         {
+            existing.settings = role.settings;
+            existing.database_settings = role.database_settings;
+            existing.global_settings = role.global_settings;
+        } else {
             roles.push(role);
         }
     }
@@ -3471,7 +3529,16 @@ pub fn copy_cluster_role_catalog(source: &BicDb, target: &mut BicDb) -> Result<(
     ensure_role_membership_collection(target)?;
     for role in list_roles(source)? {
         // Predefined roles exist in every database without a stored record.
-        if role.name != current_role_name() && !is_predefined_role(&role.name) {
+        if role.name == current_role_name() {
+            if !role.settings.is_empty()
+                || !role.database_settings.is_empty()
+                || !role.global_settings.is_empty()
+            {
+                save_role_record(target, role)?;
+            } else {
+                delete_role_record(target, &role.name)?;
+            }
+        } else if !is_predefined_role(&role.name) {
             if role_exists(target, &role.name)? {
                 delete_role_record(target, &role.name)?;
             }
@@ -3867,9 +3934,6 @@ pub(crate) fn role_schema_shared(
 ) -> Result<Option<std::sync::Arc<RoleSchema>>> {
     check_sql_catalog_read(db, ROLE_COLLECTION, None)?;
     let name = normalize_role_name(name);
-    if name == current_role_name() {
-        return Ok(Some(std::sync::Arc::new(current_role_schema())));
-    }
     if is_predefined_role(&name) {
         return Ok(Some(std::sync::Arc::new(default_role_schema(&name))));
     }
@@ -3884,12 +3948,23 @@ pub(crate) fn role_schema_shared(
     if let Some(hit) = hit {
         return Ok(hit);
     }
-    let loaded = match db.get(ROLE_COLLECTION, &key.1) {
-        Ok(Some(record)) => Some(std::sync::Arc::new(serde_json::from_value::<RoleSchema>(
+    let stored = match db.get(ROLE_COLLECTION, &key.1) {
+        Ok(Some(record)) => Some(serde_json::from_value::<RoleSchema>(
             record.metadata.clone(),
-        )?)),
+        )?),
         Ok(None) | Err(BicDbError::CollectionNotFound(_)) => None,
         Err(error) => return Err(error.into()),
+    };
+    let loaded = if key.1 == current_role_name() {
+        let mut role = current_role_schema();
+        if let Some(stored) = stored {
+            role.settings = stored.settings;
+            role.database_settings = stored.database_settings;
+            role.global_settings = stored.global_settings;
+        }
+        Some(std::sync::Arc::new(role))
+    } else {
+        stored.map(std::sync::Arc::new)
     };
     ROLE_SCHEMA_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
@@ -3899,6 +3974,33 @@ pub(crate) fn role_schema_shared(
         memo.insert(key, (generation, loaded.clone()));
     });
     Ok(loaded)
+}
+
+pub(crate) fn load_role_schema_in_transaction(
+    tx: &Transaction,
+    name: &str,
+) -> Result<Option<RoleSchema>> {
+    let name = normalize_role_name(name);
+    if is_predefined_role(&name) {
+        return Ok(Some(default_role_schema(&name)));
+    }
+    let stored = match tx.get(ROLE_COLLECTION, &name) {
+        Ok(Some(record)) => Some(serde_json::from_value::<RoleSchema>(
+            record.metadata.clone(),
+        )?),
+        Ok(None) | Err(BicDbError::CollectionNotFound(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
+    if name == current_role_name() {
+        let mut role = current_role_schema();
+        if let Some(stored) = stored {
+            role.settings = stored.settings;
+            role.database_settings = stored.database_settings;
+            role.global_settings = stored.global_settings;
+        }
+        return Ok(Some(role));
+    }
+    Ok(stored)
 }
 
 pub(crate) fn load_role_schema(db: &BicDb, name: &str) -> Result<Option<RoleSchema>> {

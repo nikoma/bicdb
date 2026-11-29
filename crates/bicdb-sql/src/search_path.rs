@@ -189,6 +189,9 @@ pub(crate) fn activity_reference_schema(db: &BicDb, path: Option<&[String]>) -> 
         .expect("activity lookup path always includes pg_catalog")
 }
 
+/// PostgreSQL's configured search path when the session supplies no override.
+pub const DEFAULT_SEARCH_PATH: &str = "\"$user\", public";
+
 /// Schemas of a `search_path` value in order, with `$user` expanded and
 /// unquoted names folded to lower case.
 pub(crate) fn parse_search_path(path: &str, user: &str) -> Vec<String> {
@@ -279,7 +282,7 @@ pub(crate) fn binding_path_with_temp(
     let path = gucs
         .get("search_path")
         .map(String::as_str)
-        .unwrap_or("\"$user\", public");
+        .unwrap_or(DEFAULT_SEARCH_PATH);
     let user = current_user_from_gucs(gucs);
     let mut schemas = Vec::new();
     let mut other = false;

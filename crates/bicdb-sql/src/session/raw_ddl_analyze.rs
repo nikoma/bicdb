@@ -1209,7 +1209,8 @@ impl<'db> SqlSession<'db> {
                         "SET application_name does not allow NUL bytes".to_string(),
                     ));
                 }
-                Arc::make_mut(&mut self.session_gucs).insert(setting, name);
+                Arc::make_mut(&mut self.session_gucs)
+                    .insert(setting, postgres_application_name(&name));
                 Ok(())
             }
             // Opt-in commit-time delta repair for increment-shaped updates

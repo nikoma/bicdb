@@ -1496,6 +1496,198 @@ fn generate_series_steps_timestamps_by_an_interval() {
 }
 
 #[test]
+fn generate_series_uses_the_explicit_timezone_for_calendar_steps() {
+    let (_dir, mut db) = db();
+    let mut sql = SqlSession::new(&mut db);
+    sql.execute("SET TIME ZONE 'UTC'").unwrap();
+
+    let rows = sql
+        .execute(
+            "SELECT g::text, ord, pg_typeof(g)::text
+         FROM generate_series(
+            TIMESTAMPTZ '2024-03-09 09:00-05', TIMESTAMPTZ '2024-03-11 10:00-04',
+            '1 day', 'america/new_york'
+         ) WITH ORDINALITY AS series(g,ord) ORDER BY ord",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [
+            ("2024-03-09 14:00:00+00", 1),
+            ("2024-03-10 13:00:00+00", 2),
+            ("2024-03-11 13:00:00+00", 3),
+        ]
+        .map(|(ts, n)| vec![text(ts), SqlValue::Int(n), text("timestamp with time zone")])
+        .to_vec()
+    );
+
+    for (expression, expected) in [
+        (
+            "generate_series('2024-11-02 09:00-04','2024-11-04 10:00-05','1 day','America/New_York')",
+            &["2024-11-02 13:00:00+00", "2024-11-03 14:00:00+00", "2024-11-04 14:00:00+00"][..],
+        ),
+        (
+            "generate_series(TIMESTAMPTZ '2024-03-11 10:00-04',TIMESTAMPTZ '2024-03-09 09:00-05','-1 day','America/New_York')",
+            &["2024-03-11 14:00:00+00", "2024-03-10 14:00:00+00", "2024-03-09 15:00:00+00"][..],
+        ),
+        (
+            "generate_series(TIMESTAMP '2024-03-09 00:00',TIMESTAMP '2024-03-11 00:01','1 day','America/New_York')",
+            &["2024-03-09 00:00:00+00", "2024-03-10 00:00:00+00", "2024-03-10 23:00:00+00"][..],
+        ),
+        (
+            "generate_series('2024-02-10 02:30-05','2024-03-12 02:30-04','1 month 1 day','America/New_York')",
+            &["2024-02-10 07:30:00+00", "2024-03-11 07:30:00+00"][..],
+        ),
+    ] {
+        let result = sql.execute(&format!("SELECT {expression}")).unwrap();
+        assert_eq!(result.column_types(), [Some("timestamptz".into())]);
+        assert_eq!(result.rows, expected.iter().map(|ts| vec![text(ts)]).collect::<Vec<_>>());
+    }
+    assert_eq!(
+        sql.execute(
+            "SELECT count(*) FROM generate_series(TIMESTAMPTZ '2024-01-01', TIMESTAMPTZ '2024-01-02','1 day',NULL)"
+        ).unwrap().rows,
+        vec![vec![SqlValue::Int(0)]],
+    );
+    for (args, code, message) in [
+        (
+            "'1 hour', 'Not/A_Zone'",
+            "22023",
+            "time zone \"Not/A_Zone\" not recognized",
+        ),
+        (
+            "'0 seconds', 'America/New_York'",
+            "22023",
+            "step size cannot equal zero",
+        ),
+        (
+            "'infinity', 'America/New_York'",
+            "22023",
+            "step size cannot be infinite",
+        ),
+    ] {
+        let error = sql.execute(&format!(
+            "SELECT count(*) FROM generate_series(TIMESTAMPTZ '2024-01-01', TIMESTAMPTZ '2024-01-02',{args})"
+        )).unwrap_err();
+        assert_eq!(error.sqlstate(), code);
+        assert!(error.to_string().contains(message));
+    }
+    let error = sql
+        .execute("SELECT count(*) FROM generate_series(1,3,1,'UTC')")
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "42883");
+}
+
+#[test]
+fn date_add_and_subtract_use_the_selected_calendar() {
+    let (_dir, mut db) = db();
+    let mut sql = SqlSession::new(&mut db);
+    sql.execute("SET TIME ZONE 'UTC'").unwrap();
+    for (expression, expected) in [
+        (
+            "date_add('2024-03-09 09:00-05','1 day','America/New_York')",
+            "2024-03-10 13:00:00+00",
+        ),
+        (
+            "date_add('2024-03-09 09:00-05','1 day')",
+            "2024-03-10 14:00:00+00",
+        ),
+        (
+            "date_subtract('2024-03-11 09:00-04','2 days','America/New_York')",
+            "2024-03-09 14:00:00+00",
+        ),
+        (
+            "date_subtract('2024-03-11 09:00-04','2 days')",
+            "2024-03-09 13:00:00+00",
+        ),
+        (
+            "date_add('2024-02-10 02:30-05','1 month 1 day','America/New_York')",
+            "2024-03-11 07:30:00+00",
+        ),
+        (
+            "date_add('2024-10-26 02:30+02','1 day','Europe/Berlin')",
+            "2024-10-27 01:30:00+00",
+        ),
+        (
+            "date_subtract('2024-10-28 02:30+01','1 day','Europe/Berlin')",
+            "2024-10-27 01:30:00+00",
+        ),
+        (
+            "date_add(TIMESTAMP '2024-01-31','1 month','UTC')",
+            "2024-02-29 00:00:00+00",
+        ),
+        (
+            "date_subtract(DATE '2024-03-01','1 day','UTC')",
+            "2024-02-29 00:00:00+00",
+        ),
+        (
+            "date_add('2024-01-01','infinity','America/New_York')",
+            "infinity",
+        ),
+        (
+            "date_subtract('2024-01-01','infinity','America/New_York')",
+            "-infinity",
+        ),
+    ] {
+        let result = sql.execute(&format!("SELECT {expression}")).unwrap();
+        assert_eq!(
+            result.column_types(),
+            [Some("timestamptz".into())],
+            "{expression}"
+        );
+        assert_eq!(result.rows, vec![vec![text(expected)]], "{expression}");
+    }
+    let rows = sql
+        .execute(
+            "SELECT date_add(ts,step,zone)::text FROM
+         (VALUES (TIMESTAMPTZ '2024-03-09 09:00-05', INTERVAL '1 day', 'America/New_York'::text))
+         AS v(ts,step,zone)",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![text("2024-03-10 13:00:00+00")]]);
+    let rows = sql
+        .execute(
+            "SELECT date_add(NULL,'1 day','Invalid/Zone'),date_subtract('2024-01-01','1 day',NULL)",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![SqlValue::Null, SqlValue::Null]]);
+    for (expr, code) in [
+        (
+            "date_add('infinity','-infinity','America/New_York')",
+            "22008",
+        ),
+        ("date_add('2024-01-01','1 hour','Invalid/Zone')", "22023"),
+        ("date_add(1,2,'UTC')", "42883"),
+    ] {
+        assert_eq!(
+            sql.execute(&format!("SELECT {expr}"))
+                .unwrap_err()
+                .sqlstate(),
+            code,
+            "{expr}"
+        );
+    }
+    assert_eq!(
+        sql.execute(
+            "SELECT oid::bigint, provolatile::text, proisstrict FROM pg_proc
+         WHERE proname IN ('date_add','date_subtract') ORDER BY oid"
+        )
+        .unwrap()
+        .rows,
+        [(6221, "s"), (6222, "i"), (6223, "s"), (6273, "i")]
+            .map(|(oid, volatility)| vec![
+                SqlValue::Int(oid),
+                text(volatility),
+                SqlValue::Bool(true)
+            ])
+            .to_vec()
+    );
+}
+
+#[test]
 fn generate_series_uses_exact_numeric_steps_and_result_types() {
     let (_dir, mut db) = db();
     let mut session = SqlSession::new(&mut db);

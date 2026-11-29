@@ -6284,6 +6284,7 @@ fn raw_sql_value_json(value: SqlValue) -> Result<Value> {
         SqlValue::JsonText(value) => value.parsed().clone(),
         SqlValue::Json(value) => SqlValue::into_json_value(value),
         SqlValue::Geometry(value) => serde_json::to_value(value)?,
+        SqlValue::PgGeometric(value) => Value::String(value.to_postgres_text()),
         SqlValue::TsQuery(value) => serde_json::to_value(value)?,
         SqlValue::Composite(value) => serde_json::to_value(value)?,
     })

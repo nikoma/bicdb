@@ -799,6 +799,7 @@ impl RangeWriteStore {
         &mut self,
         database: &crate::BicDb,
         native: &NativeRecoveryAdmission,
+        source: &SourceRangeImageLineage,
         range: &RangeDescriptor,
         command: &RangeWriteCommand,
         authority: &RangeMutationAuthority<'_>,
@@ -828,8 +829,10 @@ impl RangeWriteStore {
                 "native abort start actual identity/command differs",
             ));
         }
-        let source = database.current_native_range_source_lineage(range.id)?;
-        let domain = NativeAbortDomain::from_source(&source, range)?;
+        // The same service prepared this actual no-Pending lineage. The
+        // protected writer-start revalidates the full contract and directly
+        // checks for Pending under the journal before it publishes.
+        let domain = NativeAbortDomain::from_source(source, range)?;
         let progress = self.progress(range.id);
         if progress.last_index != source.range_index()
             || progress.resolved_through != source.range_index()
@@ -844,7 +847,7 @@ impl RangeWriteStore {
             ));
         }
         database.validate_native_abort_start_history(
-            &source,
+            source,
             self.catalog.ranges.get(&range.id).map(|r| &r.entries),
         )?;
         if let Some(existing) = self
@@ -875,7 +878,7 @@ impl RangeWriteStore {
                 "abort format upgrade cannot invalidate another legacy image intent",
             ));
         }
-        database.start_native_abort_slot(command, &domain, &source, range, authority)?;
+        database.start_native_abort_slot(command, &domain, source, range, authority)?;
         crate::format::enable_native_abort_history(&self.root)?;
         self.catalog.format_version = self.catalog.format_version.max(NATIVE_ABORT_CATALOG_FORMAT);
         self.catalog

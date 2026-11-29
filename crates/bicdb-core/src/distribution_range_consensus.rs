@@ -3638,6 +3638,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         if let Some(database) = native_database {
             self.require_native_writer_host_context(database, &range)?;
         }
+        crate::distribution_events::append_trace::checkpoint("writer_policy");
         self.require_recovered_epoch(&range)?;
         let mut reservation = if native_database.is_some() {
             // Native callbacks may borrow an actual outer DB.write guard.
@@ -3715,6 +3716,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         } else {
             None
         };
+        crate::distribution_events::append_trace::checkpoint("origin_plan");
         let native_abort_attempt = if let Some(database) = native_database {
             if database.native_abort_catalogue_store_id()?.is_some() {
                 let started = self
@@ -3765,6 +3767,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
                 },
             ));
         }
+        crate::distribution_events::append_trace::checkpoint("writer_start");
         let local_prepare = self.local_service.lock().prepare_range_write_with_mutation(
             &range,
             &self.local_node_id,
@@ -3852,9 +3855,20 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
                     }
                 }
             }
+            let prepare_started = Instant::now();
             let prepare = repaired
                 .is_ok()
                 .then(|| transport.prepare_range_write(voter, &command));
+            if native_database.is_some() && repair_started.elapsed() >= Duration::from_millis(100) {
+                crate::distribution_native_host::range_move_trace(repair_started, || {
+                    format!(
+                        "native append voter={} range={} epoch={} index={} repair_ms={} repair_ok={} prepare_ms={} prepare_ok={:?}",
+                        voter, range.id, range.epoch, command.index,
+                        prepare_started.duration_since(repair_started).as_millis(), repaired.is_ok(),
+                        prepare_started.elapsed().as_millis(), prepare.as_ref().map(Result::is_ok),
+                    )
+                });
+            }
             (repaired, prepare)
         };
         let mut outcomes = voter_fan_out(&prompt_voters, concurrent_voters, &contact);

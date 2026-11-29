@@ -311,11 +311,7 @@ impl BicDb {
         )?;
         let (birth, store_id) = self.abort_slot_identity()?;
         let _journal = self.try_native_image_journal()?;
-        self.validate_source_range_image_lineage_contract(
-            source,
-            command.range_id,
-            source.range_index(),
-        )?;
+        self.validate_source_range_image_lineage(source, command.range_id, source.range_index())?;
         if self
             .read_native_range_image_record::<NativeAbortSlotRecord>(&slot_key(
                 command.range_id,

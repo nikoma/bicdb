@@ -23,9 +23,23 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
             challenge: Uuid::now_v7(),
             budget_ms: NATIVE_ORDINARY_BUDGET_MS,
         };
-        let mut remote = self
+        let status_started = Instant::now();
+        let remote = self
             .transport
-            .observe_native_origin(voter, &request, &budget)?;
+            .observe_native_origin(voter, &request, &budget);
+        if status_started.elapsed() >= Duration::from_millis(100) || remote.is_err() {
+            crate::distribution_native_host::range_move_trace(status_started, || {
+                format!(
+                    "native append repair status voter={} range={} epoch={} source_index={} ok={}",
+                    voter,
+                    range.id,
+                    range.epoch,
+                    lineage.range_index(),
+                    remote.is_ok()
+                )
+            });
+        }
+        let mut remote = remote?;
         database.require_native_replica_prefix_compatible(&lineage, remote.reply())?;
         let local = self.local_service.lock().range_write_progress(range.id);
         if remote.reply().progress.last_index > local.last_index

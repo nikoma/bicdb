@@ -10,8 +10,7 @@ impl ClusterDataNodeService {
         authority: &RangeMutationAuthority<'_>,
     ) -> Result<NativePrepareOnlyRejection> {
         self.range_mutations.validate(range.id, authority)?;
-        self.require_native_catalog_database(database)?;
-        self.require_native_writer_host_for_range(database, range)?;
+        self.require_native_catalog_and_writer_for_range(database, range)?;
         let source = database.current_native_range_source_lineage(range.id)?;
         let native = database.native_recovery_admission(
             &self.cluster_id,
@@ -21,7 +20,7 @@ impl ClusterDataNodeService {
         )?;
         self.range_writes
             .current_mut()
-            .start_native_abort_attempt(database, &native, range, command, authority)
+            .start_native_abort_attempt(database, &native, &source, range, command, authority)
     }
     pub(crate) fn commit_native_range_write_with_context(
         &mut self,
@@ -32,8 +31,7 @@ impl ClusterDataNodeService {
         authority: &RangeMutationAuthority<'_>,
     ) -> Result<RangeWriteAck> {
         self.range_mutations.validate(range.id, authority)?;
-        self.require_native_catalog_database(database)?;
-        self.require_native_writer_host_for_range(database, range)?;
+        self.require_native_catalog_and_writer_for_range(database, range)?;
         self.validate_range_write(range, caller, command)?;
         self.range_writes
             .preflight_actual_native_commit_entry(command)?;

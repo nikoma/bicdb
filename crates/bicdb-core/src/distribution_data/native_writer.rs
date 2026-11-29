@@ -75,6 +75,26 @@ impl ClusterDataNodeService {
             return Ok(());
         }
         self.require_native_catalog_database(database)?;
+        self.require_installed_writer_for_range(database, range)
+    }
+    /// Same borrowed service and database for both checks. The installed
+    /// writer proof consumes the already verified catalogue boundary.
+    pub(super) fn require_native_catalog_and_writer_for_range(
+        &self,
+        database: &BicDb,
+        range: &RangeDescriptor,
+    ) -> Result<()> {
+        self.require_native_catalog_database(database)?;
+        if self.native_writer_enforcement_version()? == 0 {
+            return Ok(());
+        }
+        self.require_installed_writer_for_range(database, range)
+    }
+    fn require_installed_writer_for_range(
+        &self,
+        database: &BicDb,
+        range: &RangeDescriptor,
+    ) -> Result<()> {
         self.range_writes.require_native_writer_host_base()?;
         self.range_writes
             .native_writer_host_state()?

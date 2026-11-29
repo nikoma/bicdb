@@ -129,6 +129,7 @@ impl<'db> SqlSession<'db> {
 
     fn resolve_index_ddl_target(&self, name: &ObjectName) -> Result<Option<IndexDdlTarget>> {
         let parts = object_name_parts(name);
+        let oracle = oracle::is_oracle_database(self.db_ref())?;
         let (logical, namespaces): (&str, Vec<String>) = match parts.as_slice() {
             [index] => (
                 index,
@@ -136,6 +137,9 @@ impl<'db> SqlSession<'db> {
                     .map(|path| path.to_vec())
                     .unwrap_or_else(|| vec!["public".into()]),
             ),
+            [namespace, index] if namespace == "pg_temp" && !oracle => {
+                (index, self.temp_schema_name().into_iter().collect())
+            }
             [namespace, index] => (index, vec![namespace.clone()]),
             _ => {
                 return Err(SqlError::InvalidSql(format!(
@@ -143,7 +147,6 @@ impl<'db> SqlSession<'db> {
                 )))
             }
         };
-        let oracle = oracle::is_oracle_database(self.db_ref())?;
         for namespace in namespaces {
             let occupant = if oracle {
                 let physical = relation_name_from_parts(&[namespace.clone(), logical.into()])?;

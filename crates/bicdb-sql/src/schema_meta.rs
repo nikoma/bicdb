@@ -151,6 +151,12 @@ pub(crate) fn parse_profiled_statements(db: &BicDb, sql: &str) -> Result<Vec<Sta
     Ok(statements)
 }
 
+pub(crate) fn parse_session_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
+    let mut statements = parse_statements_with_session(sql, Some(db))?;
+    fold_profiled_select_aliases(db, &mut statements)?;
+    Ok(statements)
+}
+
 fn unfolded_select_alias(alias: &Ident) -> bool {
     // A label constructed with Ident::new has no authored source spelling.
     alias.quote_style.is_none()
@@ -222,6 +228,10 @@ pub(crate) fn fold_profiled_select_aliases(
 }
 
 pub(crate) fn parse_statements(sql: &str) -> Result<Vec<Statement>> {
+    parse_statements_with_session(sql, None)
+}
+
+fn parse_statements_with_session(sql: &str, session_db: Option<&BicDb>) -> Result<Vec<Statement>> {
     #[cfg(test)]
     SQL_PARSE_STATEMENT_CALLS.with(|calls| *calls.borrow_mut() += 1);
 
@@ -285,7 +295,7 @@ pub(crate) fn parse_statements(sql: &str) -> Result<Vec<Statement>> {
         reject_deep_expressions(&statements)?;
     }
     if let Some(recursive) = &recursive {
-        recursive.restore(&mut statements)?;
+        recursive.restore(&mut statements, session_db)?;
         reject_deep_expressions(&statements)?;
     }
     crate::table_queries::reject_unlowered(&statements)?;

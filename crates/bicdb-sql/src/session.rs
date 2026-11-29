@@ -4315,7 +4315,7 @@ impl<'db> SqlSession<'db> {
         let parse_sql = options
             .as_ref()
             .map_or(sql, |(stripped, _)| stripped.as_str());
-        let statements = parse_profiled_statements(self.db_ref(), parse_sql)
+        let statements = parse_session_statements(self.db_ref(), parse_sql)
             .map_err(|_| read_only::violation())?;
         if statements.len() > 1 {
             return self.execute_statement_list(&statements);
@@ -4839,7 +4839,7 @@ impl<'db> SqlSession<'db> {
                 return Ok(result);
             }
         }
-        let statements = match parse_profiled_statements(self.db_ref(), sql) {
+        let statements = match parse_session_statements(self.db_ref(), sql) {
             Ok(statements) => statements,
             Err(error) => return self.execute_split_statements_with_raw_fallback(sql, error),
         };

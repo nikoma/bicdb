@@ -1786,6 +1786,10 @@ fn insert_indirection_binds_select_and_cte_sources_once() {
         ),
         ["7|8"],
     );
+    assert_eq!(
+        rows(&mut session, "SELECT (q.\"with.dot\").n FROM quirky AS q"),
+        ["7"],
+    );
     for (sql, expected) in [
         ("INSERT INTO targets (a[1]) VALUES (DEFAULT)", "0A000"),
         (
@@ -1870,6 +1874,17 @@ fn insert_indirection_validates_root_and_nested_domains_at_their_boundaries() {
     assert_eq!(
         rows(&mut session, "SELECT a::text FROM root_array"),
         ["{7,9}"]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT a::text, pg_typeof(a) FROM root_array WHERE a IS NOT NULL"
+        ),
+        ["{7,9}|positive_first"],
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT ('[0:1]={8,9}'::positive_first)::text"),
+        ["[0:1]={8,9}"],
     );
     assert_eq!(
         rows(

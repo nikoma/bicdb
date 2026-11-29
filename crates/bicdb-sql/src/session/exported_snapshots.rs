@@ -1,5 +1,5 @@
 //! `pg_export_snapshot()` and `SET TRANSACTION SNAPSHOT 'id'`: a
-//! repeatable-read transaction exports its fixed MVCC snapshot, and another
+//! transaction exports its current MVCC snapshot, and another
 //! session's repeatable-read transaction adopts exactly that snapshot before
 //! its first query, as PostgreSQL's exported snapshots work.
 //!
@@ -9,7 +9,10 @@
 
 use crate::*;
 use bicdb_core::{TransactionIsolation, TransactionSnapshotExport};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
+
+static NEXT_EXPORT: AtomicU64 = AtomicU64::new(1);
 
 static EXPORTED: LazyLock<Mutex<HashMap<(u64, String), TransactionSnapshotExport>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -18,52 +21,85 @@ fn invalid_identifier(id: &str) -> SqlError {
     SqlError::invalid_parameter_value(format!("invalid snapshot identifier: \"{id}\""))
 }
 
+fn missing_snapshot(id: &str) -> SqlError {
+    SqlError::undefined_object(format!("snapshot \"{id}\" does not exist"))
+}
+
 fn well_formed(id: &str) -> bool {
-    let parts = id.split('-').collect::<Vec<_>>();
-    matches!(parts.as_slice(), [a, b, c]
-        if !a.is_empty() && !b.is_empty() && !c.is_empty()
-            && a.chars().all(|ch| ch.is_ascii_hexdigit())
-            && b.chars().all(|ch| ch.is_ascii_hexdigit())
-            && c.chars().all(|ch| ch.is_ascii_digit()))
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'A'..=b'F' | b'-'))
+}
+
+fn snapshot_already_acquired() -> SqlError {
+    SqlError::data_exception_public(
+        "25001",
+        "SET TRANSACTION SNAPSHOT must be called before any query",
+        None,
+    )
+}
+
+#[inline(never)]
+pub(crate) fn is_export_snapshot_call(function: &Function) -> bool {
+    let FunctionArguments::List(args) = &function.args else {
+        return false;
+    };
+    if !args.args.is_empty() {
+        return false;
+    }
+    match object_name_parts(&function.name).as_slice() {
+        [name] => name == "pg_export_snapshot",
+        [schema, name] => schema == "pg_catalog" && name == "pg_export_snapshot",
+        _ => false,
+    }
+}
+
+pub(super) fn query_exports_snapshot(query: &Query) -> bool {
+    use std::ops::ControlFlow;
+
+    sqlparser::ast::visit_expressions(query, |expr| {
+        if matches!(expr, Expr::Function(function) if is_export_snapshot_call(function)) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
+pub(crate) fn export_snapshot(
+    db: &BicDb,
+    tx: Option<&Transaction>,
+    in_subtransaction: bool,
+) -> Result<SqlValue> {
+    if in_subtransaction {
+        return Err(SqlError::data_exception_public(
+            "25001",
+            "cannot export a snapshot from a subtransaction",
+            None,
+        ));
+    }
+    let tx = tx.ok_or_else(|| SqlError::InvalidTransactionState {
+        message: "pg_export_snapshot requires an active statement transaction".into(),
+    })?;
+    let instance = db.instance_id();
+    let exported = tx.export_read_snapshot()?;
+    let mut registry = EXPORTED.lock().unwrap_or_else(|poison| poison.into_inner());
+    registry.retain(|(database, _), entry| {
+        *database != instance || (entry.is_live() && db.transaction_is_pending(entry.exporter()))
+    });
+    let id = format!(
+        "{:08X}-{:08X}-{}",
+        exported.exporter().0,
+        exported.watermark(),
+        NEXT_EXPORT.fetch_add(1, Ordering::Relaxed)
+    );
+    registry.insert((instance, id.clone()), exported);
+    Ok(SqlValue::String(id))
 }
 
 impl SqlSession<'_> {
-    /// `pg_export_snapshot()`.
-    pub(crate) fn export_transaction_snapshot(&mut self) -> Result<SqlValue> {
-        let instance = self.db_ref().instance_id();
-        let Some(tx) = self.tx.as_ref() else {
-            return Err(SqlError::Unsupported(
-                "pg_export_snapshot outside a transaction block is not supported".into(),
-            ));
-        };
-        if tx.isolation() != TransactionIsolation::RepeatableRead {
-            // A read-committed snapshot moves with every statement; keeping an
-            // exported one alive would need a separate registration.
-            return Err(SqlError::Unsupported(
-                "pg_export_snapshot requires a REPEATABLE READ transaction".into(),
-            ));
-        }
-        let exported = tx.export_read_snapshot()?;
-        let mut registry = EXPORTED.lock().unwrap_or_else(|poison| poison.into_inner());
-        let db = self.db_ref();
-        registry.retain(|(database, _), entry| {
-            *database != instance
-                || (entry.is_live() && db.transaction_is_pending(entry.exporter()))
-        });
-        let count = registry
-            .keys()
-            .filter(|(database, _)| *database == instance)
-            .count();
-        let id = format!(
-            "{:08X}-{:08X}-{}",
-            exported.exporter().0,
-            exported.watermark(),
-            count + 1
-        );
-        registry.insert((instance, id.clone()), exported);
-        Ok(SqlValue::String(id))
-    }
-
     /// `SET TRANSACTION SNAPSHOT 'id'`.
     pub(crate) fn set_transaction_snapshot(&mut self, id: &str) -> Result<()> {
         let instance = self.db_ref().instance_id();
@@ -72,10 +108,25 @@ impl SqlSession<'_> {
                 message: "SET TRANSACTION SNAPSHOT can only be used in transaction blocks".into(),
             });
         };
+        if tx.statement_snapshot_acquired()
+            || tx.write_len() != 0
+            || tx.lock_len() != 0
+            || self.in_subtransaction()
+        {
+            return Err(snapshot_already_acquired());
+        }
         if tx.isolation() != TransactionIsolation::RepeatableRead {
             return Err(SqlError::Unsupported(
-                "a snapshot-importing transaction must have isolation level REPEATABLE READ; SERIALIZABLE import is not supported"
-                    .into(),
+                "a snapshot-importing transaction must have isolation level SERIALIZABLE or REPEATABLE READ".into(),
+            ));
+        }
+        if self
+            .session_gucs
+            .get("transaction_isolation")
+            .is_some_and(|level| level == "serializable")
+        {
+            return Err(SqlError::Unsupported(
+                "SERIALIZABLE snapshot import is not supported".into(),
             ));
         }
         if !well_formed(id) {
@@ -89,20 +140,67 @@ impl SqlSession<'_> {
             .filter(|entry| {
                 entry.is_live() && self.db_ref().transaction_is_pending(entry.exporter())
             })
-            .ok_or_else(|| invalid_identifier(id))?;
+            .ok_or_else(|| missing_snapshot(id))?;
         let tx = self.tx.as_mut().expect("checked above");
         tx.adopt_read_snapshot(&entry).map_err(|error| match error {
             BicDbError::TransactionConflict(message)
                 if message.contains("before transaction access") =>
             {
-                SqlError::data_exception_public(
-                    "0A000",
-                    "SET TRANSACTION SNAPSHOT must be called before any query",
-                    None,
-                )
+                snapshot_already_acquired()
             }
-            BicDbError::TransactionConflict(_) => invalid_identifier(id),
+            BicDbError::TransactionConflict(_) => missing_snapshot(id),
             other => other.into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_statement_exports_expire_at_statement_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = BicDb::open(dir.path()).unwrap();
+        let mut session = SqlSession::new(&mut db);
+        for sql in [
+            "SELECT pg_export_snapshot()",
+            "SELECT pg_catalog.pg_export_snapshot() FROM (VALUES (1)) AS row_view(n)",
+        ] {
+            let rows = session.execute(sql).unwrap().rows;
+            let SqlValue::String(id) = &rows[0][0] else {
+                panic!("expected an exported snapshot identifier: {rows:?}");
+            };
+            assert!(well_formed(id));
+            session
+                .execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                .unwrap();
+            let error = session
+                .execute(&format!("SET TRANSACTION SNAPSHOT '{id}'"))
+                .unwrap_err();
+            assert!(error.to_string().contains("does not exist"), "{error}");
+            session.execute("ROLLBACK").unwrap();
+        }
+    }
+    #[test]
+    fn plpgsql_exception_block_runs_in_a_subtransaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = BicDb::open(dir.path()).unwrap();
+        let mut session = SqlSession::new(&mut db);
+        session
+            .execute(
+                "CREATE FUNCTION export_in_exception_block() RETURNS boolean LANGUAGE plpgsql AS $$
+             BEGIN
+                 PERFORM pg_export_snapshot();
+                 RETURN false;
+             EXCEPTION WHEN SQLSTATE '25001' THEN
+                 RETURN true;
+             END $$",
+            )
+            .unwrap();
+        let result = session
+            .execute("SELECT export_in_exception_block()")
+            .unwrap();
+        assert_eq!(result.rows, vec![vec![SqlValue::Bool(true)]]);
     }
 }

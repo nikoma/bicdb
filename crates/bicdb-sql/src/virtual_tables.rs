@@ -1462,6 +1462,20 @@ pub(crate) fn execute_builtin_function_with_engine(
     if let Some(error) = crate::session::event_trigger_function_error(bare_name) {
         return Err(error);
     }
+    if let Some(db) = db.filter(|_| {
+        bare_name == "pg_export_snapshot"
+            && crate::session::exported_snapshots::is_export_snapshot_call(function)
+    }) {
+        let value = crate::session::exported_snapshots::export_snapshot(
+            db,
+            tx,
+            query_engine.is_some_and(|engine| engine.in_subtransaction),
+        )?;
+        return Ok(
+            SqlResult::new(vec![bare_name.to_string()], vec![vec![value]])
+                .with_column_types(vec![Some("text".into())]),
+        );
+    }
     if matches!(name.as_str(), "coalesce" | "pg_catalog.coalesce") {
         let expr = Expr::Function(function.clone());
         if let Some(db) = db {

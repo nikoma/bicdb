@@ -40,6 +40,25 @@ impl NativeHotRecoveredOpen {
         store: &RangeWriteStore,
         range: &RangeDescriptor,
     ) -> Result<()> {
+        let lineage = self.require_current_activation_anchor(db, store, range)?;
+        if lineage.range_index() != self.point.0
+            || lineage.logical_genesis_sha256() != self.point.1
+            || lineage.logical_history_sha256() != self.point.2
+        {
+            return Err(range_write_error(
+                "hot recovered-open current native history changed",
+            ));
+        }
+        self.store_slot.require_live()?;
+        self.cancellation.check()
+    }
+
+    fn require_current_activation_anchor(
+        &self,
+        db: &crate::BicDb,
+        store: &RangeWriteStore,
+        range: &RangeDescriptor,
+    ) -> Result<crate::db::SourceRangeImageLineage> {
         self.cancellation.check()?;
         self.store_slot.require_live()?;
         if self.store_slot.id() != self.store_open
@@ -76,20 +95,50 @@ impl NativeHotRecoveredOpen {
         let lineage = db.current_native_range_source_lineage(range.id)?;
         db.require_native_command_materialized(&lineage, &self.command)?;
         store.require_actual_abort_controls_covered(db, range.id, lineage.range_index())?;
-        if lineage.range_index() != self.point.0
-            || lineage.logical_genesis_sha256() != self.point.1
-            || lineage.logical_history_sha256() != self.point.2
-        {
-            return Err(range_write_error(
-                "hot recovered-open current native history changed",
-            ));
-        }
-        self.store_slot.require_live()?;
-        self.cancellation.check()
+        Ok(lineage)
     }
 }
 impl RangeWriteStore {
     pub(crate) fn observe_hot_recovered_open(
+        &self,
+        db: &crate::BicDb,
+        fresh: &RecoveryRoleAdmission,
+        scope: &RecoveryFenceScope,
+        command: &RangeWriteCommand,
+        store_slot: crate::distribution_data::RangeWriteServiceSlotGuard,
+        parent: &CancellationToken,
+    ) -> Result<NativeHotRecoveredOpen> {
+        let fact =
+            self.observe_hot_activation_anchor(db, fresh, scope, command, store_slot, parent)?;
+        fact.require_current(db, self, fresh.current_range())?;
+        fresh.require_live_request()?;
+        Ok(fact)
+    }
+
+    /// Check whether the independently admitted range has advanced past this
+    /// exact activation. Returns scheduling data only. The old activation
+    /// anchor is verified against the current immutable history by the
+    /// activation decision receipt. Publication still requires equal tips.
+    pub(crate) fn hot_tracking_anchor_has_advanced(
+        &self,
+        db: &crate::BicDb,
+        fresh: &RecoveryRoleAdmission,
+        scope: &RecoveryFenceScope,
+        command: &RangeWriteCommand,
+        store_slot: crate::distribution_data::RangeWriteServiceSlotGuard,
+        parent: &CancellationToken,
+    ) -> Result<bool> {
+        self.require_durable_recovery_catalog()?;
+        let fact =
+            self.observe_hot_activation_anchor(db, fresh, scope, command, store_slot, parent)?;
+        let lineage = fact.require_current_activation_anchor(db, self, fresh.current_range())?;
+        fact.store_slot.require_live()?;
+        fact.cancellation.check()?;
+        fresh.require_live_request()?;
+        Ok(lineage.range_index() > fact.point.0)
+    }
+
+    fn observe_hot_activation_anchor(
         &self,
         db: &crate::BicDb,
         fresh: &RecoveryRoleAdmission,
@@ -168,8 +217,6 @@ impl RangeWriteStore {
                 "hot recovered-open point differs from selected committed command",
             ));
         }
-        fact.require_current(db, self, fresh.current_range())?;
-        fresh.require_live_request()?;
         Ok(fact)
     }
 }

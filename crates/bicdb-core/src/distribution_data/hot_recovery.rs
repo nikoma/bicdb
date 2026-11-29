@@ -23,6 +23,23 @@ impl ClusterDataNodeService {
         parent.check()?;
         Ok(fact)
     }
+    pub(crate) fn hot_tracking_anchor_has_advanced(
+        &self,
+        db: &crate::BicDb,
+        role: &RecoveryRoleAdmission,
+        scope: &RecoveryFenceScope,
+        command: &RangeWriteCommand,
+        parent: &CancellationToken,
+    ) -> Result<bool> {
+        self.range_writes.hot_tracking_anchor_has_advanced(
+            db,
+            role,
+            scope,
+            command,
+            self.range_writes.guard(),
+            parent,
+        )
+    }
     pub(crate) fn revalidate_hot_recovered_open(
         &self,
         fact: &NativeHotRecoveredOpen,

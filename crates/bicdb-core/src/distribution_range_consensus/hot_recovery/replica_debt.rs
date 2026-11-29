@@ -76,6 +76,36 @@ impl RangeWriteCoordinator<TcpClusterRelocationTransport> {
     ) -> Result<()> {
         self.with_hot_replica_actual(runtime, host, binding, role, parent, |_, _| Ok(()))
     }
+    /// The independently recovered range is already admitted. Preserve the
+    /// original activated session only for replica tracking, without writing
+    /// the recovered epoch or making a new serving decision.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn can_track_already_admitted_hot_replicas(
+        self: &Arc<Self>,
+        runtime: &Arc<RangeRecoveryRuntime>,
+        host: &Arc<InstalledNativeWriterHostGuard>,
+        held: &NativeHotRangeReservation<'_>,
+        binding: &NativeHotReplicaBinding,
+        role: &RecoveryRoleAdmission,
+        scope: &RecoveryFenceScope,
+        command: &RangeWriteCommand,
+        original_origin: &crate::distribution_transport::HotRecoveryPeerOpen,
+        parent: &CancellationToken,
+    ) -> Result<bool> {
+        self.require_hot_reservation(held, role)?;
+        self.with_hot_replica_actual(runtime, host, binding, role, parent, |service, db| {
+            original_origin.require_actual_fields(
+                &self.local_node_id,
+                held.store_open,
+                db.incarnation_id(),
+            )?;
+            let advanced =
+                service.hot_tracking_anchor_has_advanced(db, role, scope, command, parent)?;
+            self.require_hot_reservation(held, role)?;
+            Ok(advanced && self.initial_data_leader_admission_observed(role.current_range()))
+        })
+    }
+
     fn with_hot_replica_source<R>(
         self: &Arc<Self>,
         runtime: &Arc<RangeRecoveryRuntime>,

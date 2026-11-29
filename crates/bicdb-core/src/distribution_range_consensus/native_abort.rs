@@ -1675,6 +1675,52 @@ pub(crate) fn test_hot_recovery_frozen(range: RangeId) -> bool {
 pub(crate) fn test_thaw_hot_recovery() {
     *TEST_FREEZE_HOT_RECOVERY_AFTER_STOP.lock().unwrap() = None;
 }
+
+#[cfg(test)]
+static TEST_RETAINED_HOT_PUBLISH: std::sync::Mutex<BTreeMap<(Uuid, RangeId), bool>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) struct TestRetainedHotPublish((Uuid, RangeId));
+
+#[cfg(test)]
+impl TestRetainedHotPublish {
+    pub(crate) fn new(bootstrap: Uuid, range: RangeId) -> Self {
+        let key = (bootstrap, range);
+        assert!(TEST_RETAINED_HOT_PUBLISH
+            .lock()
+            .unwrap()
+            .insert(key, false)
+            .is_none());
+        Self(key)
+    }
+
+    pub(crate) fn reached_fully_activated_publish(&self) -> bool {
+        TEST_RETAINED_HOT_PUBLISH.lock().unwrap()[&self.0]
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestRetainedHotPublish {
+    fn drop(&mut self) {
+        TEST_RETAINED_HOT_PUBLISH.lock().unwrap().remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_hold_retained_hot_publish(
+    bootstrap: Uuid,
+    range: RangeId,
+    fully_activated: bool,
+) -> bool {
+    let mut retained = TEST_RETAINED_HOT_PUBLISH.lock().unwrap();
+    if let Some(reached) = retained.get_mut(&(bootstrap, range)) {
+        *reached |= fully_activated;
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 pub(crate) fn test_native_admission_stop_armed() -> bool {
     TEST_NATIVE_ADMISSION_STOP.lock().unwrap().is_some()

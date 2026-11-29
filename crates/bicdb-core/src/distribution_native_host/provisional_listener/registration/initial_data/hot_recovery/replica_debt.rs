@@ -42,9 +42,9 @@ impl ReplicaDebt {
     pub(super) fn converged(&self) -> bool {
         self.pending.is_empty() && self.semantic_veto.is_empty()
     }
-    pub(super) fn from_published(job: Job) -> Self {
+    pub(super) fn from_activated(job: Job) -> Self {
         // A follower that actually acknowledged every phase through Activate
-        // inside the published session owes nothing: it is settled from the
+        // inside the activated session owes nothing: it is settled from the
         // start. Only followers with a retained next phase are pending.
         let pending = job
             .members
@@ -65,7 +65,7 @@ impl ReplicaDebt {
             range: job.range,
             members: job.members,
             next: job.recipient_next,
-            binding: job.replica_binding.expect("captured before actual Publish"),
+            binding: job.replica_binding.expect("captured before tracking"),
             cursor: 0,
             pending,
             progress: BTreeMap::new(),

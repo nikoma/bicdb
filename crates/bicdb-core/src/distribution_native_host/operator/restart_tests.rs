@@ -1129,11 +1129,28 @@ fn native_initial_member_restart_followers_of_a_session_aborted_range_serve_agai
     use crate::distribution_range_consensus::native_abort::TestNativeAdmissionStop;
     followers_of_a_session_recovered_range_serve_again(TestNativeAdmissionStop::AfterPrepareQuorum);
 }
+#[test]
+fn native_reopened_followers_rearm_after_ordinary_recovery_supersedes_retained_publish() {
+    use crate::distribution_range_consensus::native_abort::TestNativeAdmissionStop;
+    followers_of_a_session_recovered_range_serve_again_inner(
+        TestNativeAdmissionStop::AfterCommitQuorum,
+        true,
+    );
+}
+
 fn followers_of_a_session_recovered_range_serve_again(
     stop: crate::distribution_range_consensus::native_abort::TestNativeAdmissionStop,
 ) {
+    followers_of_a_session_recovered_range_serve_again_inner(stop, false);
+}
+
+fn followers_of_a_session_recovered_range_serve_again_inner(
+    stop: crate::distribution_range_consensus::native_abort::TestNativeAdmissionStop,
+    hold_publish_until_followers_reopen: bool,
+) {
     use crate::distribution_range_consensus::native_abort::{
         test_arm_native_admission_stop, test_native_admission_stop_armed, TestNativeAdmissionStop,
+        TestRetainedHotPublish,
     };
     let forward = stop == TestNativeAdmissionStop::AfterCommitQuorum;
     let mut cluster = Cluster::new();
@@ -1184,6 +1201,12 @@ fn followers_of_a_session_recovered_range_serve_again(
         !test_native_admission_stop_armed(),
         "the stop did not fire: {error}"
     );
+    let hold_publish = hold_publish_until_followers_reopen.then(|| {
+        TestRetainedHotPublish::new(
+            cluster.plan.configuration.range_image_bootstrap_id.unwrap(),
+            led.id,
+        )
+    });
     cluster.crash(leader);
     cluster.reopen(leader);
     let key = key_in(&topology, led.id, &mut counter);
@@ -1212,6 +1235,15 @@ fn followers_of_a_session_recovered_range_serve_again(
         cluster.crash(follower);
         cluster.reopen(follower);
         eprintln!("RESTART_TEST follower n{follower} reopened");
+    }
+    if let Some(hold_publish) = hold_publish {
+        assert!(
+            hold_publish.reached_fully_activated_publish(),
+            "the fully activated Publish must have been retained"
+        );
+        // The successful append had to use ordinary reopened leadership.
+        // No old Publish retry can now reach a released follower majority.
+        drop(hold_publish);
     }
     for key in &acknowledged {
         assert_eq!(

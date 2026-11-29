@@ -66,6 +66,10 @@ enum Phase {
     Publish,
     Replica,
 }
+enum JobOutcome {
+    Completed,
+    TrackAlreadyAdmitted,
+}
 struct Job {
     scope: RecoveryFenceScope,
     command: RangeWriteCommand,
@@ -835,9 +839,11 @@ impl NativeHotRecoveryMaintenance {
         };
         let job = state.jobs.get_mut(&range.id).unwrap();
         let result = self.run_job(job, parent);
+        let track_already_admitted = matches!(&result, Ok(JobOutcome::TrackAlreadyAdmitted));
+        let completed = matches!(&result, Ok(JobOutcome::Completed));
         let mut detail = serde_json::json!({"range_id":range.id,"epoch":job.range.epoch,"abort":job.abort,"rearm":job.rearm,"recovery_nonce":job.scope.recovery_nonce,
             "command_id":job.command.command_id,"command_sha256":job.command.checksum_sha256,"phase":format!("{:?}",job.phase),"position":job.position,
-            "completed":result.is_ok(),"commit_redriven":job.commit_redriven,"phase_observed":job.phase_observed,"semantic_veto":job.semantic_veto.iter().map(|(n,p)|(n.to_string(),format!("{p:?}"))).collect::<BTreeMap<_,_>>(),"remaining_ms":parent.deadline().map(|d|d.saturating_duration_since(Instant::now()).as_millis()),"first_peer_errors":job.first_peer_errors,"diagnostic_not_authority":true});
+            "completed":completed,"tracking_existing_admission":track_already_admitted,"commit_redriven":job.commit_redriven,"phase_observed":job.phase_observed,"semantic_veto":job.semantic_veto.iter().map(|(n,p)|(n.to_string(),format!("{p:?}"))).collect::<BTreeMap<_,_>>(),"remaining_ms":parent.deadline().map(|d|d.saturating_duration_since(Instant::now()).as_millis()),"first_peer_errors":job.first_peer_errors,"diagnostic_not_authority":true});
         if let Err(error) = &result {
             let message = error.to_string();
             detail["error"] = serde_json::json!(if message.len() <= 4096 {
@@ -868,7 +874,7 @@ impl NativeHotRecoveryMaintenance {
             // open either; it is re-armed by a fresh session once the range
             // is admitted again.
             done.recipient_next.clear();
-            let mut debt = replica_debt::ReplicaDebt::from_published(done);
+            let mut debt = replica_debt::ReplicaDebt::from_activated(done);
             if !not_activated.is_empty() {
                 debt.request_rearm();
             }
@@ -876,19 +882,24 @@ impl NativeHotRecoveryMaintenance {
             return Ok(());
         }
         if result.is_ok() {
-            let published = state
+            let finished = state
                 .jobs
                 .remove(&range.id)
-                .expect("actual published job retained");
-            // Allocation/data transfer only, after actual quorum publication.
-            // Never erase unfinished peer obligations with the ready job.
+                .expect("actual finished job retained");
+            // Move every retained obligation and original observation. An
+            // already admitted range still needs fresh follower observations.
             state.replica_debts.insert(
                 range.id,
-                replica_debt::ReplicaDebt::from_published(published),
+                replica_debt::ReplicaDebt::from_activated(finished),
             );
-            self.record(state.replica_debts[&range.id].diagnostic("queued_after_actual_publish"));
+            let boundary = if track_already_admitted {
+                "queued_after_existing_admission"
+            } else {
+                "queued_after_actual_publish"
+            };
+            self.record(state.replica_debts[&range.id].diagnostic(boundary));
         }
-        result
+        result.map(|_| ())
     }
     fn phase_request(job: &Job, budget_ms: u64) -> HotRecoveryPhaseRequest {
         match job.phase {
@@ -920,7 +931,7 @@ impl NativeHotRecoveryMaintenance {
             Phase::AbortResolve | Phase::Publish | Phase::Replica => unreachable!(),
         }
     }
-    fn run_job(&self, job: &mut Job, parent: &CancellationToken) -> Result<()> {
+    fn run_job(&self, job: &mut Job, parent: &CancellationToken) -> Result<JobOutcome> {
         self.live(parent)?;
         let held = self.coordinator.reserve_hot_native_recovery(
             &self.runtime,
@@ -949,6 +960,7 @@ impl NativeHotRecoveryMaintenance {
                     return Err(crate::BicDbError::QueryTimedOut);
                 }
                 let fresh = self.fresh_role(&job.range, job.scope.recovery_nonce, &phase_parent)?;
+                let retained_binding = job.replica_binding.is_some();
                 if job.replica_binding.is_none() {
                     job.replica_binding = Some(self.coordinator.capture_hot_replica_binding(
                         &self.runtime,
@@ -969,7 +981,50 @@ impl NativeHotRecoveryMaintenance {
                     // The members are activated in their current opens; the
                     // range was admitted before and its admission is kept.
                     // The binding continues the session as replica debt.
-                    return Ok(());
+                    return Ok(JobOutcome::Completed);
+                }
+                let fully_activated = job.recipient_next.is_empty()
+                    && job
+                        .members
+                        .iter()
+                        .all(|node| job.peer_opens.contains_key(node));
+                #[cfg(test)]
+                if crate::distribution_range_consensus::native_abort::test_hold_retained_hot_publish(
+                    fresh.bootstrap_id(),
+                    job.range.id,
+                    fully_activated,
+                ) {
+                    return Err(invalid("test held hot recovery Publish"));
+                }
+                // A retained Publish can lose the race to ordinary reopened
+                // leadership recovery. When all members finished Activate,
+                // preserve the session for tracking if that leader already
+                // admitted and advanced the exact original range.
+                if retained_binding
+                    && fully_activated
+                    && self
+                        .coordinator
+                        .initial_data_leader_admission_observed(&job.range)
+                {
+                    let original_origin = job
+                        .peer_opens
+                        .get(&self.initial.seed.spec.node_id)
+                        .ok_or_else(|| {
+                            invalid("retained activated Publish has no original origin observation")
+                        })?;
+                    if self.coordinator.can_track_already_admitted_hot_replicas(
+                        &self.runtime,
+                        &self.host,
+                        &held,
+                        job.replica_binding.as_ref().unwrap(),
+                        &fresh,
+                        &job.scope,
+                        &job.command,
+                        original_origin,
+                        &phase_parent,
+                    )? {
+                        return Ok(JobOutcome::TrackAlreadyAdmitted);
+                    }
                 }
                 self.coordinator.publish_hot_native_recovery(
                     &self.runtime,
@@ -980,7 +1035,7 @@ impl NativeHotRecoveryMaintenance {
                     &job.command,
                     &phase_parent,
                 )?;
-                return Ok(());
+                return Ok(JobOutcome::Completed);
             }
             if job.phase == Phase::AbortResolve {
                 self.run_abort_resolve(job, &phase_parent)?;
@@ -1043,7 +1098,7 @@ impl NativeHotRecoveryMaintenance {
                             &phase_parent,
                         )?);
                     }
-                    return Ok(());
+                    return Ok(JobOutcome::Completed);
                 }
                 if job.rearm && job.phase == Phase::Fence {
                     self.anchor_rearm(job)?;

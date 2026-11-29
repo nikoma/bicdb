@@ -3,9 +3,10 @@
 //! for an option list (`EXPLAIN (COSTS OFF) ...`, `(FORMAT JSON)`), a
 //! `FORMAT` clause, and every statement kind the native report does not
 //! cover (INSERT/UPDATE/DELETE, CREATE TABLE AS, set operations, ...).
-use crate::explain_format::{ExplainOptions, Format, PlanNode};
+use crate::explain_format::{ExplainOptions, Format, PlanNode, Prop};
 use crate::*;
 use sqlparser::ast::{FromTable, TableObject};
+use std::time::Duration;
 
 /// Rows of a command tag such as `INSERT 0 3` or `UPDATE 2`.
 fn command_rows(result: &SqlResult) -> u64 {
@@ -15,6 +16,14 @@ fn command_rows(result: &SqlResult) -> u64 {
         .and_then(|tag| tag.rsplit(' ').next())
         .and_then(|count| count.parse().ok())
         .unwrap_or(result.rows.len() as u64)
+}
+
+fn summary_time(duration: Duration, format: Format) -> Prop {
+    let milliseconds = duration.as_secs_f64() * 1_000.0;
+    match format {
+        Format::Text => Prop::Text(format!("{milliseconds:.3} ms")),
+        _ => Prop::Number(format!("{milliseconds:.3}")),
+    }
 }
 
 /// The only node of `plan` that is not a ModifyTable, when the plan is one
@@ -138,11 +147,19 @@ impl SqlSession<'_> {
             };
         }
         self.authorize_explained_statement(statement)?;
+        let mut trailer = Vec::new();
+        let planning_started = parsed.summary.then(Instant::now);
         let mut plan = {
             let engine = self.sql_engine();
             let mut builder = crate::engine::ExplainBuilder::new(&engine, &parsed, statement);
             builder.statement(statement)?
         };
+        if let Some(started) = planning_started {
+            trailer.push((
+                "Planning Time",
+                summary_time(started.elapsed(), parsed.format),
+            ));
+        }
         mark_disabled_nodes(&mut plan, &self.session_gucs);
         if parsed.analyze {
             // Only plans whose every node's row count the execution itself
@@ -155,8 +172,15 @@ impl SqlSession<'_> {
                     None,
                 ));
             }
+            let execution_started = parsed.summary.then(Instant::now);
             let (result, decisions) =
                 crate::plan_diagnostics::capture(|| self.execute_statement(statement));
+            if let Some(started) = execution_started {
+                trailer.push((
+                    "Execution Time",
+                    summary_time(started.elapsed(), parsed.format),
+                ));
+            }
             let result = result?;
             let collected = decisions
                 .iter()
@@ -176,7 +200,7 @@ impl SqlSession<'_> {
                 plan.actual = Some((result.rows.len() as f64, 1.0));
             }
         }
-        let lines = crate::explain_format::render(&parsed, &plan, &[]);
+        let lines = crate::explain_format::render(&parsed, &plan, &trailer);
         let mut result = SqlResult::new(
             vec!["QUERY PLAN".to_string()],
             lines

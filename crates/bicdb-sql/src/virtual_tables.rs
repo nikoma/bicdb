@@ -1299,7 +1299,7 @@ pub(crate) fn eval_virtual_value(
             {
                 return Ok(value);
             }
-            if let Some(value) = eval_json_function_call_value(function, &args)? {
+            if let Some(value) = eval_json_function_call_value(function, &args, &arg_types)? {
                 return Ok(value);
             }
             if let Some(value) = eval_fts_function_value(&name, &args, Some(&arg_types))? {
@@ -1901,7 +1901,7 @@ pub(crate) fn execute_builtin_function_with_engine(
                     ));
                 }
             }
-            if let Some(value) = eval_json_function_call_value(function, &args)? {
+            if let Some(value) = eval_json_function_call_value(function, &args, &arg_types)? {
                 return Ok(SqlResult::new(
                     vec![name.replace("pg_catalog.", "")],
                     vec![vec![value]],

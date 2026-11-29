@@ -1338,6 +1338,7 @@ impl BicDb {
     /// recovers them through the page WAL rather than the segment log.
     pub(crate) fn apply_record_writes_to_paged(
         &self,
+        commit_seq: u64,
         writes_by_collection: &BTreeMap<&str, Vec<&TxWrite>>,
         deferred_page_commit: Option<&mut Option<bicdb_page::Lsn>>,
     ) -> Result<Option<bicdb_page::Xid>> {
@@ -1359,7 +1360,7 @@ impl BicDb {
                 Ok((
                     collection,
                     writes,
-                    self.paged_durable_index_defs(collection)?,
+                    self.paged_durable_index_defs(collection, commit_seq)?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1436,11 +1437,13 @@ impl BicDb {
     pub(crate) fn paged_durable_index_defs(
         &self,
         collection: &str,
+        commit_seq: u64,
     ) -> Result<Vec<PagedDurableIndexDef>> {
         if self.paged_records.is_none() {
             return Ok(Vec::new());
         }
-        self.indexes
+        let mut definitions = self
+            .indexes
             .values()
             .filter_map(|state| {
                 let state = state.read();
@@ -1472,7 +1475,11 @@ impl BicDb {
                         })
                     })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(ready) = self.ready_private_index_for_write(collection, commit_seq)? {
+            definitions.push(ready);
+        }
+        Ok(definitions)
     }
 
     /// Run `apply` against the paged store inside one transaction, committing on

@@ -744,14 +744,31 @@ impl NativeJointMemberRelease {
                 "remote release second window is not after the post-quorum observation",
             ));
         }
-        let window = RemotePreparationWindow::collect(
-            NativeJointBridgePhaseKindV1::Release,
-            data,
-            client,
-            &own,
-            business,
-            &phase,
-        )?;
+        // The local and foreign proofs are independent, but both must be
+        // fresh after the release and still live when we compare them.
+        let collect = || {
+            RemotePreparationWindow::collect(
+                NativeJointBridgePhaseKindV1::Release,
+                data,
+                client,
+                &own,
+                business,
+                &phase,
+            )
+        };
+        let (window, after) = std::thread::scope(|scope| -> Result<_> {
+            let worker = std::thread::Builder::new()
+                .name("joint-release-remote-confirmation".into())
+                .spawn_scoped(scope, collect);
+            let after = self.acquire_and_observe(client, metadata_leader, &phase);
+            let window = match worker {
+                Ok(worker) => worker.join().unwrap_or_else(|_| {
+                    Err(invalid("the release remote confirmation worker panicked"))
+                }),
+                Err(_) => collect(),
+            }?;
+            Ok((window, after?))
+        })?;
         #[allow(unused_mut)]
         let mut identities = window.identities.clone();
         #[cfg(test)]
@@ -768,8 +785,12 @@ impl NativeJointMemberRelease {
                 "remote release second window: a NEW member's identity/activation/release changed across the release",
             ));
         }
-        for frame in window.frames.values() {
-            let (term, index, context) = frame.metadata_anchor();
+        for (term, index, context) in window
+            .frames
+            .values()
+            .map(|frame| frame.metadata_anchor())
+            .chain(std::iter::once(after.committed().metadata_anchor()))
+        {
             if term < released.post_quorum.0
                 || index < released.post_quorum.1
                 || context == released.post_quorum.2
@@ -780,13 +801,12 @@ impl NativeJointMemberRelease {
                 ));
             }
         }
-        // This member's own state, re-observed under its own lock.
-        let after = self.acquire_and_observe(client, metadata_leader, &phase)?;
         let generation = self
             .facts_of(&after)?
             .released_generation
             .ok_or_else(|| invalid("remote release second window: own owner is not released"))?;
         window.require_live()?;
+        after.require_live()?;
         own.require_live_request(business)?;
         phase.check()?;
         Ok(generation)

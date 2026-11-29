@@ -163,9 +163,13 @@ impl RangeWriteStore {
         role: &RecoveryRoleAdmission,
         native: &crate::db::NativeRecoveryAdmission,
         scope: &RecoveryFenceScope,
+        actual: Option<(
+            &crate::BicDb,
+            &crate::distribution_range_mutation::FrozenRangeMutationPermit,
+        )>,
     ) -> Result<()> {
         scope.require_role(role)?;
-        self.require_no_image_install(scope.range_id)?;
+        self.require_recovery_scope_image_idle(scope, actual)?;
         self.require_native_recovery_identity(role, native)?;
         let record = self
             .catalog

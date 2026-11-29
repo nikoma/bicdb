@@ -79,6 +79,14 @@ impl RangeRecoveryRuntime {
             drop(role_trace);
         }
         let token = token.child_with_deadline(role.deadline());
+        let retained = if matches!(
+            scope.purpose,
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            self.source_capture_freeze(scope).ok()
+        } else {
+            None
+        };
         {
             #[cfg(test)]
             let mut lock_trace = crate::distribution_range_handoff::NativeJointPhaseTrace::new(
@@ -103,7 +111,7 @@ impl RangeRecoveryRuntime {
                 &self.local_node_id,
                 &token,
             );
-            service.preflight_native_ready(&role, request)?;
+            service.preflight_native_ready(&role, request, retained.as_deref())?;
             #[cfg(test)]
             preflight_trace.complete();
         }
@@ -115,7 +123,11 @@ impl RangeRecoveryRuntime {
             &self.local_node_id,
             &token,
         );
-        let frozen = self.frozen(scope, &token, false)?;
+        token.check()?;
+        let frozen = match retained {
+            Some(frozen) => frozen,
+            None => self.frozen(scope, &token, false)?,
+        };
         #[cfg(test)]
         {
             frozen_trace.complete();

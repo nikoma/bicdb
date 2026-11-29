@@ -49,6 +49,17 @@ struct FencedCurrentJointRead<'a> {
     scope: &'a RecoveryFenceScope,
     frozen: &'a FrozenRangeMutationPermit,
 }
+impl<'a> FencedCurrentJointRead<'a> {
+    fn prepared(
+        scope: &'a RecoveryFenceScope,
+        prepared: &'a crate::distribution_range_consensus::PreparedNativeRecoveryReady,
+    ) -> Self {
+        Self {
+            scope,
+            frozen: prepared.physical_for_completion_scope().actual_frozen(),
+        }
+    }
+}
 
 fn require_current_joint_writer(
     db: &BicDb,
@@ -251,7 +262,10 @@ impl NativeCurrentJointRecoveryDomain {
             observer.database(),
             observer.store(),
             observer.lineage(),
-            None,
+            Some(FencedCurrentJointRead::prepared(
+                &observer.request().scope,
+                observer.prepared(),
+            )),
         )
     }
     pub(in crate::db::range_image_native) fn require_current_in_activation_scope(
@@ -270,7 +284,10 @@ impl NativeCurrentJointRecoveryDomain {
             activation.database(),
             activation.store(),
             activation.lineage(),
-            None,
+            Some(FencedCurrentJointRead::prepared(
+                activation.prepared().scope(),
+                activation.prepared(),
+            )),
         )
     }
     fn require_current_from_actual_lineage(
@@ -293,7 +310,10 @@ impl NativeCurrentJointRecoveryDomain {
                 "refresh-joint-fact-local-original-closure",
             );
 
-        let local_promise = store.current_joint_local_handoff_promise(self.data())?;
+        let local_promise = store.current_joint_local_handoff_promise(
+            self.data(),
+            fenced.map(|fenced| (db, fenced.scope, fenced.frozen)),
+        )?;
         let local_close = db.require_current_joint_local_promise(
             &self.native.native,
             self.data(),
@@ -463,15 +483,25 @@ impl BicDb {
         parent: &CancellationToken,
     ) -> Result<NativeCurrentJointRecoveryDomain> {
         scope.require_role(role)?;
-        let fact = self.observe_current_joint_recovery_domain_inner(
+        let fact =
+            self.observe_current_joint_recovery_domain_with_frozen(store, scope, frozen, parent)?;
+        fact.require_role(role)?;
+        Ok(fact)
+    }
+    pub(crate) fn observe_current_joint_recovery_domain_with_frozen(
+        &self,
+        store: &RangeWriteStore,
+        scope: &RecoveryFenceScope,
+        frozen: &FrozenRangeMutationPermit,
+        parent: &CancellationToken,
+    ) -> Result<NativeCurrentJointRecoveryDomain> {
+        self.observe_current_joint_recovery_domain_inner(
             store,
             scope.range_id,
             parent,
             None,
             Some(FencedCurrentJointRead { scope, frozen }),
-        )?;
-        fact.require_role(role)?;
-        Ok(fact)
+        )
     }
     pub(in crate::db::range_image_native) fn observe_current_joint_domain_in_completion_scope(
         &self,
@@ -494,7 +524,10 @@ impl BicDb {
             completion.prepared().scope().range_id,
             &parent,
             Some(CurrentJointBorrowedReadScope::Completion(completion)),
-            None,
+            Some(FencedCurrentJointRead::prepared(
+                completion.prepared().scope(),
+                completion.prepared(),
+            )),
         )
     }
     pub(in crate::db::range_image_native) fn observe_current_joint_domain_in_observer_scope(
@@ -513,7 +546,10 @@ impl BicDb {
             observer.request().scope.range_id,
             observer.parent(),
             Some(CurrentJointBorrowedReadScope::Observer(observer)),
-            None,
+            Some(FencedCurrentJointRead::prepared(
+                &observer.request().scope,
+                observer.prepared(),
+            )),
         )
     }
     pub(in crate::db::range_image_native) fn observe_current_joint_domain_in_activation_scope(
@@ -531,7 +567,10 @@ impl BicDb {
             activation.prepared().scope().range_id,
             activation.parent(),
             Some(CurrentJointBorrowedReadScope::Activation(activation)),
-            None,
+            Some(FencedCurrentJointRead::prepared(
+                activation.prepared().scope(),
+                activation.prepared(),
+            )),
         )
     }
     fn observe_current_joint_recovery_domain_inner(
@@ -544,7 +583,14 @@ impl BicDb {
     ) -> Result<NativeCurrentJointRecoveryDomain> {
         parent.check()?;
         store.require_native_catalog_durability(self.data_path())?;
-        store.require_no_image_install(range)?;
+        if let Some(fenced) = fenced {
+            if fenced.scope.range_id != range {
+                return Err(invalid("fenced joint recovery changed activation range"));
+            }
+            store.require_recovery_scope_image_idle(fenced.scope, Some((self, fenced.frozen)))?;
+        } else {
+            store.require_no_image_install(range)?;
+        }
         let birth = self
             .read_native_birth()?
             .ok_or_else(|| invalid("current joint recovery has no actual birth"))?;
@@ -604,7 +650,10 @@ impl BicDb {
                 "refresh-joint-factory-local-closure-and-binding",
             );
         let actual = &scope.lineage;
-        let local_handoff_promise = store.current_joint_local_handoff_promise(receipt.data())?;
+        let local_handoff_promise = store.current_joint_local_handoff_promise(
+            receipt.data(),
+            fenced.map(|fenced| (self, fenced.scope, fenced.frozen)),
+        )?;
         let local_old_close_sha256 = self.require_current_joint_local_promise(
             &receipt.native,
             receipt.data(),
@@ -660,11 +709,16 @@ impl BicDb {
         match borrowed.as_ref() {
             Some(CurrentJointBorrowedReadScope::Completion(completion)) => {
                 // Same actual retained native journal, never a role conversion.
-                fact.require_current_from_actual_lineage(self, store, completion.lineage(), None)?;
+                fact.require_current_from_actual_lineage(
+                    self,
+                    store,
+                    completion.lineage(),
+                    fenced,
+                )?;
                 completion.require_identity(completion.prepared(), store, completion.role())?;
             }
             Some(CurrentJointBorrowedReadScope::Observer(observer)) => {
-                fact.require_current_from_actual_lineage(self, store, observer.lineage(), None)?;
+                fact.require_current_from_actual_lineage(self, store, observer.lineage(), fenced)?;
                 observer.require_identity(
                     self,
                     observer.prepared(),
@@ -674,7 +728,12 @@ impl BicDb {
                 )?;
             }
             Some(CurrentJointBorrowedReadScope::Activation(activation)) => {
-                fact.require_current_from_actual_lineage(self, store, activation.lineage(), None)?;
+                fact.require_current_from_actual_lineage(
+                    self,
+                    store,
+                    activation.lineage(),
+                    fenced,
+                )?;
                 activation.require_identity(
                     self,
                     activation.prepared(),

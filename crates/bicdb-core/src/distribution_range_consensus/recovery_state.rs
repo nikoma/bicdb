@@ -1639,7 +1639,7 @@ impl RangeWriteStore {
         scope: &RecoveryFenceScope,
     ) -> Result<RecoveryResolvedCatalogObservation> {
         self.require_recovery_scope(role, native, scope)?;
-        self.observe_native_ready_resolved_prefix(role, native, scope)
+        self.observe_native_ready_resolved_prefix(role, native, scope, None)
     }
     /// Read-only re-attestation may inspect a prepared point. It grants no
     /// historical mutation permission and cannot reset the preparation promise.
@@ -1648,8 +1648,12 @@ impl RangeWriteStore {
         role: &RecoveryRoleAdmission,
         native: &NativeRecoveryAdmission,
         scope: &RecoveryFenceScope,
+        actual: Option<(
+            &crate::BicDb,
+            &crate::distribution_range_mutation::FrozenRangeMutationPermit,
+        )>,
     ) -> Result<RecoveryResolvedCatalogObservation> {
-        self.require_native_ready_scope(role, native, scope)?;
+        self.require_native_ready_scope(role, native, scope, actual)?;
         let log = self
             .catalog
             .ranges
@@ -1685,9 +1689,13 @@ impl RangeWriteStore {
         observation: &RecoveryResolvedCatalogObservation,
         role: &RecoveryRoleAdmission,
         native: &NativeRecoveryAdmission,
+        actual: Option<(
+            &crate::BicDb,
+            &crate::distribution_range_mutation::FrozenRangeMutationPermit,
+        )>,
     ) -> Result<()> {
         observation.require_role(role)?;
-        self.require_native_ready_scope(role, native, &observation.scope)?;
+        self.require_native_ready_scope(role, native, &observation.scope, actual)?;
         if observation.store_open_id != self.open_id
             || observation.catalog_sha256
                 != self.recovery_range_catalog_sha256(observation.range_id())?
@@ -1950,7 +1958,12 @@ mod tests {
         fixture.store.mark_applied(&command).unwrap();
         fixture
             .store
-            .revalidate_recovery_resolved_observation(&observation, &fixture.role, &fixture.native)
+            .revalidate_recovery_resolved_observation(
+                &observation,
+                &fixture.role,
+                &fixture.native,
+                None,
+            )
             .unwrap();
         let renewed = test_role_admission(
             &fixture.root.path().join("metadata"),
@@ -1976,7 +1989,12 @@ mod tests {
             .unwrap();
         fixture
             .store
-            .revalidate_recovery_resolved_observation(&observation, &fixture.role, &fixture.native)
+            .revalidate_recovery_resolved_observation(
+                &observation,
+                &fixture.role,
+                &fixture.native,
+                None,
+            )
             .unwrap();
         assert!(
             observation.require_role(&renewed).is_err(),
@@ -2146,7 +2164,12 @@ mod tests {
         assert_eq!(observed.resolved_index(), 0);
         fixture
             .store
-            .revalidate_recovery_resolved_observation(&observed, &fixture.role, &fixture.native)
+            .revalidate_recovery_resolved_observation(
+                &observed,
+                &fixture.role,
+                &fixture.native,
+                None,
+            )
             .unwrap();
         let renewed = test_role_admission(
             &fixture.root.path().join("metadata"),
@@ -2186,7 +2209,12 @@ mod tests {
         )
         .unwrap();
         assert!(reopened
-            .revalidate_recovery_resolved_observation(&observed, &fixture.role, &fixture.native)
+            .revalidate_recovery_resolved_observation(
+                &observed,
+                &fixture.role,
+                &fixture.native,
+                None
+            )
             .is_err());
         assert_eq!(
             fixture

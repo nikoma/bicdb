@@ -4310,7 +4310,8 @@ impl<'db> SqlSession<'db> {
         let parse_sql = options
             .as_ref()
             .map_or(sql, |(stripped, _)| stripped.as_str());
-        let statements = parse_statements(parse_sql).map_err(|_| read_only::violation())?;
+        let statements = parse_profiled_statements(self.db_ref(), parse_sql)
+            .map_err(|_| read_only::violation())?;
         if statements.len() > 1 {
             return self.execute_statement_list(&statements);
         }
@@ -4452,6 +4453,15 @@ impl<'db> SqlSession<'db> {
         }
         let _preflight = self.prepare_catalog_preflight(matches!(statement, Statement::Call(_)))?;
         let _catalog_reads = self.enter_parsed_catalog_reads(statement)?;
+        reject_deep_expressions(std::slice::from_ref(statement))?;
+        let folded = if has_unfolded_select_alias(statement) {
+            let mut folded = statement.clone();
+            fold_profiled_select_aliases(self.db_ref(), &mut folded)?;
+            Some(folded)
+        } else {
+            None
+        };
+        let statement = folded.as_ref().unwrap_or(statement);
         let _authored_text_search =
             crate::fts::authored::Scope::enter(self.db_ref(), &self.session_gucs)?;
         let _case = oracle::simple_case::Scope::for_db(self.db_ref())?;
@@ -4808,7 +4818,7 @@ impl<'db> SqlSession<'db> {
                     "DEFERRABLE transaction mode requires the PostgreSQL profile".into(),
                 ));
             }
-            let statements = parse_statements(&stripped)?;
+            let statements = parse_profiled_statements(self.db_ref(), &stripped)?;
             if matches!(statements.as_slice(), [Statement::Set(_)]) {
                 self.validate_transaction_deferrability()?;
             }
@@ -4821,7 +4831,7 @@ impl<'db> SqlSession<'db> {
                 return Ok(result);
             }
         }
-        let statements = match parse_statements(sql) {
+        let statements = match parse_profiled_statements(self.db_ref(), sql) {
             Ok(statements) => statements,
             Err(error) => return self.execute_split_statements_with_raw_fallback(sql, error),
         };
@@ -5024,7 +5034,7 @@ impl<'db> SqlSession<'db> {
         let mut cached = match self.parsed_statement_cache.remove(&template) {
             Some(cached) => cached,
             None => {
-                let Ok(parsed) = parse_statements(&template) else {
+                let Ok(parsed) = parse_profiled_statements(self.db_ref(), &template) else {
                     return Ok(None);
                 };
                 if self.parsed_statement_cache.len() >= crate::statement_cache::MAX_CACHED_TEMPLATES

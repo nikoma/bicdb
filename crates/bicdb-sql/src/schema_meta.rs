@@ -8,6 +8,8 @@
 // imports and the other split modules' re-exports) into scope so the moved
 // code compiles unchanged.
 use crate::*;
+use sqlparser::ast::{Visit, VisitMut, Visitor, VisitorMut};
+use sqlparser::tokenizer::Span;
 
 /// Discover candidates internally, then admit only the actual parent and
 /// referencing descriptors before exposing them. An unrelated UPDATE must
@@ -141,6 +143,82 @@ pub(crate) fn changed_parent_update_keys(
         }
     }
     Ok(changes)
+}
+
+pub(crate) fn parse_profiled_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
+    let mut statements = parse_statements(sql)?;
+    fold_profiled_select_aliases(db, &mut statements)?;
+    Ok(statements)
+}
+
+fn unfolded_select_alias(alias: &Ident) -> bool {
+    // A label constructed with Ident::new has no authored source spelling.
+    alias.quote_style.is_none()
+        && alias.span != Span::empty()
+        && alias.value.bytes().any(|byte| byte.is_ascii_uppercase())
+}
+
+pub(crate) fn has_unfolded_select_alias(statement: &Statement) -> bool {
+    struct FindAlias;
+
+    impl Visitor for FindAlias {
+        type Break = ();
+
+        fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+            if select.projection.iter().any(|item| {
+                matches!(item, SelectItem::ExprWithAlias { alias, .. } if unfolded_select_alias(alias))
+            }) {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    Visit::visit(statement, &mut FindAlias).is_break()
+}
+
+/// Fold authored select-list aliases before planning, caching, or Describe.
+/// Oracle lowering and alias generation operate on their own ASTs.
+pub(crate) fn fold_profiled_select_aliases(
+    db: &BicDb,
+    statements: &mut impl VisitMut,
+) -> Result<()> {
+    struct FoldAliases<'db> {
+        db: &'db BicDb,
+        postgres: Option<bool>,
+    }
+
+    impl VisitorMut for FoldAliases<'_> {
+        type Break = SqlError;
+
+        fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<SqlError> {
+            for item in &mut select.projection {
+                let SelectItem::ExprWithAlias { alias, .. } = item else {
+                    continue;
+                };
+                if !unfolded_select_alias(alias) {
+                    continue;
+                }
+                let postgres = match self.postgres {
+                    Some(postgres) => postgres,
+                    None => match oracle::is_oracle_database(self.db) {
+                        Ok(oracle) => *self.postgres.insert(!oracle),
+                        Err(error) => return ControlFlow::Break(error),
+                    },
+                };
+                if !postgres {
+                    return ControlFlow::Continue(());
+                }
+                alias.value.make_ascii_lowercase();
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    match VisitMut::visit(statements, &mut FoldAliases { db, postgres: None }) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(error) => Err(error),
+    }
 }
 
 pub(crate) fn parse_statements(sql: &str) -> Result<Vec<Statement>> {

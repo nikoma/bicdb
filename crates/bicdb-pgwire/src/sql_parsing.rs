@@ -3671,7 +3671,9 @@ pub(crate) fn describe_message(
                     Some(&statement.sql),
                     Some(&mut state.catalog_cache),
                 )?;
-            } else if let Some(result) = placeholder_cast_describe_result(&statement.sql) {
+            } else if let Some(result) =
+                placeholder_cast_describe_result(&statement.sql, &server.config.sql_profile)
+            {
                 describe_result(
                     stream,
                     server,
@@ -4674,7 +4676,7 @@ pub(crate) fn is_identifier_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')
 }
 
-pub(crate) fn placeholder_cast_describe_result(sql: &str) -> Option<SqlResult> {
+pub(crate) fn placeholder_cast_describe_result(sql: &str, profile: &str) -> Option<SqlResult> {
     if !is_describable_query(sql) || !sql.contains('$') {
         return None;
     }
@@ -4684,7 +4686,7 @@ pub(crate) fn placeholder_cast_describe_result(sql: &str) -> Option<SqlResult> {
     }
     // Clients bind result columns by name (sqlx reads the Describe reply), so
     // the select list's aliases matter, not only the column count.
-    let names = bicdb_sql::query_output_column_names(sql)
+    let names = bicdb_sql::query_output_column_names_for_profile(sql, profile)
         .filter(|names| names.len() == column_count)
         .unwrap_or_else(|| vec!["?column?".to_string(); column_count]);
     Some(SqlResult::empty(names))
@@ -5316,17 +5318,29 @@ mod placeholder_describe_name_tests {
     fn parameterized_scalar_subquery_columns_keep_their_aliases() {
         let result = placeholder_cast_describe_result(
             "SELECT COALESCE((SELECT MAX(w.created_at) FROM (SELECT created_at FROM changes \
-             WHERE org_id = $1 ORDER BY created_at LIMIT $2) w), $3::timestamptz) AS next_cursor",
+             WHERE org_id = $1 ORDER BY created_at LIMIT $2) w), $3::timestamptz) AS Next_Cursor",
+            bicdb_sql::oracle::POSTGRES_PROFILE,
         )
         .expect("describable");
         assert_eq!(result.columns, vec!["next_cursor".to_string()]);
         let result = placeholder_cast_describe_result(
             "WITH RECURSIVE d AS (SELECT id FROM docs WHERE parent_id = $1 UNION ALL \
              SELECT c.id FROM docs c JOIN d ON c.parent_id = d.id) \
-             SELECT (SELECT COUNT(*) FROM d)::bigint AS n, (SELECT 1)::bigint AS m",
+             SELECT (SELECT COUNT(*) FROM d)::bigint AS N, (SELECT 1)::bigint AS \"M\"",
+            bicdb_sql::oracle::POSTGRES_PROFILE,
         )
         .expect("describable");
-        assert_eq!(result.columns, vec!["n".to_string(), "m".to_string()]);
+        assert_eq!(result.columns, vec!["n".to_string(), "M".to_string()]);
+    }
+
+    #[test]
+    fn oracle_placeholder_description_keeps_the_lowered_alias() {
+        let result = placeholder_cast_describe_result(
+            "SELECT $1::int AS RESULT",
+            bicdb_sql::oracle::ORACLE_PREVIEW_PROFILE,
+        )
+        .expect("describable");
+        assert_eq!(result.columns, ["RESULT"]);
     }
 }
 

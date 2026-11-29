@@ -293,30 +293,8 @@ pub(crate) fn nested_begin_modes(normalized: &str) -> Option<&str> {
 pub(crate) fn session_statement_timeout(
     gucs: &std::collections::HashMap<String, String>,
 ) -> Option<Duration> {
-    parse_timeout_setting(gucs.get("statement_timeout")?)
-}
-
-pub(crate) fn parse_timeout_setting(value: &str) -> Option<Duration> {
-    let value = value.trim().trim_matches('\'').trim();
-    let split = value
-        .find(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
-        .unwrap_or(value.len());
-    let (number, unit) = value.split_at(split);
-    let number = number.parse::<f64>().ok()?;
-    let millis_per_unit = match unit.trim().to_ascii_lowercase().as_str() {
-        "" | "ms" => 1.0,
-        "us" => 0.001,
-        "s" => 1_000.0,
-        "min" => 60_000.0,
-        "h" => 3_600_000.0,
-        "d" => 86_400_000.0,
-        _ => return None,
-    };
-    let millis = number * millis_per_unit;
-    if !millis.is_finite() || millis <= 0.0 {
-        return None;
-    }
-    Some(Duration::from_secs_f64(millis / 1_000.0))
+    let millis = bicdb_sql::postgres_timeout_milliseconds(gucs.get("statement_timeout")?)?;
+    (millis != 0).then(|| Duration::from_millis(u64::from(millis)))
 }
 
 pub(crate) fn parse_pg_sleep(sql: &str) -> Option<Duration> {
@@ -1381,6 +1359,8 @@ pub(crate) fn should_buffer_in_transaction(normalized: &str) -> bool {
         || normalized.starts_with("create ")
         || normalized.starts_with("drop ")
         || normalized.starts_with("alter ")
+        || normalized.starts_with("reindex ")
+        || normalized.starts_with("reindex(")
 }
 
 pub(crate) fn buffer_transaction_sql(
@@ -3193,6 +3173,8 @@ pub(crate) fn prepared_catalog_result_oids(
     db: &BicDb,
     sql: &str,
     parameter_oids: &[i32],
+    session_state: &SqlSessionGucState,
+    temp_schema: Option<&str>,
 ) -> Option<Vec<i32>> {
     let null_params = parameter_oids
         .iter()
@@ -3210,9 +3192,13 @@ pub(crate) fn prepared_catalog_result_oids(
         };
         describe_dml_as_select(statement)
     });
-    let columns =
-        infer_query_result_columns_for_describe(db, projection.as_deref().unwrap_or(&sql))
-            .ok()??;
+    let columns = infer_query_result_columns_for_describe_with_session(
+        db,
+        projection.as_deref().unwrap_or(&sql),
+        session_state.session_gucs(),
+        temp_schema,
+    )
+    .ok()??;
     Some(
         columns
             .iter()
@@ -3349,7 +3335,13 @@ fn parse_message_inner(
         PreparedStatementCatalogEntry::new(
             source_sql,
             param_type_oids.clone(),
-            prepared_catalog_result_oids(db, &sql, &param_type_oids),
+            prepared_catalog_result_oids(
+                db,
+                &sql,
+                &param_type_oids,
+                session_state,
+                Some(temp_schema),
+            ),
             false,
         )
     });
@@ -3412,7 +3404,7 @@ pub(crate) fn bind_message(
             params.push(if postgres_xml {
                 "CAST(NULL AS xml)".into()
             } else {
-                temporal_parameter_literal(oid, "NULL".to_string())
+                typed_parameter_literal(oid, "NULL".to_string())
             });
             continue;
         }
@@ -3489,6 +3481,8 @@ pub(crate) fn describe_message(
 ) -> Result<()> {
     let _prepared_catalog = PreparedStatementCatalogScope::enter(&state.prepared_catalog);
     let mut catalog_owner = connection_catalog_read_access(server, state)?;
+    let temp_schema =
+        bicdb_sql::temp_schema_for_backend(i32::try_from(state.connection_id).unwrap_or(i32::MAX));
     let mut idx = 0;
     let target = *payload
         .get(idx)
@@ -3537,12 +3531,13 @@ pub(crate) fn describe_message(
                     Some(&mut state.catalog_cache),
                 )?;
             } else if is_describable_query(&statement.sql) && !statement.sql.contains('$') {
-                let result = execute_server_sql_for_describe_with_session(
+                let result = execute_server_sql_for_describe_with_temp(
                     server,
                     &statement.sql,
                     &state.session_state,
                     state.security_context.as_ref(),
                     &mut state.catalog_cache,
+                    Some(&temp_schema),
                 )?;
                 describe_result(
                     stream,
@@ -3566,12 +3561,13 @@ pub(crate) fn describe_message(
                 // describe the read-only equivalent; the DML never runs here.
                 let null_params = vec!["NULL".to_string(); statement.param_type_oids.len()];
                 let describe_sql = substitute_parameters(&describe_sql, &null_params)?;
-                let result = execute_server_sql_for_describe_with_session(
+                let result = execute_server_sql_for_describe_with_temp(
                     server,
                     &describe_sql,
                     &state.session_state,
                     state.security_context.as_ref(),
                     &mut state.catalog_cache,
+                    Some(&temp_schema),
                 )?;
                 describe_result(
                     stream,
@@ -3584,12 +3580,13 @@ pub(crate) fn describe_message(
             } else if is_describable_query(&statement.sql) {
                 let null_params = vec!["NULL".to_string(); statement.param_type_oids.len()];
                 let describe_sql = substitute_parameters(&statement.sql, &null_params)?;
-                let result = execute_server_sql_for_describe_with_session(
+                let result = execute_server_sql_for_describe_with_temp(
                     server,
                     &describe_sql,
                     &state.session_state,
                     state.security_context.as_ref(),
                     &mut state.catalog_cache,
+                    Some(&temp_schema),
                 )?;
                 describe_result(
                     stream,
@@ -3658,12 +3655,13 @@ pub(crate) fn describe_message(
                     Some(&mut state.catalog_cache),
                 )?;
             } else if let Some(describe_sql) = mutating_with_describe_sql(&portal_sql) {
-                let result = execute_server_sql_for_describe_with_session(
+                let result = execute_server_sql_for_describe_with_temp(
                     server,
                     &describe_sql,
                     &state.session_state,
                     state.security_context.as_ref(),
                     &mut state.catalog_cache,
+                    Some(&temp_schema),
                 )?;
                 describe_result(
                     stream,
@@ -3674,12 +3672,13 @@ pub(crate) fn describe_message(
                     Some(&mut state.catalog_cache),
                 )?;
             } else if is_describable_query(&portal_sql) {
-                let result = execute_server_sql_for_describe_with_session(
+                let result = execute_server_sql_for_describe_with_temp(
                     server,
                     &portal_sql,
                     &state.session_state,
                     state.security_context.as_ref(),
                     &mut state.catalog_cache,
+                    Some(&temp_schema),
                 )?;
                 describe_result(
                     stream,
@@ -4512,15 +4511,17 @@ pub(crate) fn decode_parameter_with_db(
             "unsupported parameter format code {other}"
         ))),
     }?;
-    Ok(temporal_parameter_literal(oid, literal))
+    Ok(typed_parameter_literal(oid, literal))
 }
 
-/// A wire encoding is not the SQL type. Preserve resolved temporal/JSON identity
-/// after decoding, including NULLs and arrays, without putting SQL casts into
-/// nested array/range/composite value text.
-pub(crate) fn temporal_parameter_literal(oid: i32, literal: String) -> String {
+/// Preserve the resolved SQL type of decoded parameters whose literals
+/// would otherwise select a different overload. Cast only the complete
+/// parameter, including NULL, outside nested array/range/composite text.
+fn typed_parameter_literal(oid: i32, literal: String) -> String {
     let scalar = array_element_oid(oid).unwrap_or(oid);
-    if matches!(scalar, 114 | 3802 | 1082 | 1083 | 1114 | 1184 | 1186 | 1266) {
+    if matches!(oid, 17 | 19 | 601 | 602 | 3614)
+        || matches!(scalar, 114 | 3802 | 1082 | 1083 | 1114 | 1184 | 1186 | 1266)
+    {
         if let Some(name) = bicdb_sql::pg_type_name_by_oid(oid) {
             return format!("CAST({literal} AS {name})");
         }

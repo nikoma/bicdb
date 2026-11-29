@@ -28,6 +28,169 @@ fn error_state(session: &mut SqlSession<'_>, sql: &str) -> String {
 }
 
 #[test]
+fn postgres_encoding_catalog_uses_names_aliases_and_strict_nulls() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+    let sql = "SELECT pg_encoding_to_char(0), pg_catalog.pg_encoding_to_char(16),
+                      pg_encoding_to_char(39), pg_encoding_to_char(-1),
+                      pg_encoding_to_char(42), pg_char_to_encoding('ISO-8859-15'),
+                      pg_char_to_encoding('U T-F_8'), pg_char_to_encoding('windows-932'),
+                      pg_char_to_encoding('no_such_encoding'),
+                      pg_char_to_encoding(NULL), pg_encoding_to_char(NULL)";
+    let result = session.execute(sql).unwrap();
+    let values = &result.rows[0];
+    let expected = [
+        SqlValue::String("SQL_ASCII".into()),
+        SqlValue::String("LATIN9".into()),
+        SqlValue::String("GB18030".into()),
+        SqlValue::String(String::new()),
+        SqlValue::String(String::new()),
+        SqlValue::Int(16),
+        SqlValue::Int(6),
+        SqlValue::Int(35),
+        SqlValue::Int(-1),
+        SqlValue::Null,
+        SqlValue::Null,
+    ];
+    assert_eq!(values, &expected);
+    assert_eq!(
+        result.column_types,
+        ["name", "name", "name", "name", "name", "int4", "int4", "int4", "int4", "int4", "name"]
+            .map(|ty| Some(ty.to_string())),
+    );
+}
+
+#[test]
+fn size_pretty_matches_postgres_numeric_overloads_and_units() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+    assert_eq!(
+        cells(
+            &mut session,
+            "SELECT pg_size_pretty(1024::bigint), pg_size_pretty(10239::bigint), \
+             pg_size_pretty(10240::bigint), pg_size_pretty(10751::bigint), \
+             pg_size_pretty(-10752::bigint), pg_size_pretty(10485247::bigint), \
+             pg_size_pretty(10485248::bigint), pg_size_pretty(1125899906842624::bigint), \
+             pg_size_pretty('-9223372036854775808'::bigint)"
+        ),
+        [
+            "1024 bytes",
+            "10239 bytes",
+            "10 kB",
+            "10 kB",
+            "-11 kB",
+            "10239 kB",
+            "10 MB",
+            "1024 TB",
+            "-8192 PB",
+        ]
+    );
+    assert_eq!(
+        cells(
+            &mut session,
+            "SELECT pg_size_pretty(1024.00::numeric), pg_size_pretty(-0.10::numeric), \
+             pg_size_pretty('NaN'::numeric), pg_size_pretty('Infinity'::numeric), \
+             pg_size_pretty('-Infinity'::numeric), \
+             pg_size_pretty(123456789012345678901234567890.25::numeric), \
+             pg_catalog.pg_size_pretty(NULL::numeric) IS NULL, \
+             pg_size_pretty(NULL::bigint) IS NULL, pg_typeof(pg_size_pretty(1024::bigint))"
+        ),
+        [
+            "1024.00 bytes",
+            "-0.10 bytes",
+            "NaN PB",
+            "Infinity PB",
+            "-Infinity PB",
+            "109651655766237 PB",
+            "true",
+            "true",
+            "text",
+        ]
+    );
+    let result = session
+        .execute(
+            "SELECT pg_size_pretty(size), pg_size_pretty(-1 * size) \
+             FROM (VALUES (1000000000000000::bigint)) AS sizes(size)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0]
+            .iter()
+            .map(SqlValue::to_cell)
+            .collect::<Vec<_>>(),
+        ["909 TB", "-909 TB"]
+    );
+    session
+        .execute("CREATE DOMAIN pgsize_big AS bigint; CREATE DOMAIN pgsize_numeric AS numeric(8,2)")
+        .unwrap();
+    assert_eq!(
+        cells(
+            &mut session,
+            "SELECT pg_size_pretty(1024::pgsize_big), pg_size_pretty(1024.0::pgsize_numeric), \
+             pg_size_pretty(NULL::pgsize_big) IS NULL"
+        ),
+        ["1024 bytes", "1024.00 bytes", "true"]
+    );
+    session
+        .execute(
+            r#"CREATE DOMAIN public."size.reading" AS bigint;
+               CREATE SCHEMA "size";
+               CREATE DOMAIN "size".reading AS numeric(8,2);
+               CREATE SCHEMA "size.units";
+               CREATE DOMAIN "size.units"."reading""net" AS numeric(8,2);
+               CREATE TABLE quoted_size_samples (amount public."size.reading");
+               INSERT INTO quoted_size_samples VALUES (1024), (NULL)"#,
+        )
+        .unwrap();
+    assert_eq!(
+        cells(
+            &mut session,
+            r#"SELECT pg_size_pretty(1024::public."size.reading"),
+                      pg_size_pretty(1024::"size".reading),
+                      pg_size_pretty(1024::"size.units"."reading""net")"#,
+        ),
+        ["1024 bytes", "1024.00 bytes", "1024.00 bytes"]
+    );
+    assert_eq!(
+        cells(
+            &mut session,
+            "SELECT pg_size_pretty(amount) FROM quoted_size_samples WHERE amount IS NOT NULL",
+        ),
+        ["1024 bytes"]
+    );
+    assert_eq!(
+        cells(
+            &mut session,
+            "SELECT pg_size_pretty(amount) IS NULL FROM quoted_size_samples WHERE amount IS NULL",
+        ),
+        ["true"]
+    );
+    assert_eq!(
+        cells(
+            &mut session,
+            "SELECT pg_typeof(pg_database_size(current_database())), \
+             pg_size_pretty(pg_database_size(current_database())) IS NOT NULL"
+        ),
+        ["bigint", "true"]
+    );
+    for query in [
+        "SELECT pg_size_pretty(1024)",
+        "SELECT pg_size_pretty(1024::smallint)",
+        "SELECT pg_size_pretty(NULL)",
+        "SELECT pg_size_pretty('1024')",
+    ] {
+        assert_eq!(error_state(&mut session, query), "42725", "{query}");
+    }
+    for query in [
+        "SELECT pg_size_pretty()",
+        "SELECT pg_size_pretty('1024'::text)",
+        "SELECT pg_size_pretty(1024::double precision)",
+    ] {
+        assert_eq!(error_state(&mut session, query), "42883", "{query}");
+    }
+}
+
+#[test]
 fn multi_dimensional_subscripts_yield_elements_and_slices_arrays() {
     let (_dir, mut db) = session_db();
     let mut session = SqlSession::new(&mut db);
@@ -285,5 +448,108 @@ fn variadic_parameters_collect_their_arguments() {
             "SELECT vb('-', 'a', 'b', 'c'), vb(',', VARIADIC ARRAY['x','y'])"
         ),
         ["a-b-c", "x,y"]
+    );
+}
+
+#[test]
+fn postgres_encoded_length_counts_characters_for_each_encoding_family() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+    for (encoding, hex, count) in [
+        ("SQL_ASCII", "80ff", 2),
+        ("WIN1252", "80ff", 2),
+        ("unicode", "c3a9e69687f09f9880", 3),
+        ("EUC_JP", "8ea18fa1a1a1a141", 4),
+        ("EUC_JIS_2004", "8ea18fa1a1a1a141", 4),
+        ("EUC_CN", "a1a141", 2),
+        ("EUC_KR", "a1a141", 2),
+        ("EUC_TW", "8ea1a1a180a141", 3),
+        ("JOHAB", "8fa1a1a0a141", 3),
+        ("MULE_INTERNAL", "81809080809c808080ff41", 5),
+        ("SJIS", "a1814041", 3),
+        ("SHIFT_JIS_2004", "a1814041", 3),
+        ("BIG5", "804141", 2),
+        ("GBK", "804141", 2),
+        ("UHC", "804141", 2),
+        ("GB18030", "81308130814041", 3),
+    ] {
+        let query = format!("SELECT length(decode('{hex}', 'hex'), '{encoding}')");
+        let result = session.execute(&query).unwrap();
+        assert_eq!(result.rows, [[SqlValue::Int(count)]], "{query}");
+        assert_eq!(result.column_types, [Some("int4".to_string())], "{query}");
+    }
+
+    assert_eq!(
+        cells(
+            &mut session,
+            "SELECT length('hello', 'UTF8'), length(''::bytea, 'UTF8'),
+                    pg_catalog.length(decode('c3a9', 'hex'), 'UTF8'::text),
+                    length(decode('c3a9', 'hex'), 'UTF8'::char(10)),
+                    length(decode('c3a9', 'hex')), length(B'101'),
+                    length(NULL::bytea, 'not-a-real-encoding') IS NULL,
+                    length(decode('00', 'hex'), NULL::name) IS NULL",
+        ),
+        ["5", "0", "1", "1", "2", "3", "t", "t"],
+    );
+}
+
+#[test]
+fn postgres_encoded_length_reports_invalid_frames_and_typed_signatures() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+    for (source, canonical, hex, expected) in [
+        ("UTF8", "UTF8", "00", "0x00"),
+        ("LATIN1", "LATIN1", "410042", "0x00"),
+        ("SQL_ASCII", "SQL_ASCII", "00", "0x00"),
+        ("WIN1252", "WIN1252", "00", "0x00"),
+        ("unicode", "UTF8", "c328", "0xc3 0x28"),
+        ("UTF8", "UTF8", "80", "0x80"),
+        ("EUC_CN", "EUC_CN", "8ea1a141", "0x8e 0xa1 0xa1"),
+        ("EUC_KR", "EUC_KR", "8fa1a141", "0x8f 0xa1 0xa1"),
+        ("EUC_TW", "EUC_TW", "8ea8a1a141", "0x8e 0xa8 0xa1 0xa1"),
+        ("JOHAB", "JOHAB", "8f0041", "0x8f 0x00 0x41"),
+        (
+            "MULE_INTERNAL",
+            "MULE_INTERNAL",
+            "9c808041",
+            "0x9c 0x80 0x80 0x41",
+        ),
+        ("SJIS", "SJIS", "817f41", "0x81 0x7f"),
+        ("BIG5", "BIG5", "8d2041", "0x8d 0x20"),
+        ("GBK", "GBK", "810041", "0x81 0x00"),
+        ("GB18030", "GB18030", "81308141", "0x81 0x30 0x81 0x41"),
+        ("GB18030", "GB18030", "81", "0x81"),
+    ] {
+        let query = format!("SELECT length(decode('{hex}', 'hex'), '{source}')");
+        let error = session.execute(&query).unwrap_err();
+        assert_eq!(error.sqlstate(), "22021", "{query}: {error}");
+        assert!(
+            error.to_string().contains(&format!(
+                "invalid byte sequence for encoding \"{canonical}\": {expected}"
+            )),
+            "{query}: {error}"
+        );
+    }
+
+    let error = session
+        .execute("SELECT length(''::bytea, 'not-a-real-encoding')")
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "22023");
+    assert!(error
+        .to_string()
+        .contains("invalid encoding name \"not-a-real-encoding\""));
+
+    let error = session
+        .execute("SELECT pg_catalog.length(NULL::bytea, 42)")
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "42883");
+    assert!(error
+        .to_string()
+        .contains("function pg_catalog.length(bytea, integer) does not exist"));
+    assert_eq!(
+        error.fields(),
+        [bicdb_sql::SqlErrorField::Hint(
+            "No function matches the given name and argument types. You might need to add explicit type casts.".into()
+        )],
     );
 }

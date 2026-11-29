@@ -403,9 +403,13 @@ impl<'db> SqlEngine<'db> {
                 {
                     return Ok(value);
                 }
-                if let Some(value) =
-                    eval_privilege_function_value(self.db_ref(), &name, &args, &self.session_gucs)?
-                {
+                if let Some(value) = eval_privilege_function_value(
+                    self.db_ref(),
+                    self.tx,
+                    &name,
+                    &args,
+                    &self.session_gucs,
+                )? {
                     return Ok(value);
                 }
                 if let Some(value) = eval_db_catalog_function_value_with_engine(
@@ -745,7 +749,8 @@ impl<'db> SqlEngine<'db> {
         }
         if crate::foreign_data::is_catalog_relation(table) {
             let reader = rls_check_user_from_gucs(&self.session_gucs);
-            let mut rows = crate::foreign_data::catalog_rows(self.db_ref(), table, Some(&reader))?;
+            let mut rows =
+                crate::foreign_data::catalog_rows(self.db_ref(), self.tx, table, Some(&reader))?;
             if let Some(tableoid) = virtual_catalog_table_oid(table) {
                 for row in &mut rows {
                     row.entry("tableoid".to_string())
@@ -755,6 +760,14 @@ impl<'db> SqlEngine<'db> {
             return Ok(rows);
         }
         let stripped = table.strip_prefix("pg_catalog.").unwrap_or(table);
+        if stripped == "pg_stat_activity" {
+            return match self.runtime.as_deref() {
+                Some(runtime) => {
+                    crate::stat_activity::rows(self.db_ref(), &self.session_gucs, runtime)
+                }
+                None => Ok(Vec::new()),
+            };
+        }
         if stripped == "pg_locks" {
             if let Some(runtime) = &self.runtime {
                 let database = current_database_from_gucs(&self.session_gucs);
@@ -773,7 +786,23 @@ impl<'db> SqlEngine<'db> {
                 return Ok(runtime.advisory_lock_rows(database_oid));
             }
         }
-        let rows = virtual_rows_with_selection(self.db_ref(), table, alias, selection)?;
+        let mut rows =
+            virtual_rows_with_selection(self.db_ref(), self.tx, table, alias, selection)?;
+        if stripped == "pg_settings" {
+            for row in &mut rows {
+                if let Some(SqlValue::String(name)) = row.get("name") {
+                    if crate::timeout_guc::is_timeout(name) {
+                        let millis = self
+                            .session_gucs
+                            .get(name)
+                            .and_then(|value| crate::postgres_timeout_milliseconds(value));
+                        if let Some(millis) = millis {
+                            row.insert("setting".into(), SqlValue::String(millis.to_string()));
+                        }
+                    }
+                }
+            }
+        }
         self.filter_virtual_rows_for_role(table, rows)
     }
 
@@ -2399,7 +2428,7 @@ impl<'db> SqlEngine<'db> {
                             .collect(),
                         false,
                     )
-                } else if is_virtual_table(&table) {
+                } else if is_bound_virtual_table(self.db_ref(), &table) {
                     // Virtual catalogs have declared labels but no physical
                     // collection for the ordinary relation-name resolver.
                     // Match relation_table_columns precedence so Describe
@@ -3011,7 +3040,7 @@ impl<'db> SqlEngine<'db> {
                 Some(RelationRowSchema::View(Arc::new(schema))),
             ));
         }
-        if is_virtual_table(table) {
+        if is_bound_virtual_table(self.db_ref(), table) {
             let columns = virtual_table_column_types(table)?;
             return Some((rename_relation_columns(columns, alias_cols)?, None));
         }
@@ -3647,6 +3676,9 @@ impl<'db> SqlEngine<'db> {
         ) && args.is_empty()
         {
             return Some("name".to_string());
+        }
+        if bare_name == "pg_terminate_backend" && matches!(args.len(), 1 | 2) {
+            return Some("bool".to_string());
         }
         if bare_name == "pg_backend_pid" && args.is_empty() {
             return Some("int4".to_string());

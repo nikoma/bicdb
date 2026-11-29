@@ -212,6 +212,9 @@ pub(crate) fn parse_statements(sql: &str) -> Result<Vec<Statement>> {
     if check_xml_names {
         crate::xml::validate_xml_constructor_names(&statements)?;
     }
+    if sql_for_parse.contains(crate::xml::XMLTABLE_DUPLICATE_NAMESPACE) {
+        crate::xml::validate_xmltable_namespaces(&statements)?;
+    }
     if check_xmltable_aliases {
         crate::xml::validate_xmltable_aliases(&statements)?;
     }
@@ -1268,6 +1271,9 @@ pub(crate) fn load_schema_raw_shared(
             oracle::character_columns::validate(db, &schema)?;
             oracle::national_columns::validate(db, &schema)?;
             oracle::lob_columns::validate(db, &schema)?;
+            if requires_partition_index_catalog(&schema) {
+                db.require_sql_partition_index_v1()?;
+            }
             Some(std::sync::Arc::new(schema))
         }
         Ok(None) => {
@@ -1362,7 +1368,11 @@ fn schema_catalog_snapshot_raw(db: &BicDb) -> Result<Vec<TableSchema>> {
     records
         .into_iter()
         .map(|record| {
-            serde_json::from_value::<TableSchema>(record.metadata).map_err(SqlError::from)
+            let schema = serde_json::from_value::<TableSchema>(record.metadata)?;
+            if requires_partition_index_catalog(&schema) {
+                db.require_sql_partition_index_v1()?;
+            }
+            Ok(schema)
         })
         .collect()
 }
@@ -1992,7 +2002,26 @@ pub(crate) fn guard_foreign_key_targets(db: &BicDb, targets: &[(String, String)]
     Ok(())
 }
 
+fn requires_partition_index_catalog(schema: &TableSchema) -> bool {
+    schema
+        .partition_of
+        .as_ref()
+        .is_some_and(|link| link.primary_index_attached)
+        || schema
+            .indexes
+            .iter()
+            .any(|index| index.partition_only || !index.included_columns.is_empty())
+}
+
 pub(crate) fn prepare_schema_record(db: &mut BicDb, schema: &TableSchema) -> Result<Record> {
+    if crate::citext::has_heap_columns(schema) {
+        crate::citext::validate_heap_schema(db, schema)?;
+        if !db.sql_citext_heap_v1_enabled()
+            || (!schema.indexes.is_empty() && !db.sql_citext_btree_v1_enabled())
+        {
+            return Err(crate::citext::unsupported_heap_use());
+        }
+    }
     let mut schema = schema.clone();
     crate::session::partition_admission::prepare_partition_descriptor(db, &mut schema)?;
     let schema = &schema;
@@ -2002,6 +2031,9 @@ pub(crate) fn prepare_schema_record(db: &mut BicDb, schema: &TableSchema) -> Res
     oracle::national_columns::prepare_save(db, schema)?;
     oracle::lob_columns::prepare_save(db, schema)?;
     oracle::prepare_foreign_key_save(db, schema)?;
+    if requires_partition_index_catalog(schema) {
+        db.enable_sql_partition_index_v1()?;
+    }
     ensure_schema_collection(db)?;
     let metadata = serde_json::to_value(schema)?;
     if sql_profile_active() {
@@ -2276,6 +2308,15 @@ pub(crate) fn list_extensions(db: &BicDb) -> Result<Vec<ExtensionSchema>> {
         .collect()
 }
 
+pub(crate) fn load_extension_schema(db: &BicDb, name: &str) -> Result<Option<ExtensionSchema>> {
+    check_sql_catalog_read(db, EXTENSION_COLLECTION, Some(name))?;
+    match db.get(EXTENSION_COLLECTION, name) {
+        Ok(Some(record)) => Ok(Some(serde_json::from_value(record.metadata.clone())?)),
+        Ok(None) | Err(BicDbError::CollectionNotFound(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) fn user_type_key(schema_name: &str, name: &str) -> String {
     serde_json::to_string(&(schema_name, name)).expect("user type identity is serializable")
 }
@@ -2317,13 +2358,18 @@ fn user_type_catalog_snapshot_raw(db: &BicDb) -> Result<Vec<UserTypeSchema>> {
     db.check_recovery_state()?;
     let records = match db.scan_collection(USER_TYPE_COLLECTION) {
         Ok(records) => records,
-        Err(BicDbError::CollectionNotFound(_)) => return Ok(Vec::new()),
+        Err(BicDbError::CollectionNotFound(_)) => Vec::new(),
         Err(error) => return Err(error.into()),
     };
     let mut types = records
         .into_iter()
         .map(|record| serde_json::from_value::<UserTypeSchema>(record.metadata).map_err(Into::into))
         .collect::<Result<Vec<_>>>()?;
+    if let Some(member) =
+        load_extension_schema(db, crate::citext::NAME)?.and_then(|extension| extension.citext_type)
+    {
+        types.push(member);
+    }
     types.sort_by(|left, right| {
         (&left.schema_name, &left.name).cmp(&(&right.schema_name, &right.name))
     });
@@ -2348,6 +2394,32 @@ pub(crate) fn load_user_type(
         .iter()
         .find(|user_type| user_type.schema_name == schema_name && user_type.name == name)
         .cloned())
+}
+
+/// Resolve type metadata carrying exact stored identifier spellings.
+pub(crate) fn load_user_type_by_stored_spelling(
+    db: &BicDb,
+    name: &str,
+) -> Result<Option<UserTypeSchema>> {
+    if name.contains('"') {
+        let Some((schema, name)) = stored_type_name_parts(name) else {
+            return Ok(None);
+        };
+        return load_user_type(db, &schema, &name);
+    }
+    let (schema, name) = name.rsplit_once('.').unwrap_or(("public", name));
+    load_user_type(db, schema, name)
+}
+
+pub(crate) fn load_user_type_column_by_name(
+    db: &BicDb,
+    pg_type: &str,
+) -> Result<Option<UserTypeColumnSchema>> {
+    let (name, array) = pg_type
+        .strip_suffix("[]")
+        .map(|name| (name, true))
+        .unwrap_or((pg_type, false));
+    Ok(load_user_type_by_stored_spelling(db, name)?.map(|user_type| user_type.column_type(array)))
 }
 
 /// Per-thread, generation-validated memos for the two catalog lookups the
@@ -2388,7 +2460,7 @@ thread_local! {
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
     static VIEW_ROW_TYPE_OID_INDEX: std::cell::RefCell<rustc_hash::FxHashMap<u64, ((u64, u64), std::sync::Arc<RowTypeOidIndex>)>> =
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
-    static USER_TYPES_MEMO: std::cell::RefCell<rustc_hash::FxHashMap<u64, (u64, std::sync::Arc<Vec<UserTypeSchema>>)>> =
+    static USER_TYPES_MEMO: std::cell::RefCell<rustc_hash::FxHashMap<u64, ((u64, u64), std::sync::Arc<Vec<UserTypeSchema>>)>> =
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
 }
 
@@ -2418,7 +2490,10 @@ fn row_type_catalog_snapshot(db: &BicDb) -> Result<std::sync::Arc<RowTypeOidInde
 fn user_type_catalog_snapshot(db: &BicDb) -> Result<std::sync::Arc<Vec<UserTypeSchema>>> {
     db.check_recovery_state()?;
     let key = db.instance_id();
-    let generation = db.collection_generation(USER_TYPE_COLLECTION);
+    let generation = (
+        db.collection_generation(USER_TYPE_COLLECTION),
+        db.collection_generation(EXTENSION_COLLECTION),
+    );
     let hit = USER_TYPES_MEMO.with(|memo| {
         memo.borrow()
             .get(&key)
@@ -2603,6 +2678,23 @@ pub(crate) fn stored_relation_row_type(
         .map(|schema| (schema, array)))
 }
 
+/// Split a stored scalar type spelling without folding either identifier.
+fn stored_type_name_parts(type_name: &str) -> Option<(String, String)> {
+    let parts = Tokenizer::new(&PostgreSqlDialect {}, type_name)
+        .tokenize()
+        .ok()?
+        .into_iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .collect::<Vec<_>>();
+    match parts.as_slice() {
+        [Token::Word(name)] => Some(("public".to_string(), name.value.clone())),
+        [Token::Word(schema), Token::Period, Token::Word(name)] => {
+            Some((schema.value.clone(), name.value.clone()))
+        }
+        _ => None,
+    }
+}
+
 pub fn pg_user_type_oid_by_name(db: &BicDb, type_name: &str) -> Result<Option<i32>> {
     if let Some((schema, array)) = stored_relation_row_type(db, type_name.trim())? {
         return i32::try_from(if array {
@@ -2618,33 +2710,16 @@ pub fn pg_user_type_oid_by_name(db: &BicDb, type_name: &str) -> Result<Option<i3
         .strip_suffix("[]")
         .map(|name| (name.trim(), true))
         .unwrap_or((type_name, false));
-    // Stored routine/collection declarations carry canonical spelling,
-    // including Oracle uppercase and quoted mixed-case identities. The SQL
-    // alias helper folds unquoted words and cannot resolve those declarations.
-    // Tokenize separators so quoted dots/escaped quotes remain one identity,
-    // while preserving the spelling accepted by this catalog API before it
-    // acquired scoped read admission.
-    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, type_name).tokenize() else {
+    let Some((schema_name, name)) = stored_type_name_parts(type_name) else {
         return Ok(None);
     };
-    let parts = tokens
-        .into_iter()
-        .filter(|token| !matches!(token, Token::Whitespace(_)))
-        .collect::<Vec<_>>();
-    let (schema_name, name) = match parts.as_slice() {
-        [Token::Word(name)] => ("public", name.value.as_str()),
-        [Token::Word(schema), Token::Period, Token::Word(name)] => {
-            (schema.value.as_str(), name.value.as_str())
-        }
-        _ => return Ok(None),
-    };
-    let oid = if let Some(user_type) = load_user_type(db, schema_name, name)? {
+    let oid = if let Some(user_type) = load_user_type(db, &schema_name, &name)? {
         if array {
             user_type.array_oid
         } else {
             user_type.oid
         }
-    } else if let Some(schema) = relation_row_schema_by_type_name(db, schema_name, name)? {
+    } else if let Some(schema) = relation_row_schema_by_type_name(db, &schema_name, &name)? {
         if array {
             schema.row_array_type_oid()
         } else {
@@ -2721,6 +2796,23 @@ pub(crate) fn relation_row_regtype_name(
 }
 
 pub(crate) fn pg_table_row_regtype_name(db: &BicDb, oid: i64) -> Result<Option<String>> {
+    if let Some(suffix) = match oid {
+        crate::stat_activity::ROW_TYPE_OID => Some(""),
+        crate::stat_activity::ARRAY_TYPE_OID => Some("[]"),
+        _ => None,
+    } {
+        if !crate::stat_activity::catalog_identity_available(db)? {
+            return Ok(None);
+        }
+        let name = format!("{}{suffix}", crate::stat_activity::NAME);
+        return Ok(Some(
+            if resolve_regtype_oid(db, &name)? == Some(oid as u32) {
+                name
+            } else {
+                format!("pg_catalog.{name}")
+            },
+        ));
+    }
     let Some(CatalogOid::Row(index, position)) = catalog_oid(db, oid)? else {
         return Ok(None);
     };
@@ -5746,7 +5838,35 @@ pub(crate) fn hydrate_view_column_type(db: &BicDb, column: &mut ColumnSchema) ->
     Ok(())
 }
 
+fn reject_citext_columns(columns: &[ColumnSchema]) -> Result<()> {
+    if columns.iter().any(|column| {
+        column
+            .user_type
+            .as_ref()
+            .is_some_and(|ty| crate::citext::is_member(&ty.kind))
+    }) {
+        return Err(crate::citext::unsupported());
+    }
+    Ok(())
+}
+
 pub(crate) fn save_view(db: &mut BicDb, view: &ViewSchema) -> Result<()> {
+    reject_citext_columns(&view.columns)?;
+    if db.sql_citext_heap_v1_enabled()
+        || view
+            .query_sql
+            .to_ascii_lowercase()
+            .contains(crate::citext::NAME)
+    {
+        if let Ok(statements) = parse_statements(&view.query_sql) {
+            if crate::citext::contains_member(db, &statements)? {
+                return Err(crate::citext::unsupported());
+            }
+            if crate::citext::reads_heap(db, &statements)? {
+                return Err(crate::citext::unsupported_heap_use());
+            }
+        }
+    }
     require_user_relation_name(&view.name)?;
     oracle::prepare_hierarchy_save(db, &view.query_sql)?;
     ensure_view_collection(db)?;

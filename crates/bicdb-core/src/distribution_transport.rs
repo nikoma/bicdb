@@ -2305,17 +2305,36 @@ fn handle_cluster_data_connection(
                 });
         }
         if let ClusterDataRequest::ObserveCurrentNativeRange { request } = request.request {
-            let runtime = recovery_runtime
-                .ok_or_else(|| transport_error("native read observation runtime is not active"))?;
-            let caller = authenticated_caller.as_ref().ok_or_else(|| {
-                transport_error("native read observation requires authenticated peer")
-            })?;
-            let token =
-                CancellationToken::new(Arc::new(AtomicBool::new(false)), Some(request_deadline));
-            return runtime
-                .observe_current_native_range(caller, &request, &token)
-                .and_then(|o| o.into_reply())
-                .map(ClusterDataResponse::NativeRangeRead);
+            let dispatched = Instant::now();
+            let result = (|| {
+                let runtime = recovery_runtime.ok_or_else(|| {
+                    transport_error("native read observation runtime is not active")
+                })?;
+                let caller = authenticated_caller.as_ref().ok_or_else(|| {
+                    transport_error("native read observation requires authenticated peer")
+                })?;
+                let token = CancellationToken::new(
+                    Arc::new(AtomicBool::new(false)),
+                    Some(request_deadline),
+                );
+                runtime
+                    .observe_current_native_range(caller, &request, &token)
+                    .and_then(|o| o.into_reply())
+                    .map(ClusterDataResponse::NativeRangeRead)
+            })();
+            if result.is_err() || dispatched.elapsed() >= Duration::from_millis(100) {
+                crate::distribution_native_host::range_move_trace(dispatched, || {
+                    format!(
+                        "native read inbound dispatch node={} caller={} range={} epoch={} challenge={} budget_ms={} ok={} error={}",
+                        local_node_id, caller_node_id, request.scope.range.id,
+                        request.scope.range.epoch, request.challenge, request.budget_ms,
+                        result.is_ok(), result.as_ref().err().map_or_else(String::new, |error| {
+                            error.to_string().lines().next().unwrap_or_default().chars().take(140).collect()
+                        }),
+                    )
+                });
+            }
+            return result;
         }
         if let ClusterDataRequest::ObserveNativeCompletion { request } = request.request {
             let runtime = recovery_runtime

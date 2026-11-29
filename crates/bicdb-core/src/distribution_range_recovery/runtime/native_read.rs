@@ -160,6 +160,12 @@ impl RangeRecoveryRuntime {
         let waited = Instant::now();
         let service = loop {
             if let Err(error) = token.check() {
+                crate::distribution_native_host::range_move_trace(waited, || {
+                    format!(
+                        "native read service latch refused node={} range={} epoch={} challenge={} error={error}",
+                        self.local_node_id, request.scope.range.id, request.scope.range.epoch, request.challenge
+                    )
+                });
                 return Err(invalid(&format!(
                     "{error}: waited {}ms for the data service latch of {}",
                     waited.elapsed().as_millis(),
@@ -178,13 +184,29 @@ impl RangeRecoveryRuntime {
         let read_service_validation =
             crate::distribution_native_read::trace::Span::current("read-service-validation");
         // STRONG_TRACE_END
-        let actual = service.observe_current_native_range_probe(request, token)?;
+        let acquired = Instant::now();
+        let actual = service.observe_current_native_range_probe(request, token);
+        let observed = Instant::now();
 
         // STRONG_TRACE_BEGIN
         #[cfg(test)]
         drop(read_service_validation);
         // STRONG_TRACE_END
         drop(service);
+        if actual.is_err() || observed.duration_since(waited) >= Duration::from_millis(100) {
+            crate::distribution_native_host::range_move_trace(waited, || {
+                format!(
+                    "native read service observation node={} range={} epoch={} challenge={} latch_wait_ms={} observation_ms={} ok={} error={}",
+                    self.local_node_id, request.scope.range.id, request.scope.range.epoch,
+                    request.challenge, acquired.duration_since(waited).as_millis(),
+                    observed.duration_since(acquired).as_millis(), actual.is_ok(),
+                    actual.as_ref().err().map_or_else(String::new, |error| {
+                        error.to_string().lines().next().unwrap_or_default().chars().take(140).collect()
+                    }),
+                )
+            });
+        }
+        let actual = actual?;
         #[cfg(test)]
         if let Some(barrier) = self.test_read_io_barrier.lock().take() {
             barrier

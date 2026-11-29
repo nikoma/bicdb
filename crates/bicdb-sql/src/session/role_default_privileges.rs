@@ -1,5 +1,5 @@
 //! Role-qualified PostgreSQL default table privileges in ordinary schemas.
-use super::owned_objects::{RoleSpec, keyword, role_spec};
+use super::owned_objects::{keyword, role_spec, RoleSpec};
 use super::*;
 use sqlparser::tokenizer::{Token, Tokenizer};
 

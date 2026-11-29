@@ -117,6 +117,13 @@ impl BicDb {
         command: &crate::RangeWriteCommand,
     ) -> Result<()> {
         self.validate_source_range_image_lineage(lineage, command.range_id, lineage.range_index())?;
+        self.require_native_command_history_at_lineage(lineage, command)
+    }
+    fn require_native_command_history_at_lineage(
+        &self,
+        lineage: &SourceRangeImageLineage,
+        command: &crate::RangeWriteCommand,
+    ) -> Result<()> {
         command.validate()?;
         if command.cluster_id != *lineage.cluster_id()
             || command.range_id != lineage.base_range().id
@@ -151,13 +158,25 @@ impl BicDb {
         if let Some(command) = command {
             self.require_native_command_materialized(actual, command)?;
         }
+        let result = self.materialization_receipt_from_lineage(actual, advertised, command)?;
+        // The admission above checked the actual birth and READY inventory.
+        // Recheck the materialized point without minting that admission again.
+        result.require_current_point(self)?;
+        Ok(result)
+    }
+    fn materialization_receipt_from_lineage(
+        &self,
+        actual: &SourceRangeImageLineage,
+        advertised: &RangeDescriptor,
+        command: Option<&crate::RangeWriteCommand>,
+    ) -> Result<NativeReplicaMaterialization> {
         let native = self.native_recovery_admission(
             actual.cluster_id(),
             actual.bootstrap_id(),
             actual.local_node_id(),
             actual.local_member_incarnation(),
         )?;
-        let result = NativeReplicaMaterialization {
+        Ok(NativeReplicaMaterialization {
             native,
             range: advertised.clone(),
             index: actual.range_index(),
@@ -166,11 +185,7 @@ impl BicDb {
             history: actual.logical_history_sha256().into(),
             command_index: command.map(|c| c.index),
             command_sha256: command.map(|c| c.checksum_sha256.clone()),
-        };
-        // The admission above checked the actual birth and READY inventory.
-        // Recheck the materialized point without minting that admission again.
-        result.require_current_point(self)?;
-        Ok(result)
+        })
     }
     #[cfg(test)]
     pub(crate) fn observe_native_embedded_replica(
@@ -306,11 +321,31 @@ impl BicDb {
                 NativeCompletionMaterializationEvidence::Leader(admission),
                 &receipt,
                 authority,
-            )?;
-            parent.check()?;
-            admission.require_live()?;
-            let actual = self.current_native_range_source_lineage(command.range_id)?;
-            self.native_replica_materialization(&actual, intent.range(), Some(command))
+                |journal| {
+                    parent.check()?;
+                    admission.require_live()?;
+                    // Read the newly durable prefix and Pending absence while
+                    // the same journal still excludes a native mutation.
+                    let actual = self.current_native_range_source_lineage_under_journal(
+                        command.range_id,
+                        journal,
+                    )?;
+                    self.require_native_command_history_at_lineage(&actual, command)?;
+                    let result = self.materialization_receipt_from_lineage(
+                        &actual,
+                        intent.range(),
+                        Some(command),
+                    )?;
+                    if result.native.birth_id() != actual.birth.birth_id
+                        || result.native.birth_sha256() != actual.birth.checksum_sha256.as_str()
+                    {
+                        return Err(invalid("native replica materialization changed its birth"));
+                    }
+                    self.check_recovery_state()?;
+                    journal.require_database(self)?;
+                    Ok(result)
+                },
+            )
         })();
         match result {
             Ok(proof) => {

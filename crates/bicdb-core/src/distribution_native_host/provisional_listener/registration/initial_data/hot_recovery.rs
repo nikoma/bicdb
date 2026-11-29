@@ -3,8 +3,8 @@
 use super::*;
 use crate::distribution_consensus::MetadataRecoveryRolePurpose;
 use crate::distribution_range_consensus::{
-    NativeHotReplicaBinding, RangeWriteCommand, RangeWriteCoordinator, RangeWriteState,
-    RangeWriteTransport, RecoveryFenceScope,
+    NativeHotReplicaBinding, RangeWriteCommand, RangeWriteCoordinator, RangeWriteProgress,
+    RangeWriteState, RangeWriteTransport, RecoveryFenceScope,
 };
 use crate::distribution_range_recovery::{
     NativeCompletionRequest, NativeReadyRequest, RecoveryEpochFenceRequest,
@@ -392,6 +392,24 @@ impl NativeHotRecoveryMaintenance {
         self.host
             .require_for_coordinator(&db, range, &self.coordinator)?;
         let prefix = db.native_range_prefix_observation(range.id)?;
+        if self.source.registered_joined {
+            let reason = if prefix.invalidated {
+                Some("native_prefix_invalidated")
+            } else if prefix.materialized_pending_index.is_some() {
+                Some("native_pending_already_materialized")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                self.record_joined_tail_refusal(
+                    range,
+                    &prefix,
+                    &service.range_write_progress(range.id),
+                    reason,
+                );
+                return Ok(None);
+            }
+        }
         let Some(index) = prefix.pending_command_index else {
             if self.source.registered_joined {
                 return self.joined_unmaterialized_candidate(&service, &db, &prefix, range);
@@ -466,47 +484,88 @@ impl NativeHotRecoveryMaintenance {
         prefix: &crate::db::NativeRangePrefixObservation,
         range: &crate::RangeDescriptor,
     ) -> Result<Option<(RangeWriteCommand, Tail)>> {
-        if prefix.invalidated || prefix.materialized_pending_index.is_some() {
+        let progress = service.range_write_progress(range.id);
+        let refuse = |reason| {
+            self.record_joined_tail_refusal(range, prefix, &progress, reason);
+            Ok(None)
+        };
+        let Some(applied) = prefix.native_applied_index else {
+            return refuse("native_prefix_unavailable");
+        };
+        let Some(index) = applied.checked_add(1) else {
+            return refuse("native_index_exhausted");
+        };
+        if progress.current_epoch > range.epoch {
+            return refuse("raw_epoch_ahead");
+        }
+        if progress.compacted_through > applied {
+            return refuse("raw_compaction_ahead_of_native_prefix");
+        }
+        if progress.last_index == applied && progress.resolved_through == applied {
+            // Raw progress can be clean while an origin slot already exists
+            // before Prepare. The live worker cannot mint an abort receipt.
+            if service.unfinished_native_writer_start(db, range)?.is_some() {
+                return refuse("writer_started_without_raw_prepare");
+            }
             return Ok(None);
         }
-        let Some(index) = prefix
-            .native_applied_index
-            .and_then(|index| index.checked_add(1))
-        else {
-            return Ok(None);
-        };
-        let progress = service.range_write_progress(range.id);
-        if progress.resolved_through.checked_add(1) != Some(index) || progress.last_index != index {
-            return Ok(None);
+        if progress.resolved_through != applied || progress.last_index != index {
+            return refuse("raw_history_is_not_a_single_unresolved_extension");
         }
         let Some(entry) = service
             .probe_range_write_for_peer(range, &self.source.node_id, index)?
             .entry
         else {
-            return Ok(None);
+            return refuse("next_raw_command_unavailable");
         };
         if entry.command.range_id != range.id
             || entry.command.index != index
             || entry.command.range_epoch != range.epoch
             || entry.command.leader_node_id != self.source.node_id
         {
-            return Ok(None);
+            return refuse("next_raw_command_has_different_range_epoch_or_origin");
         }
         entry.command.validate()?;
         match entry.state {
             RangeWriteState::Prepared => {
-                let no_effect =
-                    service.observe_native_abort_no_effect(db, range, &entry.command)?;
-                Ok(no_effect.map(|receipt| (entry.command, Tail::AbortWithNoEffect(receipt))))
+                match service.observe_native_abort_no_effect(db, range, &entry.command)? {
+                    Some(receipt) => Ok(Some((entry.command, Tail::AbortWithNoEffect(receipt)))),
+                    None => refuse("raw_prepare_has_no_durable_origin_no_effect"),
+                }
             }
-            // Execute only through the original coordinator reservation and
-            // a fresh fenced decision quorum. An uncertified Commit may
-            // have to wait for an explicit continuation if no quorum voted.
-            RangeWriteState::Committed
-            | RangeWriteState::QuorumCommitted
-            | RangeWriteState::Applied => Ok(Some((entry.command, Tail::Forward))),
-            RangeWriteState::Aborted => Ok(None),
+            // The local raw certificate is already durable. The existing
+            // reservation drains local writes, then the fresh fenced quorum
+            // proves the decision again.
+            RangeWriteState::QuorumCommitted | RangeWriteState::Applied => {
+                Ok(Some((entry.command, Tail::Forward)))
+            }
+            // The original Commit round may still finish. Fencing now could
+            // prevent those outstanding Commit votes from becoming durable.
+            RangeWriteState::Committed => refuse("raw_commit_lacks_durable_certificate"),
+            RangeWriteState::Aborted => refuse("raw_abort_without_matching_native_resolution"),
         }
+    }
+    fn record_joined_tail_refusal(
+        &self,
+        range: &crate::RangeDescriptor,
+        prefix: &crate::db::NativeRangePrefixObservation,
+        progress: &RangeWriteProgress,
+        reason: &str,
+    ) {
+        self.record(serde_json::json!({
+            "phase": "joined_tail_refused",
+            "reason": reason,
+            "range_id": range.id,
+            "epoch": range.epoch,
+            "native_applied_index": prefix.native_applied_index,
+            "native_pending_index": prefix.pending_command_index,
+            "native_materialized_pending_index": prefix.materialized_pending_index,
+            "raw_last_index": progress.last_index,
+            "raw_resolved_through": progress.resolved_through,
+            "raw_compacted_through": progress.compacted_through,
+            "raw_epoch": progress.current_epoch,
+            "diagnostic_not_authority": true,
+        }));
     }
     /// REOPENED owner only. The earlier process of this node ended after its
     /// own raw log recorded the next command with its own Commit vote or a

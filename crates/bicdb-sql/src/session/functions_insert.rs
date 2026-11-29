@@ -1225,6 +1225,12 @@ impl<'db> SqlSession<'db> {
             }
             return self.execute_insert_into_view(insert, view, ctes);
         }
+        let slice_insert = if has_indirection && ctes.is_empty() {
+            super::legacy_insert_targets::lower_values_slices(self.db_ref(), &table, insert)?
+        } else {
+            None
+        };
+        let insert = slice_insert.as_ref().unwrap_or(insert);
         let schema = load_schema_shared(self.db_ref(), &table)?;
         if let Some(schema) = schema.as_deref() {
             if crate::citext::has_heap_columns(schema) {
@@ -1286,7 +1292,7 @@ impl<'db> SqlSession<'db> {
                 }
             }
         }
-        let indirection = if has_indirection {
+        let indirection = if has_indirection && slice_insert.is_none() {
             let schema = schema.as_deref().ok_or_else(|| {
                 SqlError::Unsupported("INSERT indirection requires a typed relation".into())
             })?;
@@ -1818,6 +1824,44 @@ impl<'db> SqlSession<'db> {
         self.require_column_privilege(table, "SELECT", &required)
     }
 
+    /// An explicit SELECT projection can be checked before a leading WITH
+    /// materializes any source row. Defer unresolved targets to normal binding.
+    pub(super) fn preflight_leading_cte_insert_indirection_width(
+        &self,
+        insert: &Insert,
+    ) -> Result<()> {
+        if !super::insert_targets::has_insert_indirection(insert) {
+            return Ok(());
+        }
+        let Some(width) = insert
+            .source
+            .as_deref()
+            .and_then(explicit_insert_select_width)
+        else {
+            return Ok(());
+        };
+        if width == insert.columns.len() {
+            return Ok(());
+        }
+        let TableObject::TableName(table_name) = &insert.table else {
+            return Ok(());
+        };
+        let table =
+            resolve_session_relation_name_if_exists(self.db_ref(), &relation_name(table_name)?);
+        if self.require_table_privilege(&table, "INSERT").is_err() {
+            return Ok(());
+        }
+        let Some(schema) = load_schema_shared(self.db_ref(), &table)? else {
+            return Ok(());
+        };
+        if let Ok(Some(indirection)) =
+            super::insert_targets::InsertTargets::bind(&table, &schema, insert)
+        {
+            indirection.check_width(width)?;
+        }
+        Ok(())
+    }
+
     /// The number of values each source row supplies, when evident before
     /// the source runs.
     fn insert_source_width(
@@ -1838,15 +1882,8 @@ impl<'db> SqlSession<'db> {
                 Ok(Some(first.len()))
             }
             _ => {
-                if let SetExpr::Select(select) = source.body.as_ref() {
-                    if select.projection.iter().all(|item| {
-                        matches!(
-                            item,
-                            SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
-                        )
-                    }) {
-                        return Ok(Some(select.projection.len()));
-                    }
+                if let Some(width) = explicit_insert_select_width(source) {
+                    return Ok(Some(width));
                 }
                 Ok(self
                     .sql_engine_with_ctes(ctes.clone())
@@ -4800,6 +4837,22 @@ fn partial_xml_assignment(
     } else {
         Ok(value)
     }
+}
+
+fn explicit_insert_select_width(source: &Query) -> Option<usize> {
+    let SetExpr::Select(select) = source.body.as_ref() else {
+        return None;
+    };
+    select
+        .projection
+        .iter()
+        .all(|item| {
+            matches!(
+                item,
+                SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+            )
+        })
+        .then_some(select.projection.len())
 }
 
 pub(super) fn insert_width_error(message: &str) -> SqlError {

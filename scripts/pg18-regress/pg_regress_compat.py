@@ -408,6 +408,17 @@ def compare(regress, test, result, diffdir):
     return "fail", os.path.basename(p), hunks, nlines
 
 
+def test_status(output_status, client_rc, server_interrupted):
+    """An exact output match cannot hide an interrupted test execution."""
+    if client_rc == 124:
+        return "timeout"
+    if server_interrupted:
+        return "server-interrupted"
+    if client_rc != 0:
+        return "client-error"
+    return output_status
+
+
 def run_test_file(t, args, regress, builddir, test, res):
     """Run one test file through psql exactly as pg_regress does. Returns (rc, note, pairs)."""
     sql = os.path.join(regress, "sql", f"{test}.sql")
@@ -518,6 +529,12 @@ def main():
 
     groups = parse_schedule(os.path.join(regress, "parallel_schedule"))
     only = set(args.only.split(",")) | {"test_setup"} if args.only else None
+    scheduled = [test for group in groups for test in group]
+    if only:
+        unknown = only.difference(scheduled)
+        if unknown:
+            ap.error(f"unknown scheduled tests: {', '.join(sorted(unknown))}")
+    selected = [test for test in scheduled if only is None or test in only]
     with open(os.path.join(HERE, "scope.tsv")) as f:
         scope = {}
         for line in f:
@@ -531,12 +548,11 @@ def main():
         start_client(regress, builddir, libdir, args.target)
     t.start()
     setup_log = []
-    create_database(t, setup_log)
-
     rows = []
     restarts = []
     started = time.time()
     try:
+        create_database(t, setup_log)
         for gi, group in enumerate(groups):
             for test in group:
                 if only and test not in only:
@@ -575,11 +591,12 @@ def main():
                         restarts.append({"after": test, "unrecoverable_store": keep})
                     else:
                         note += " (restart FAILED)"
-                status, matched, hunks, nlines = compare(regress, test, res, os.path.join(builddir, "diffs"))
-                if rc == 124:
-                    status = "timeout" if status != "pass" else status
+                output_status, matched, hunks, nlines = compare(
+                    regress, test, res, os.path.join(builddir, "diffs"))
+                status = test_status(output_status, rc, crashed)
                 sc, why = scope.get(test, ("in", ""))
-                rows.append({"test": test, "group": gi, "status": status, "matched": matched,
+                rows.append({"test": test, "group": gi, "status": status,
+                             "output_status": output_status, "matched": matched,
                              "hunks": hunks, "diff_lines": nlines, "seconds": round(secs, 2),
                              "psql_rc": rc, "crashed": crashed, "note": note, "scope": sc,
                              "scope_reason": why, "adapted_copy": len(pairs)})
@@ -592,13 +609,13 @@ def main():
     finally:
         total = time.time() - started
         setup_log.append({"restarts": restarts})
-        write_summary(args, builddir, rows, setup_log, total, t)
+        write_summary(args, builddir, rows, setup_log, total, scheduled, selected)
         t.stop()
         if not args.psql_client:
             sh(["docker", "rm", "-f", CLIENT], check=False)
 
 
-def write_summary(args, builddir, rows, setup_log, total, t):
+def write_summary(args, builddir, rows, setup_log, total, scheduled, selected):
     with open(os.path.join(builddir, "status.tsv"), "w") as f:
         f.write("test\tstatus\tscope\thunks\tdiff_lines\tseconds\tmatched\tnote\n")
         for r in rows:
@@ -619,6 +636,8 @@ def write_summary(args, builddir, rows, setup_log, total, t):
                                              if args.adapt else {}))
                         if args.target == "bicdb" else {}),
         "setup": setup_log, "seconds": round(total, 1),
+        "schedule": {"total": len(scheduled), "selected": selected,
+                     "complete": [row["test"] for row in rows] == selected},
         "all": count(lambda r: True),
         "in_scope": count(lambda r: r["scope"] == "in"),
         "out_of_scope": count(lambda r: r["scope"] != "in"),
@@ -628,6 +647,8 @@ def write_summary(args, builddir, rows, setup_log, total, t):
         json.dump(summary, f, indent=1)
     with open(os.path.join(builddir, "summary.md"), "w") as f:
         f.write(f"# PostgreSQL {PG_VERSION} regression suite against `{args.target}` {args.label}\n\n")
+        f.write(f"Ran {len(rows)}/{len(selected)} selected tests from the "
+                f"{len(scheduled)}-test upstream schedule.\n\n")
         for k in ("all", "in_scope", "out_of_scope"):
             c = summary[k]
             f.write(f"- {k}: {c['pass']}/{c['tests']} pass, {c['hunks']} failing diff hunks\n")

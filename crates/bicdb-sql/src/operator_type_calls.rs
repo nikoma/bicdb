@@ -296,6 +296,7 @@ impl sqlparser::ast::VisitorMut for CastCalls<'_, '_> {
                         ObjectName::from(vec![Ident::new("pg_catalog"), Ident::new(target)]),
                         Vec::new(),
                     ),
+                    array: false,
                     format: None,
                 };
                 self.changed = true;

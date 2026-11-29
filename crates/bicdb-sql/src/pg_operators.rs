@@ -66,6 +66,22 @@ pub(crate) fn builtin_operators() -> &'static [BuiltinOperator] {
     BUILTIN_OPERATORS.as_slice()
 }
 
+pub(crate) const DCBRT_OID: i64 = 231;
+
+/// The catalog alone does not make an underlying operator function
+/// callable. Admit only the exact executable signatures for authored DDL.
+pub(crate) fn executable_builtin_operator_function<'a>(
+    name: &str,
+    mut inputs: impl Iterator<Item = &'a str>,
+) -> Option<&'static BuiltinOperator> {
+    if name != "dcbrt" || inputs.next() != Some("float8") || inputs.next().is_some() {
+        return None;
+    }
+    builtin_operators()
+        .iter()
+        .find(|operator| operator.function_oid == DCBRT_OID)
+}
+
 /// Identity of an operator: namespace, name and operand types. `left` is
 /// `None` for a prefix operator.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -580,18 +596,31 @@ pub(crate) fn pg_operator_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlVal
     for operator in user_operators(db)?.iter() {
         let link = |id: &Option<OperatorRef>| id.as_ref().map(operator_oid).unwrap_or(0);
         let function_oid = if let Some(function) = &operator.function {
-            let candidates = routines_named(db, RoutineKind::Function, &function.name)?;
-            let argument_types = operator
+            let inputs = operator
                 .id
                 .left
-                .iter()
-                .chain(std::iter::once(&operator.id.right))
-                .cloned()
-                .map(Some)
-                .collect::<Vec<_>>();
-            select_overload(&candidates, &argument_types, &[])
-                .map(catalog_routine_oid)
-                .unwrap_or(routine_oid(RoutineKind::Function, &function.name))
+                .as_deref()
+                .into_iter()
+                .chain([operator.id.right.as_str()]);
+            let builtin = (function.schema == "pg_catalog")
+                .then(|| executable_builtin_operator_function(&function.name, inputs))
+                .flatten();
+            if let Some(builtin) = builtin {
+                builtin.function_oid
+            } else {
+                let candidates = routines_named(db, RoutineKind::Function, &function.name)?;
+                let argument_types = operator
+                    .id
+                    .left
+                    .iter()
+                    .chain(std::iter::once(&operator.id.right))
+                    .cloned()
+                    .map(Some)
+                    .collect::<Vec<_>>();
+                select_overload(&candidates, &argument_types, &[])
+                    .map(catalog_routine_oid)
+                    .unwrap_or(routine_oid(RoutineKind::Function, &function.name))
+            }
         } else {
             0
         };

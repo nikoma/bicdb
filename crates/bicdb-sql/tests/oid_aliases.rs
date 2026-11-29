@@ -497,6 +497,27 @@ fn operator_references_follow_explicit_catalog_search_order() {
             SqlValue::String("pg_catalog.||/".into()),
         ]]
     );
+    let result = session.execute("SELECT ||/ (8::float8)").unwrap();
+    assert_eq!(result.rows, vec![vec![SqlValue::Float(2.0)]]);
+    assert_eq!(result.column_types, [Some("float8".into())]);
+
+    let catalog = session
+        .execute(
+            "SELECT oprcode::oid, oprresult::oid FROM pg_operator
+         WHERE oid = 'operator_scope.||/'::regoper::oid",
+        )
+        .unwrap();
+    assert_eq!(
+        catalog.rows,
+        vec![vec![SqlValue::Int(231), SqlValue::Int(701)]]
+    );
+    assert_eq!(
+        session
+            .execute("SELECT 'pg_catalog.dcbrt(double precision)'::regprocedure::oid")
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::Int(231)]]
+    );
     session
         .execute("SET search_path TO pg_catalog, operator_scope")
         .unwrap();
@@ -669,4 +690,31 @@ fn operator_reference_notation_prefers_exact_visible_routines() {
             ("regoper".into(), Some("regoper".into()))
         ]
     );
+}
+
+#[test]
+fn dcbrt_calls_use_the_catalog_float8_signature() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    let result = session
+        .execute(
+            "SELECT dcbrt(8), pg_catalog.dcbrt('-8'::numeric), dcbrt(NULL::float8),
+                dcbrt('-Infinity'::float8), dcbrt('NaN'::float8)",
+        )
+        .unwrap();
+    assert_eq!(result.column_types, vec![Some("float8".into()); 5]);
+    assert_eq!(
+        result.rows[0][..3],
+        [SqlValue::Float(2.0), SqlValue::Float(-2.0), SqlValue::Null]
+    );
+    assert_eq!(result.rows[0][3], SqlValue::Float(f64::NEG_INFINITY));
+    assert!(matches!(result.rows[0][4], SqlValue::Float(value) if value.is_nan()));
+    for sql in ["SELECT dcbrt(true)", "SELECT pg_catalog.dcbrt('8'::text)"] {
+        assert_eq!(
+            session.execute(sql).unwrap_err().sqlstate(),
+            "42883",
+            "{sql}"
+        );
+    }
 }

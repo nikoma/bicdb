@@ -425,7 +425,19 @@ impl ActualServiceNativeJointPreparedEvidence {
                 )
             })
         };
-        require_owner()?;
+        if matches!(&history, PreparedHistory::Custody(_))
+            && fresh
+                .native_receipt()
+                .native_metadata_initialization_version()
+                == 1
+        {
+            // The same read scope holds the actual journal and Store through
+            // validation. Check the retained owner now and its durable state
+            // after checking the preparation, activation and freeze.
+            self.require_phase_writer_lifetime(&self.writer_domain.phase_owner())?;
+        } else {
+            require_owner()?;
+        }
         history.require_open_scope(self, scope)?;
         fresh.require_current_with_native_read_scope(scope)?;
         let old = self.committed.metadata_anchor();

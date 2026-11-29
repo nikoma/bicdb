@@ -71,6 +71,7 @@ impl NativeJointReleasePhaseQuorum {
                 member.native.clone(),
                 owner,
                 metadata_point,
+                false,
             )?;
             evidence.require_original_writer_identity(&member.writer)?;
             evidence.require_released_open()?;

@@ -21,6 +21,7 @@ pub(crate) struct ActualServiceNativeJointReleaseEvidence {
     frozen_owner: Option<Uuid>,
     continuity: crate::db::NativeJointOpenContinuity,
     obligations: NativeJointReleaseObservedObligations,
+    #[cfg(feature = "tls-replication")]
     strict_frame_point_verified: bool,
 }
 fn require_original_dropped_binding(
@@ -104,6 +105,7 @@ impl ActualServiceNativeJointReleaseEvidence {
         }
         Ok(())
     }
+    #[cfg(feature = "tls-replication")]
     pub(crate) fn strict_frame_point_verified(&self) -> bool {
         self.strict_frame_point_verified
     }
@@ -400,6 +402,7 @@ impl ClusterDataNodeService {
             frozen_owner,
             continuity,
             obligations,
+            #[cfg(feature = "tls-replication")]
             strict_frame_point_verified,
         })
     }

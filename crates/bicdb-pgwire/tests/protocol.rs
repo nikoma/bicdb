@@ -15911,9 +15911,116 @@ fn exported_snapshots_are_adopted_by_another_session() {
         "SET TRANSACTION SNAPSHOT '00000001-00000001-9';",
     );
     let error = read_error_response(&mut importer);
-    assert!(error.contains("22023"), "{error}");
+    assert!(error.contains("C42704"), "{error}");
     send_query(&mut importer, "ROLLBACK;");
     read_tags_until_ready(&mut importer);
+
+    let command = |client: &mut TcpStream, sql: &str| {
+        send_query(client, sql);
+        let (tags, _) = read_tags_until_ready(client);
+        assert!(
+            tags.contains(&b'C') && !tags.contains(&b'E'),
+            "{sql}: {tags:?}"
+        );
+    };
+    command(&mut exporter, "COMMIT");
+    for extended in [false, true] {
+        let sql = "SELECT pg_catalog.pg_export_snapshot() FROM (VALUES (1)) AS row_view(n)";
+        if extended {
+            send_parse(&mut exporter, "", sql, &[]);
+            send_bind(&mut exporter, "", "", &[]);
+            send_execute(&mut exporter, "");
+            send_sync(&mut exporter);
+        } else {
+            send_query(&mut exporter, sql);
+        }
+        let (rows, status) = read_query_rows_with_status(&mut exporter);
+        assert_eq!(status, b'I');
+        let id = &rows[0][0];
+        assert!(!id.is_empty());
+        command(&mut importer, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        send_query(&mut importer, &format!("SET TRANSACTION SNAPSHOT '{id}'"));
+        let error = read_error_response(&mut importer);
+        assert!(
+            error.contains("C42704") && error.contains("does not exist"),
+            "{error}"
+        );
+        command(&mut importer, "ROLLBACK");
+    }
+
+    command(&mut exporter, "BEGIN ISOLATION LEVEL READ COMMITTED");
+    send_query(&mut exporter, "SELECT pg_export_snapshot()");
+    let before_write = read_query_rows(&mut exporter)[0][0].clone();
+    command(&mut writer, "INSERT INTO snap_rows VALUES (3)");
+    send_query(&mut exporter, "SELECT pg_export_snapshot()");
+    let after_write = read_query_rows(&mut exporter)[0][0].clone();
+    assert_ne!(before_write, after_write);
+    for (id, count) in [(&before_write, "2"), (&after_write, "3")] {
+        command(&mut importer, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        command(&mut importer, &format!("SET TRANSACTION SNAPSHOT '{id}'"));
+        send_query(&mut importer, "SELECT count(*) FROM snap_rows");
+        assert_eq!(read_query_rows(&mut importer), vec![vec![count]]);
+        command(&mut importer, "COMMIT");
+    }
+    command(&mut importer, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    send_query(&mut importer, "SELECT 1");
+    assert_eq!(read_query_rows(&mut importer), vec![vec!["1"]]);
+    send_query(
+        &mut importer,
+        &format!("SET TRANSACTION SNAPSHOT '{before_write}'"),
+    );
+    let error = read_error_response(&mut importer);
+    assert!(
+        error.contains("C25001") && error.contains("before any query"),
+        "{error}"
+    );
+    command(&mut importer, "ROLLBACK");
+    command(&mut exporter, "COMMIT");
+
+    command(&mut importer, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    send_query(
+        &mut importer,
+        &format!("SET TRANSACTION SNAPSHOT '{before_write}'"),
+    );
+    let error = read_error_response(&mut importer);
+    assert!(
+        error.contains("C42704") && error.contains("does not exist"),
+        "{error}"
+    );
+    command(&mut importer, "ROLLBACK");
+
+    command(&mut importer, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    send_query(&mut importer, "SET TRANSACTION SNAPSHOT 'invalid-input'");
+    let error = read_error_response(&mut importer);
+    assert!(
+        error.contains("C22023") && error.contains("invalid snapshot identifier"),
+        "{error}"
+    );
+    command(&mut importer, "ROLLBACK");
+
+    command(&mut exporter, "BEGIN");
+    command(&mut exporter, "SAVEPOINT before_export");
+    send_query(
+        &mut exporter,
+        "SELECT pg_catalog.pg_export_snapshot() FROM snap_rows WHERE id = 1",
+    );
+    let error = read_error_response(&mut exporter);
+    assert!(
+        error.contains("C25001") && error.contains("subtransaction"),
+        "{error}"
+    );
+    command(&mut exporter, "ROLLBACK TO SAVEPOINT before_export");
+    send_query(&mut exporter, "SELECT pg_export_snapshot()");
+    let error = read_error_response(&mut exporter);
+    assert!(
+        error.contains("C25001") && error.contains("subtransaction"),
+        "{error}"
+    );
+    command(&mut exporter, "ROLLBACK TO SAVEPOINT before_export");
+    command(&mut exporter, "RELEASE SAVEPOINT before_export");
+    send_query(&mut exporter, "SELECT pg_export_snapshot()");
+    assert!(!read_query_rows(&mut exporter)[0][0].is_empty());
+    command(&mut exporter, "ROLLBACK");
 
     for stream in [&mut exporter, &mut writer, &mut importer] {
         stream.write_all(b"X\0\0\0\x04").unwrap();

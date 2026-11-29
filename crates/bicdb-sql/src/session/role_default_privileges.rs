@@ -261,7 +261,7 @@ impl SqlSession<'_> {
         for grantee in ddl.grantees {
             grantees.push(match grantee {
                 RoleSpec::Name(name) if name == "public" => name,
-                role => self.resolve_role_spec(role)?,
+                role => self.resolve_existing_role_spec(role)?,
             });
         }
         let mut owners = Vec::new();
@@ -271,7 +271,7 @@ impl SqlSession<'_> {
                     name: "public".into(),
                 });
             }
-            let owner = self.resolve_role_spec(owner)?;
+            let owner = self.resolve_existing_role_spec(owner)?;
             if !pg_session_has_privileges_of_role(self.db_ref(), &self.session_gucs, &owner)? {
                 return Err(SqlError::coded(
                     "42501",

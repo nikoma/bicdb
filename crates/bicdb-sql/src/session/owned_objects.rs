@@ -110,7 +110,7 @@ fn relation_sql(namespace: &str, storage: &str) -> String {
 }
 
 impl<'a> SqlSession<'a> {
-    pub(super) fn resolve_role_spec(&self, spec: RoleSpec) -> Result<String> {
+    pub(super) fn resolve_existing_role_spec(&self, spec: RoleSpec) -> Result<String> {
         let role = match spec {
             RoleSpec::Name(name) => normalize_role_name(&name),
             RoleSpec::Current => current_user_from_gucs(&self.session_gucs),
@@ -128,12 +128,12 @@ impl<'a> SqlSession<'a> {
         };
         let mut roles = Vec::new();
         for spec in specs {
-            roles.push(self.resolve_role_spec(spec)?);
+            roles.push(self.resolve_existing_role_spec(spec)?);
         }
         let ddl = match to {
             Some(spec) => OwnedDdl::Reassign {
                 roles,
-                to: self.resolve_role_spec(spec)?,
+                to: self.resolve_existing_role_spec(spec)?,
             },
             None => OwnedDdl::Drop { roles, cascade },
         };

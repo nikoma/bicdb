@@ -4938,6 +4938,9 @@ fn parse_geometric(pg_type: &str, value: &str) -> Result<PgGeometric, PgCanonica
                 let c = cursor.number()?;
                 cursor.expect(b'}')?;
                 cursor.skip_spaces();
+                if cursor.peek().is_some() {
+                    return Err(invalid());
+                }
                 if pg_float_eq(a, 0.0) && pg_float_eq(b, 0.0) {
                     return Err(PgCanonicalValueError::InvalidLineSpecification(
                         "A and B cannot both be zero",
@@ -4950,6 +4953,9 @@ fn parse_geometric(pg_type: &str, value: &str) -> Result<PgGeometric, PgCanonica
                 }
             } else {
                 let (points, _) = cursor.path(true, 2)?;
+                if cursor.peek().is_some() {
+                    return Err(invalid());
+                }
                 if pg_point_eq(points[0], points[1]) {
                     return Err(PgCanonicalValueError::InvalidLineSpecification(
                         "must be two distinct points",

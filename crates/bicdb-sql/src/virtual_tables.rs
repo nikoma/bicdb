@@ -3970,12 +3970,18 @@ pub(crate) fn generate_series_value_bounds(
         1
     };
     if step == 0 {
-        return Err(SqlError::InvalidSql(
-            "generate_series step size cannot equal zero".to_string(),
-        ));
+        return Err(generate_series_integer_zero_step_error());
     }
     let rows = generate_series_row_count(start, stop, step)?;
     Ok(Some((start, stop, step, rows)))
+}
+
+pub(crate) fn generate_series_integer_zero_step_error() -> SqlError {
+    if oracle::simple_case::enabled() {
+        SqlError::InvalidSql("generate_series step size cannot equal zero".into())
+    } else {
+        SqlError::invalid_parameter_value("step size cannot equal zero")
+    }
 }
 
 fn generate_series_i64_value(value: &SqlValue) -> Result<Option<i64>> {

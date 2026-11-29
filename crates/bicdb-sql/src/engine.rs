@@ -3602,9 +3602,7 @@ fn generate_series_integer_values(arguments: &[SqlValue]) -> Result<Vec<SqlValue
     let stop = integer(&arguments[1])?;
     let step = arguments.get(2).map(integer).transpose()?.unwrap_or(1);
     if step == 0 {
-        return Err(SqlError::InvalidSql(
-            "generate_series step size cannot equal zero".to_string(),
-        ));
+        return Err(generate_series_integer_zero_step_error());
     }
     let row_count = generate_series_row_count(start, stop, step)?;
     let mut values = Vec::new();

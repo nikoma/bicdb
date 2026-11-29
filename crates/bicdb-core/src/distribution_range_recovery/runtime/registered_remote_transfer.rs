@@ -102,7 +102,10 @@ impl RegisteredRemoteImageInstallFreeze {
             .service
             .try_lock()
             .ok_or_else(|| invalid("Registered joint release actual service busy"))?;
-        service.require_fresh_registered_joint_image_release(target, &custody.frozen, admission)?;
+        // Verify the exact image and Frozen owner here. The protected
+        // release observations and writer domain are checked together under
+        // the actual historical cut below, still under this service guard.
+        service.require_fresh_registered_joint_image_binding(target, &custody.frozen, admission)?;
         let mut sessions = self
             .runtime
             .sessions

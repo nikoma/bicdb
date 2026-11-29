@@ -342,7 +342,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [cli, engine-consumers, app-runtime, remaining]
+        shard: [cli, engine-consumers, bench, app-runtime, remaining]
     # Preserve the broker-backed test environment from the unsharded job.
     services:
       redis:

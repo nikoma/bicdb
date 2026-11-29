@@ -165,18 +165,23 @@ impl ActualServiceNativeJointReleaseEvidence {
         self.activation
             .require_current_with_historical_cut_scope(scope, store)?;
         let writer = self.writer_domain.phase_owner();
+        let range = self.native.data().activation_range();
         #[cfg(feature = "tls-replication")]
-        self.writer_domain.require_current_in_release_scope(
-            scope,
-            store,
-            self.native.data().activation_range(),
-        )?;
+        if self
+            .committed
+            .native_receipt()
+            .native_metadata_initialization_version()
+            == 1
+        {
+            self.writer_domain
+                .require_current_in_release_scope(scope, store, range)?;
+        } else {
+            self.writer_domain
+                .require_current(scope.database(), store, range)?;
+        }
         #[cfg(not(feature = "tls-replication"))]
-        self.writer_domain.require_current(
-            scope.database(),
-            store,
-            self.native.data().activation_range(),
-        )?;
+        self.writer_domain
+            .require_current(scope.database(), store, range)?;
         if !writer.same_actual(&self.writer) {
             return Err(data_error(
                 "joint release current writer registration/open/member changed",

@@ -662,6 +662,9 @@ impl BicDb {
             .collections
             .get(name)
             .is_some_and(|state| state.read().meta.flashback.is_some());
+        if tracked {
+            self.require_no_concurrent_index_baseline(&flashback_history_collection(name))?;
+        }
         let dropped = self.drop_collection_inner(name)?;
         if dropped {
             self.log_catalog_op(super::collection_rename::CatalogOp::Drop {

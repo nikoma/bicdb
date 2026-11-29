@@ -161,6 +161,8 @@ impl<'db> SqlSession<'db> {
         for change in changes {
             let table = resolve_session_relation_name(self.db_ref(), &change.table)?;
             self.require_table_ownership(&table, "ALTER TABLE")?;
+            self.db_ref()
+                .require_no_concurrent_sql_index_owner(&table)?;
             let mut schema = load_schema(self.db_ref(), &table)?
                 .ok_or_else(|| SqlError::InvalidCollection(table.clone()))?;
             let idx = schema
@@ -224,6 +226,8 @@ impl<'db> SqlSession<'db> {
         }
         for change in changes {
             self.require_table_ownership(&change.table, "ALTER TABLE")?;
+            self.db_ref()
+                .require_no_concurrent_sql_index_owner(&change.table)?;
             let schema = load_schema(self.db_ref(), &change.table)?
                 .ok_or_else(|| SqlError::InvalidCollection(change.table.clone()))?;
             let column =
@@ -297,6 +301,8 @@ impl<'db> SqlSession<'db> {
             return Err(SqlError::InvalidCollection(change.table));
         };
         self.require_table_ownership(&change.table, "ALTER TABLE")?;
+        self.db_ref()
+            .require_no_concurrent_sql_index_owner(&change.table)?;
         let column = schema
             .columns
             .iter_mut()
@@ -345,6 +351,8 @@ impl<'db> SqlSession<'db> {
         // Moving a relation is a change to it, and PostgreSQL requires
         // ownership. Ungated, any role could relocate another tenant's table.
         self.require_table_ownership(&change.table, "set its schema")?;
+        self.db_ref()
+            .require_no_concurrent_sql_index_owner(&change.table)?;
         if !is_known_schema(self.db_ref(), &change.schema_name)?
             && load_namespace(self.db_ref(), &change.schema_name)?.is_none()
         {
@@ -431,7 +439,13 @@ impl<'db> SqlSession<'db> {
             )?;
         }
 
-        let relation_exists = load_schema(self.db_ref(), &definition.table)?.is_some()
+        let relation_exists = (!oracle::is_oracle_database(self.db_ref())?
+            && relation_namespace_occupied(
+                self.db_ref(),
+                &definition.schema_name,
+                &definition.table,
+            )?)
+            || load_schema(self.db_ref(), &definition.table)?.is_some()
             || load_sequence(self.db_ref(), &definition.table)?.is_some()
             || load_view(self.db_ref(), &definition.table)?.is_some()
             || user_collection_names(self.db_ref())
@@ -591,7 +605,13 @@ impl<'db> SqlSession<'db> {
             )?;
         }
 
-        let relation_exists = load_schema(self.db_ref(), &partition.partition_table)?.is_some()
+        let relation_exists = (!oracle::is_oracle_database(self.db_ref())?
+            && relation_namespace_occupied(
+                self.db_ref(),
+                &partition.partition_schema,
+                &partition.partition_table,
+            )?)
+            || load_schema(self.db_ref(), &partition.partition_table)?.is_some()
             || load_sequence(self.db_ref(), &partition.partition_table)?.is_some()
             || load_view(self.db_ref(), &partition.partition_table)?.is_some()
             || user_collection_names(self.db_ref())
@@ -747,6 +767,10 @@ impl<'db> SqlSession<'db> {
                 // required, as in PostgreSQL.
                 self.require_table_ownership(&parent_table, "attach a partition to it")?;
                 self.require_table_ownership(&partition_table, "attach it as a partition")?;
+                self.db_ref()
+                    .require_no_concurrent_sql_index_owner(&parent_table)?;
+                self.db_ref()
+                    .require_no_concurrent_sql_index_owner(&partition_table)?;
                 let parent = load_schema(self.db_ref(), &parent_table)?
                     .ok_or_else(|| SqlError::InvalidCollection(parent_table.clone()))?;
                 if parent.partitioning.is_none() {
@@ -858,6 +882,8 @@ impl<'db> SqlSession<'db> {
         }
         for (table, constraint) in parsed {
             self.require_table_ownership(&table, "ALTER TABLE")?;
+            self.db_ref()
+                .require_no_concurrent_sql_index_owner(&table)?;
             let mut schema = load_schema(self.db_ref(), &table)?
                 .ok_or_else(|| SqlError::InvalidCollection(table.clone()))?;
             validate_constraint_columns(self.db_ref(), &table, &schema, &constraint)?;
@@ -912,6 +938,8 @@ impl<'db> SqlSession<'db> {
                     return Err(SqlError::InvalidCollection(table));
                 };
                 self.require_table_ownership(&resolved, "ALTER TABLE")?;
+                self.db_ref()
+                    .require_no_concurrent_sql_index_owner(&resolved)?;
                 if schema.unlogged != unlogged {
                     schema.unlogged = unlogged;
                     self.save_session_schema(&schema)?;

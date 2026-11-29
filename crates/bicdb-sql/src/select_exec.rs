@@ -1061,32 +1061,49 @@ pub(crate) fn collect_window_functions_subscript(subscript: &Subscript, out: &mu
     }
 }
 
+pub(crate) fn is_statistical_window_aggregate(name: &str) -> bool {
+    matches!(
+        name,
+        "var_pop" | "var_samp" | "variance" | "stddev" | "stddev_pop" | "stddev_samp"
+    )
+}
+
+pub(crate) fn is_window_aggregate(name: &str) -> bool {
+    is_statistical_window_aggregate(name)
+        || matches!(
+            name,
+            "count"
+                | "sum"
+                | "avg"
+                | "min"
+                | "max"
+                | "bool_and"
+                | "bool_or"
+                | "every"
+                | "array_agg"
+        )
+}
+
 pub(crate) fn validate_window_function(function: &Function, select: &Select) -> Result<()> {
     let name = object_name(&function.name)?.to_ascii_lowercase();
     let name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
-    if !matches!(
-        name,
-        "row_number"
-            | "rank"
-            | "dense_rank"
-            | "percent_rank"
-            | "cume_dist"
-            | "ntile"
-            | "count"
-            | "sum"
-            | "avg"
-            | "min"
-            | "max"
-            | "bool_and"
-            | "bool_or"
-            | "every"
-            | "array_agg"
-            | "lag"
-            | "lead"
-            | "first_value"
-            | "last_value"
-            | "nth_value"
-    ) {
+    let aggregate = is_window_aggregate(name);
+    if !aggregate
+        && !matches!(
+            name,
+            "row_number"
+                | "rank"
+                | "dense_rank"
+                | "percent_rank"
+                | "cume_dist"
+                | "ntile"
+                | "lag"
+                | "lead"
+                | "first_value"
+                | "last_value"
+                | "nth_value"
+        )
+    {
         return Err(SqlError::Unsupported(format!(
             "window function {} is not supported",
             name.to_ascii_uppercase()
@@ -1108,24 +1125,29 @@ pub(crate) fn validate_window_function(function: &Function, select: &Select) -> 
             "WITHIN GROUP is not supported for window functions".to_string(),
         ));
     }
-    if function.filter.is_some()
-        && !matches!(
-            name,
-            "count"
-                | "sum"
-                | "avg"
-                | "min"
-                | "max"
-                | "bool_and"
-                | "bool_or"
-                | "every"
-                | "array_agg"
-        )
-    {
+    if function.filter.is_some() && !aggregate {
         return Err(SqlError::InvalidSql(format!(
             "FILTER is not valid for {}",
             name.to_ascii_uppercase()
         )));
+    }
+    if is_statistical_window_aggregate(name) {
+        if function_args_are_distinct(function) {
+            return Err(SqlError::Unsupported(
+                "DISTINCT is not implemented for window functions".into(),
+            ));
+        }
+        if let FunctionArguments::List(args) = &function.args {
+            if args
+                .clauses
+                .iter()
+                .any(|clause| matches!(clause, sqlparser::ast::FunctionArgumentClause::OrderBy(_)))
+            {
+                return Err(SqlError::Unsupported(
+                    "aggregate ORDER BY is not implemented for window functions".into(),
+                ));
+            }
+        }
     }
     let arg_count = function_args(function).len();
     let valid_arguments = match name {
@@ -1134,10 +1156,7 @@ pub(crate) fn validate_window_function(function: &Function, select: &Select) -> 
         "nth_value" => arg_count == 2,
         "lag" | "lead" => (1..=3).contains(&arg_count),
         "count" => is_count_star(function) || arg_count == 1,
-        "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every" | "array_agg" => {
-            arg_count == 1
-        }
-        _ => false,
+        _ => aggregate && arg_count == 1,
     };
     if !valid_arguments {
         return Err(SqlError::InvalidSql(format!(

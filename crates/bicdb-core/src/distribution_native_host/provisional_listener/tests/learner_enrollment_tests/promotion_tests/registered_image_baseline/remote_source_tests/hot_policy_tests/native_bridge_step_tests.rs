@@ -227,8 +227,20 @@ fn publish(
     data: &NativeJointDecisionData,
     ledger: &mut Ledger<'_>,
 ) -> AuthenticatedNativeJointBridgeStepFrame {
-    for _ in 0..4 {
-        let frame = exchange(client, member, data, publish_operation(data), ledger).unwrap();
+    let busy = format!(
+        "cluster node {member} rejected RPC cluster_data_operation_failed: cluster error: metadata consensus: metadata final version gate busy"
+    );
+    for attempt in 1..=4 {
+        let frame = match exchange(client, member, data, publish_operation(data), ledger) {
+            Ok(frame) => frame,
+            // The receiver refuses immediately when its final version guard
+            // is contended. A new exchange acquires a fresh proof, and the
+            // failed exchange still counts against the same four attempts.
+            Err(BicDbError::Cluster(error)) if attempt < 4 && error == busy => continue,
+            Err(error) => {
+                panic!("member {member} refused bridge publication on step {attempt}/4: {error}")
+            }
+        };
         if frame.outcome().complete {
             return frame;
         }

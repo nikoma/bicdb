@@ -1166,7 +1166,7 @@ impl crate::SqlSession<'_> {
                             })
                             .collect(),
                     );
-                    self.rebuild_sql_index(&name)?;
+                    self.rebuild_sql_index(&name, oid)?;
                 }
             }
             ReindexTarget::Schema => {

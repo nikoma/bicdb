@@ -1975,7 +1975,7 @@ pub(crate) fn pg_dump_relation_inventory_result_rows_direct(
         .into_iter()
         .collect::<BTreeSet<_>>();
     let privileges = list_privileges(db)?;
-    let catalog_indexes = catalog_indexes(&schemas, db);
+    let catalog_indexes = postgres_catalog_indexes(&schemas, db)?;
     let indexed_collections = catalog_indexes
         .iter()
         .map(|index| index.collection.to_ascii_lowercase())
@@ -2857,7 +2857,7 @@ pub(crate) fn index_oids_for_name_filters(
         }
     }
 
-    for index in catalog_indexes(&relation_schemas, db) {
+    for index in postgres_catalog_indexes(&relation_schemas, db)? {
         if catalog_name_matches(names, &index.name)
             && catalog_name_matches(schemas, &index.schema_name)
         {

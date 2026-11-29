@@ -393,13 +393,16 @@ impl SqlSession<'_> {
         if matching.is_empty() {
             return Ok(None);
         }
-        // Rule NEW bindings currently expect complete values by column name.
-        // A partial target must not be read as a default or evaluated twice.
-        if matches!(statement, Statement::Insert(insert)
-            if crate::session::insert_targets::has_insert_indirection(insert))
-        {
-            return Err(insert_indirection_rule_error());
-        }
+        let lowered = if let Statement::Insert(insert) = statement {
+            if crate::session::insert_targets::has_insert_indirection(insert) {
+                Some(self.lower_indirection_rule_insert(&table_key, insert)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let statement = lowered.as_ref().unwrap_or(statement);
         // PostgreSQL applies a relation's rules in name order.
         matching.sort_by(|left, right| left.name.cmp(&right.name));
         let depth = RULE_DEPTH.with(|depth| depth.get());
@@ -421,6 +424,29 @@ impl SqlSession<'_> {
         });
         RULE_DEPTH.with(|cell| cell.set(depth));
         result.map(Some)
+    }
+
+    fn lower_indirection_rule_insert(&self, table: &str, insert: &Insert) -> Result<Statement> {
+        let lowered = crate::session::legacy_insert_targets::lower(self.db_ref(), table, insert)?;
+        // INSTEAD can replace the original write entirely. Apply the original
+        // target's grants before the rule reads NEW or runs an action.
+        if self.require_table_privilege(table, "INSERT").is_err() {
+            if load_view(self.db_ref(), table)?.is_some() {
+                self.require_table_privilege(table, "INSERT")?;
+            }
+            let columns = lowered
+                .columns
+                .iter()
+                .filter_map(|name| object_name_parts(name).pop())
+                .collect::<Vec<_>>();
+            self.require_column_privilege(table, "INSERT", &columns)?;
+        }
+        if let Some(returning) = &insert.returning {
+            let mut names = crate::column_privileges::ReferencedNames::default();
+            names.add_items(returning);
+            self.require_select_on_names(table, &names, &[])?;
+        }
+        Ok(Statement::Insert(lowered))
     }
 
     fn execute_with_rules(

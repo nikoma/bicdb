@@ -49,6 +49,8 @@ fn postgres_length_resolves_typed_signatures() {
         ("SELECT length(NULL::bit)", SqlValue::Null),
         ("SELECT length('a b'::tsvector)", SqlValue::Int(2)),
         ("SELECT length('[(0,0),(3,4)]'::lseg)", SqlValue::Float(5.0)),
+        ("SELECT pg_catalog.length(NULL::tsvector)", SqlValue::Null),
+        ("SELECT length(NULL::lseg)", SqlValue::Null),
     ] {
         assert_eq!(
             session.execute(sql).unwrap().rows,
@@ -56,6 +58,26 @@ fn postgres_length_resolves_typed_signatures() {
             "{sql}"
         );
     }
+
+    session
+        .execute(
+            "CREATE TABLE length_inputs (doc tsvector, line lseg, route path);
+             INSERT INTO length_inputs VALUES ($$'a b':1,2 'a b':3 q$$,
+                 '[(0,0),(3,4)]', '[(0,0),(3,4),(6,0)]')",
+        )
+        .unwrap();
+    let sql = "SELECT length(doc), pg_catalog.length(line), length(route) FROM length_inputs";
+    let result = session.execute(sql).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            SqlValue::Int(2),
+            SqlValue::Float(5.0),
+            SqlValue::Float(10.0)
+        ]]
+    );
+    let expected_types = ["int4", "float8", "float8"].map(|ty| Some(ty.to_string()));
+    assert_eq!(result.column_types, expected_types);
 
     session
         .execute(
@@ -68,6 +90,14 @@ fn postgres_length_resolves_typed_signatures() {
             .unwrap()
             .rows,
         vec![vec![SqlValue::Int(43), SqlValue::Int(3)]],
+    );
+    drop(session);
+    let described = bicdb_sql::infer_query_result_columns(&db, sql)
+        .unwrap()
+        .expect("length projection can be described");
+    assert_eq!(
+        described.into_iter().map(|(_, ty)| ty).collect::<Vec<_>>(),
+        expected_types
     );
 }
 

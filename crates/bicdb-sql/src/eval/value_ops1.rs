@@ -3980,6 +3980,24 @@ pub(crate) fn eval_compatibility_function_value(
         }
         _ => {}
     }
+    // The session and bound evaluators also call this shared dispatcher.
+    // Resolve typed length overloads before entering the string fallback.
+    if matches!(name, "length" | "pg_catalog.length")
+        && args.len() == 1
+        && !oracle::simple_case::enabled()
+    {
+        if let Some(arg_types) = arg_types {
+            match arg_types {
+                [Some(pg_type)] if pg_type == "tsvector" => {
+                    return eval_fts_function_value(name, args, Some(arg_types));
+                }
+                [Some(pg_type)] if matches!(pg_type.as_str(), "lseg" | "path") => {
+                    return eval_geometric_function_value(name, args, arg_types);
+                }
+                _ => {}
+            }
+        }
+    }
     if arg_types.is_some_and(|arg_types| geometric_function_pg_type(name, arg_types).is_some()) {
         return Ok(None);
     }

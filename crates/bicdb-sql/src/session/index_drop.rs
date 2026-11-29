@@ -1,6 +1,11 @@
 //! Resolve index DDL in its namespace and protect constraint-owned backings.
 use super::*;
 
+enum IndexDdlTarget {
+    Ordinary(String, String),
+    Managed(bicdb_core::PagedConcurrentSqlIndex),
+}
+
 fn unsupported_reindex_inventory() -> SqlError {
     SqlError::Unsupported(
         "REINDEX requires ordinary SQL tables with directly backed B-trees".into(),
@@ -67,10 +72,56 @@ fn ordinary_table_reindex_inventory(
 }
 
 impl<'db> SqlSession<'db> {
+    /// Check exactly the owning table's namespace for a CREATE INDEX name.
+    /// Returns true when IF NOT EXISTS already has an occupied target.
+    pub(super) fn require_index_target_namespace(
+        &self,
+        namespace: &str,
+        name: &str,
+        if_not_exists: bool,
+    ) -> Result<bool> {
+        let namespace = if namespace.is_empty() {
+            "public"
+        } else {
+            namespace
+        };
+        if oracle::is_oracle_database(self.db_ref())?
+            || !relation_namespace_occupied(self.db_ref(), namespace, name)?
+        {
+            return Ok(false);
+        }
+        if if_not_exists {
+            crate::statement_context::relation_exists_skipping(name);
+            return Ok(true);
+        }
+        Err(SqlError::InvalidSql(format!(
+            "relation \"{}\" already exists",
+            catalog_display_name(name)
+        )))
+    }
+
     pub(super) fn resolve_index_for_ddl(
         &self,
         name: &ObjectName,
     ) -> Result<Option<(String, String)>> {
+        match self.resolve_index_ddl_target(name)? {
+            Some(IndexDdlTarget::Ordinary(index, table)) => Ok(Some((index, table))),
+            Some(IndexDdlTarget::Managed(index)) => {
+                self.require_table_ownership(
+                    &index.definition.collection,
+                    "modify an index on it",
+                )?;
+                Err(SqlError::Unsupported(if index.state.valid {
+                    "DDL on a published SQL concurrent index requires SQL-managed DDL".into()
+                } else {
+                    "DDL on a private SQL concurrent index is not supported".into()
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn resolve_index_ddl_target(&self, name: &ObjectName) -> Result<Option<IndexDdlTarget>> {
         let parts = object_name_parts(name);
         let (logical, namespaces): (&str, Vec<String>) = match parts.as_slice() {
             [index] => (
@@ -86,96 +137,75 @@ impl<'db> SqlSession<'db> {
                 )))
             }
         };
-        let schemas = list_schemas(self.db_ref())?;
-        let views = list_views(self.db_ref())?;
-        let definitions = self.db_ref().index_definitions();
+        let oracle = oracle::is_oracle_database(self.db_ref())?;
         for namespace in namespaces {
-            // CREATE INDEX may store a qualified index under the encoded
-            // relation identity. Keep that exact identity for the later
-            // removal; comparing only the visible last identifier misses it.
-            let qualified = relation_name_from_parts(&[namespace.clone(), logical.into()])?;
-            let identities = BTreeSet::from([logical.to_string(), qualified]);
-            let mut candidates = BTreeSet::new();
-            for schema in &schemas {
-                let schema_namespace = if schema.schema_name.is_empty() {
-                    "public"
-                } else {
-                    &schema.schema_name
-                };
-                if schema_namespace != namespace {
-                    continue;
+            let occupant = if oracle {
+                let physical = relation_name_from_parts(&[namespace.clone(), logical.into()])?;
+                ordinary_index_names_in_namespace(self.db_ref(), &namespace, logical, physical)?
+                    .map(RelationNamespaceOccupant::Indexes)
+            } else {
+                relation_namespace_occupant(self.db_ref(), &namespace, logical)?
+            };
+            match occupant {
+                None => {}
+                Some(RelationNamespaceOccupant::ConcurrentIndex(index)) => {
+                    return Ok(Some(IndexDdlTarget::Managed(index)));
                 }
-                for identity in &identities {
-                    let storage = sql_index_storage_name(&namespace, identity);
-                    if (!primary_key_columns_for_schema(schema).is_empty()
-                        && schema.primary_key_constraint_name() == *identity)
-                        || schema.constraints.iter().any(|constraint| matches!(constraint,
-                            ConstraintSchema::Unique { name, .. } | ConstraintSchema::UniqueWithNullPolicy { name, .. } | ConstraintSchema::Exclusion { name, .. } if name == identity))
-                        || schema.indexes.iter().any(|index| &index.name == identity)
-                        || definitions.iter().any(|index| index.name == storage && index.collection == schema.name)
-                    { candidates.insert((identity.clone(), schema.name.clone())); }
+                Some(RelationNamespaceOccupant::OtherRelation) => {
+                    return Err(SqlError::coded_public(
+                        "42809",
+                        format!("relation \"{logical}\" is not an index"),
+                        None,
+                        None,
+                    ));
                 }
-            }
-            for view in &views {
-                if relation_catalog_namespace(self.db_ref(), &view.name)? == namespace {
-                    for identity in &identities {
-                        let storage = sql_index_storage_name(&namespace, identity);
-                        if view.indexes.iter().any(|index| &index.name == identity)
-                            || definitions
-                                .iter()
-                                .any(|index| index.name == storage && index.collection == view.name)
-                        {
-                            candidates.insert((identity.clone(), view.name.clone()));
-                        }
+                Some(RelationNamespaceOccupant::Indexes(mut candidates)) => {
+                    if candidates.len() == 1 {
+                        return Ok(candidates
+                            .pop_first()
+                            .map(|(index, table)| IndexDdlTarget::Ordinary(index, table)));
                     }
-                }
-            }
-            // Native-only collections retain their existing public-namespace
-            // SQL exposure. A namespace-qualified SQL relation must match its
-            // actual schema/view above, never another namespace's index name.
-            if namespace == "public" {
-                for index in &definitions {
-                    if index.name == sql_index_storage_name(&namespace, logical)
-                        && !schemas.iter().any(|schema| schema.name == index.collection)
-                        && !views.iter().any(|view| view.name == index.collection)
-                    {
-                        candidates.insert((logical.to_string(), index.collection.clone()));
-                    }
-                }
-            }
-            match candidates.len() {
-                0 => {}
-                1 => return Ok(candidates.into_iter().next()),
-                _ => {
                     return Err(SqlError::InvalidSql(format!(
                         "index {name} has ambiguous owning relations"
-                    )))
+                    )));
                 }
             }
         }
         Ok(None)
     }
 
-    pub(crate) fn rebuild_sql_index(&mut self, name: &ObjectName) -> Result<()> {
+    pub(crate) fn rebuild_sql_index(&mut self, name: &ObjectName, oid: i64) -> Result<()> {
         self.require_transaction_write()?;
         let unsupported = || {
             SqlError::Unsupported("REINDEX INDEX requires a directly backed B-tree or an eligible stored tsvector index".into())
         };
-        let Some((index, table)) = self.resolve_index_for_ddl(name)? else {
-            return Err(unsupported());
+        let (index, table) = match self.resolve_index_ddl_target(name)? {
+            Some(IndexDdlTarget::Ordinary(index, table)) => (index, table),
+            Some(IndexDdlTarget::Managed(index)) => {
+                self.require_reindex_maintain(
+                    &index.identity.index_name,
+                    &index.definition.collection,
+                )?;
+                if i64::from(index.identity.index_oid) != oid {
+                    return Err(SqlError::InvalidSql(
+                        "REINDEX INDEX lost its bound catalog identity".into(),
+                    ));
+                }
+                let cancellation = self.cancellation.clone();
+                let report = self
+                    .db_mut()?
+                    .rebuild_paged_concurrent_sql_index(&index, &cancellation)?;
+                if !report.verification.valid {
+                    return Err(BicDbError::Index(format!(
+                        "index {name} did not verify after rebuild"
+                    ))
+                    .into());
+                }
+                return Ok(());
+            }
+            None => return Err(unsupported()),
         };
-        self.require_maintain_privilege(&table, "reindex it")
-            .map_err(|error| match error {
-                SqlError::BicDb(BicDbError::Authorization(_)) => SqlError::data_exception_public(
-                    "42501",
-                    format!(
-                        "permission denied for index {}",
-                        catalog_display_name(&index)
-                    ),
-                    None,
-                ),
-                other => other,
-            })?;
+        self.require_reindex_maintain(&index, &table)?;
         let db = self.db_ref();
         let storage_mode = db.format_metadata()?.storage_mode;
         let namespace = relation_catalog_namespace(db, &table)?;
@@ -211,6 +241,21 @@ impl<'db> SqlSession<'db> {
             );
         }
         Ok(())
+    }
+
+    fn require_reindex_maintain(&self, index: &str, table: &str) -> Result<()> {
+        self.require_maintain_privilege(table, "reindex it")
+            .map_err(|error| match error {
+                SqlError::BicDb(BicDbError::Authorization(_)) => SqlError::data_exception_public(
+                    "42501",
+                    format!(
+                        "permission denied for index {}",
+                        catalog_display_name(index)
+                    ),
+                    None,
+                ),
+                other => other,
+            })
     }
 
     fn rebuild_sql_stored_tsvector_index(
@@ -457,5 +502,254 @@ impl<'db> SqlSession<'db> {
             }
         }
         Ok(SqlResult::command("DROP INDEX"))
+    }
+}
+
+#[cfg(test)]
+mod concurrent_identity_tests {
+    use super::*;
+    use bicdb_core::{
+        CancellationToken, DbConfig, PagedBTreeBuildLimits, PagedConcurrentSqlIndexIdentity,
+        StorageMode,
+    };
+
+    #[test]
+    fn relation_creators_and_index_ddl_share_the_postgres_namespace() {
+        let root = tempfile::tempdir().unwrap();
+        let mut db = BicDb::open(root.path()).unwrap();
+        let mut sql = SqlSession::new(&mut db);
+        for statement in [
+            "CREATE TABLE items (k integer)",
+            "CREATE INDEX occupied ON items (k)",
+            "CREATE TABLE mover (k integer)",
+            "CREATE SCHEMA earlier",
+            "CREATE VIEW earlier.occupied AS SELECT 1 AS k",
+        ] {
+            sql.execute(statement).unwrap();
+        }
+        for statement in [
+            "CREATE TABLE occupied (k integer)",
+            "CREATE TABLE occupied AS SELECT 1 AS k",
+            "CREATE TABLE occupied (LIKE items)",
+            "CREATE VIEW occupied AS SELECT 1 AS k",
+            "CREATE MATERIALIZED VIEW occupied AS SELECT 1 AS k",
+            "CREATE SEQUENCE occupied",
+            "CREATE INDEX mover ON items (k)",
+            "ALTER TABLE mover RENAME TO occupied",
+        ] {
+            let error = sql.execute(statement).unwrap_err();
+            assert_eq!(error.sqlstate(), "42P07", "{statement}: {error}");
+        }
+
+        sql.execute("SET search_path TO earlier, public").unwrap();
+        let error = sql.execute("DROP INDEX occupied").unwrap_err();
+        assert_eq!(error.sqlstate(), "42809", "{error}");
+        sql.execute("DROP INDEX public.occupied").unwrap();
+        sql.execute("CREATE INDEX IF NOT EXISTS mover ON public.items (k)")
+            .unwrap();
+        assert!(sql.execute("DROP INDEX public.mover").is_err());
+        sql.execute("CREATE TABLE public.\"QuotedName\" (k integer)")
+            .unwrap();
+        sql.execute("CREATE INDEX quotedname ON public.items (k)")
+            .unwrap();
+    }
+
+    fn assert_concurrent_catalog_state(
+        db: &mut BicDb,
+        index_oid: i64,
+        ready: bool,
+        valid: bool,
+        live: bool,
+    ) {
+        let mut sql = SqlSession::new(db);
+        fn rows(session: &mut SqlSession<'_>, query: &str) -> Vec<Vec<SqlValue>> {
+            session.execute(query).unwrap().rows
+        }
+        let flags = format!(
+            "SELECT indisready, indisvalid, indislive FROM pg_catalog.pg_index WHERE indexrelid = {index_oid}"
+        );
+        assert_eq!(
+            rows(&mut sql, &flags),
+            vec![vec![
+                SqlValue::Bool(ready),
+                SqlValue::Bool(valid),
+                SqlValue::Bool(live)
+            ]]
+        );
+        assert_eq!(
+            rows(&mut sql, "SELECT 'public.pending'::regclass::oid"),
+            vec![vec![SqlValue::Int(index_oid)]]
+        );
+        let definition = "CREATE INDEX pending ON public.items USING btree (k)";
+        assert_eq!(
+            rows(
+                &mut sql,
+                &format!("SELECT pg_get_indexdef({index_oid}::oid)")
+            ),
+            vec![vec![SqlValue::String(definition.into())]]
+        );
+        assert_eq!(
+            rows(&mut sql, "SELECT indexdef FROM pg_catalog.pg_indexes WHERE schemaname = 'public' AND indexname = 'pending'"),
+            vec![vec![SqlValue::String(definition.into())]]
+        );
+        let keys = format!(
+            "SELECT attname, format_type(atttypid, atttypmod) FROM pg_catalog.pg_attribute WHERE attrelid = {index_oid} AND attnum > 0"
+        );
+        assert_eq!(
+            rows(&mut sql, &keys),
+            vec![vec![
+                SqlValue::String("k".into()),
+                SqlValue::String("integer".into())
+            ]]
+        );
+    }
+
+    #[test]
+    fn private_sql_identity_resolves_exact_namespace_and_reserves_oid() {
+        let root = tempfile::tempdir().unwrap();
+        let config = DbConfig::default()
+            .with_storage_mode(StorageMode::ServerPaged)
+            .with_fsync(true);
+        let requested_name = "pending";
+        let index_oid = secondary_index_oid("public", requested_name);
+        let reservation = {
+            let mut db = BicDb::open_with_config(root.path(), config.clone()).unwrap();
+            SqlSession::new(&mut db)
+                .execute("CREATE TABLE items (k integer)")
+                .unwrap();
+            db.activate_local_namespace_identity_v1().unwrap();
+            let schema = load_schema(&db, "items").unwrap().unwrap();
+            require_unused_relation_oid(&db, index_oid).unwrap();
+            db.reserve_paged_concurrent_sql_index(
+                IndexDefinition {
+                    name: sql_index_storage_name("public", requested_name),
+                    collection: schema.name.clone(),
+                    kind: IndexKind::BTree,
+                    fields: vec![IndexField::MetadataPath(vec!["k".into()])],
+                    unique: false,
+                    predicate: None,
+                    exclusion: None,
+                    nulls_not_distinct: false,
+                },
+                PagedConcurrentSqlIndexIdentity {
+                    schema_name: "public".into(),
+                    index_name: requested_name.into(),
+                    table_oid: u32::try_from(table_relation_oid(&schema)).unwrap(),
+                    index_oid: u32::try_from(index_oid).unwrap(),
+                },
+            )
+            .unwrap()
+        };
+        let mut db = BicDb::open_with_config(root.path(), config.clone()).unwrap();
+        let hit = crate::schema_meta::resolve_concurrent_sql_index(&db, "public", requested_name)
+            .unwrap()
+            .unwrap();
+        assert!(!hit.state.ready && !hit.state.valid && hit.state.live);
+        assert!(
+            crate::schema_meta::resolve_concurrent_sql_index(&db, "other", requested_name)
+                .unwrap()
+                .is_none()
+        );
+        assert!(require_unused_relation_oid(&db, index_oid).is_err());
+        assert_concurrent_catalog_state(&mut db, index_oid, false, false, true);
+        let mut sql = SqlSession::new(&mut db);
+        assert!(sql.execute("CREATE INDEX pending ON items (k)").is_err());
+        let parse_name = |input: &str| {
+            Parser::new(&PostgreSqlDialect {})
+                .try_with_sql(input)
+                .unwrap()
+                .parse_object_name(false)
+                .unwrap()
+        };
+        assert!(matches!(
+            sql.resolve_index_for_ddl(&parse_name("public.pending")),
+            Err(SqlError::Unsupported(message)) if message.contains("private SQL concurrent index")
+        ));
+        assert!(sql
+            .resolve_index_for_ddl(&parse_name("other.pending"))
+            .unwrap()
+            .is_none());
+        assert!(sql
+            .execute("ALTER TABLE items RENAME COLUMN k TO other")
+            .is_err());
+        assert!(sql.execute("DROP TABLE items").is_err());
+        sql.execute("CREATE ROLE concurrent_outsider").unwrap();
+        sql.execute("SET ROLE concurrent_outsider").unwrap();
+        let denied = sql.execute("DROP INDEX public.pending").unwrap_err();
+        assert_eq!(denied.sqlstate(), "42501");
+        sql.execute("RESET ROLE").unwrap();
+        drop(sql);
+
+        let limits = PagedBTreeBuildLimits::default();
+        let token = CancellationToken::uncancelable();
+        let mut baseline = db
+            .begin_paged_concurrent_index_baseline(&reservation, limits, &token)
+            .unwrap();
+        loop {
+            let batch = baseline.scan(&token).unwrap();
+            if baseline.apply(&db, batch, &token).unwrap().is_none() {
+                break;
+            }
+        }
+        db.enroll_paged_concurrent_index_writer(&baseline, &token)
+            .unwrap();
+        assert_concurrent_catalog_state(&mut db, index_oid, true, false, true);
+        let mut validation = db
+            .begin_paged_concurrent_index_validation(&reservation, limits, &token)
+            .unwrap();
+        loop {
+            let batch = validation.scan(&token).unwrap();
+            if validation.apply(&db, batch, &token).unwrap() {
+                break;
+            }
+        }
+        db.record_paged_concurrent_index_validation(&validation, &token)
+            .unwrap();
+        let publication = db
+            .begin_paged_concurrent_index_publication(&reservation, &token)
+            .unwrap();
+        assert!(db
+            .try_publish_paged_concurrent_index(&publication, &token)
+            .unwrap());
+        drop(publication);
+        drop(db);
+
+        let mut db = BicDb::open_with_config(root.path(), config).unwrap();
+        let published =
+            crate::schema_meta::resolve_concurrent_sql_index(&db, "public", requested_name)
+                .unwrap()
+                .unwrap();
+        assert_eq!(published.run_id, hit.run_id);
+        assert_eq!(published.identity, hit.identity);
+        assert!(published.state.ready && published.state.valid && published.state.live);
+        assert!(require_unused_relation_oid(&db, index_oid).is_err());
+        assert_concurrent_catalog_state(&mut db, index_oid, true, true, true);
+        let sql = SqlSession::new(&mut db);
+        assert!(matches!(
+            sql.resolve_index_for_ddl(&parse_name("public.pending")),
+            Err(SqlError::Unsupported(message)) if message.contains("published SQL concurrent index")
+        ));
+        drop(sql);
+
+        let drop_ticket = db
+            .prepare_paged_concurrent_sql_index_drop(&reservation, &token)
+            .unwrap()
+            .unwrap();
+        assert_concurrent_catalog_state(&mut db, index_oid, true, false, true);
+        assert!(db
+            .try_mark_paged_concurrent_sql_index_drop_dead(&drop_ticket, &token)
+            .unwrap());
+        assert_concurrent_catalog_state(&mut db, index_oid, false, false, false);
+        while !db
+            .reclaim_paged_concurrent_sql_index_drop_step(&reservation, &token)
+            .unwrap()
+        {}
+        let mut sql = SqlSession::new(&mut db);
+        assert_eq!(
+            sql.execute("SELECT to_regclass('public.pending')")
+                .unwrap()
+                .rows,
+            vec![vec![SqlValue::Null]]
+        );
     }
 }

@@ -479,7 +479,9 @@ impl<'db> SqlSession<'db> {
                 true,
             )?;
         }
-        let relation_exists = load_schema(self.db_ref(), &table)?.is_some()
+        let relation_exists = (!oracle::is_oracle_database(self.db_ref())?
+            && relation_namespace_occupied(self.db_ref(), &schema_name, &table)?)
+            || load_schema(self.db_ref(), &table)?.is_some()
             || load_sequence(self.db_ref(), &table)?.is_some()
             || load_view(self.db_ref(), &table)?.is_some()
             || load_user_type(self.db_ref(), &schema_name, &table)?.is_some()

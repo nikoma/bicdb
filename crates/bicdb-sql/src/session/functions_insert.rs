@@ -1204,14 +1204,17 @@ impl<'db> SqlSession<'db> {
             self.require_select_on_names(&table, &names, &[])?;
         }
         let has_indirection = super::insert_targets::has_insert_indirection(insert);
+        if has_indirection {
+            crate::query_rules::check_insert_indirection_rules(self.db_ref(), [table.as_str()])?;
+        }
         if let Some(view) = load_view(self.db_ref(), &table)? {
-            if has_indirection {
-                return Err(SqlError::Unsupported(
-                    "INSERT indirection through a view is unsupported".into(),
-                ));
-            }
             let triggers = self.instead_of_triggers(&view.name, "insert")?;
             if !triggers.is_empty() {
+                if has_indirection {
+                    return Err(SqlError::Unsupported(
+                        "INSERT indirection through INSTEAD OF triggers is unsupported".into(),
+                    ));
+                }
                 return self.execute_instead_of_insert(insert, view, triggers, ctes);
             }
             return self.execute_insert_into_view(insert, view, ctes);

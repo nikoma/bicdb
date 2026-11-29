@@ -26,13 +26,16 @@ enum AssignmentKind {
         attributes: Vec<CompositeAttributeSchema>,
     },
     Index(Expr),
+    JsonbKeys(Vec<Expr>),
 }
 
 impl InsertTarget {
     pub(super) fn check_default(&self) -> Result<()> {
         let message = match self.path.first().map(|step| &step.kind) {
             Some(AssignmentKind::Field { .. }) => "cannot set a subfield to DEFAULT",
-            Some(AssignmentKind::Index(_)) => "cannot set an array element to DEFAULT",
+            Some(AssignmentKind::Index(_) | AssignmentKind::JsonbKeys(_)) => {
+                "cannot set an array element to DEFAULT"
+            }
             None => return Ok(()),
         };
         Err(SqlError::Unsupported(message.into()))
@@ -84,7 +87,8 @@ impl InsertTargets {
             };
             let mut value_type = column.clone();
             let mut path = Vec::new();
-            for part in parts {
+            let mut parts = parts.into_iter().peekable();
+            while let Some(part) = parts.next() {
                 let actual = structural_type(&value_type);
                 let (kind, child) = match part {
                     InsertTargetPart::Field(field) => {
@@ -126,7 +130,21 @@ impl InsertTargets {
                             child,
                         )
                     }
+                    InsertTargetPart::Index(index) if actual.pg_type == "jsonb" => {
+                        let mut keys = vec![index];
+                        while let Some(InsertTargetPart::Index(index)) =
+                            parts.next_if(|part| matches!(part, InsertTargetPart::Index(_)))
+                        {
+                            keys.push(index);
+                        }
+                        (AssignmentKind::JsonbKeys(keys), actual)
+                    }
                     InsertTargetPart::Index(index) => {
+                        if matches!(parts.peek(), Some(InsertTargetPart::Index(_))) {
+                            return Err(SqlError::Unsupported(
+                                "multidimensional INSERT subscripts are unsupported".into(),
+                            ));
+                        }
                         let mut child = text_column_schema(value_type.name.clone());
                         child.type_modifier = actual.type_modifier.clone();
                         if let Some(ty) = actual.user_type.as_ref().filter(|ty| ty.array) {
@@ -285,6 +303,13 @@ fn assign(
                 false,
             )?;
             SqlValue::Composite(composite)
+        }
+        AssignmentKind::JsonbKeys(keys) => {
+            let keys = keys
+                .iter()
+                .map(|key| session.eval_session_expr(key))
+                .collect::<Result<Vec<_>>>()?;
+            eval_jsonb_subscript_assign(&current, &keys, &value)?
         }
         AssignmentKind::Index(index) => {
             let index = session.eval_session_expr(index)?;

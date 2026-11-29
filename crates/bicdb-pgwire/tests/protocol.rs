@@ -14015,6 +14015,15 @@ fn server_query_timeout_and_unsupported_sql_return_errors() {
     read_until_ready(&mut client);
     send_query(&mut client, "SELECT pg_sleep(0.05);");
     assert_eq!(read_query_rows(&mut client), vec![vec![String::new()]]);
+    send_query(&mut client, "SET statement_timeout = '100ms';");
+    assert!(read_query_rows(&mut client).is_empty());
+    send_query(&mut client, "SELECT pg_sleep(1);");
+    let (error, status) = read_error_response_with_status(&mut client);
+    assert!(error.contains("Mcanceling statement due to statement timeout\0"));
+    assert!(error.contains("C57014\0"));
+    assert_eq!(status, b'I');
+    send_query(&mut client, "RESET statement_timeout;");
+    assert!(read_query_rows(&mut client).is_empty());
     send_query(&mut client, "SELECT * FROM missing_table;");
     let error = read_error_response(&mut client);
     assert!(error.contains("relation \"missing_table\" does not exist"));

@@ -1,12 +1,75 @@
-//! Resolve and authorize a managed DROP INDEX CONCURRENTLY for the host.
+//! Resolve and authorize DROP INDEX CONCURRENTLY for the host.
 //! The host begins the transition while retaining the authorization guard.
 use super::*;
-use bicdb_core::PagedConcurrentIndexReservation;
+use crate::pg_opclasses::pg_default_opclass_for_type;
+use bicdb_core::{
+    PagedConcurrentIndexDrop, PagedConcurrentIndexReservation, PagedConcurrentSqlIndexIdentity,
+};
+use sha2::{Digest, Sha256};
 use sqlparser::keywords::Keyword;
 
 pub enum PreparedConcurrentIndexDrop {
     Execute(PagedConcurrentIndexReservation),
+    Adopt(PreparedOrdinaryConcurrentIndexDrop),
     Skipped(SqlResult),
+}
+
+/// An ordinary index bound to its executable definition and persisted SQL row.
+#[doc(hidden)]
+pub struct PreparedOrdinaryConcurrentIndexDrop {
+    definition: IndexDefinition,
+    identity: PagedConcurrentSqlIndexIdentity,
+    catalog_digest: [u8; 32],
+}
+
+impl PreparedOrdinaryConcurrentIndexDrop {
+    /// The host retains the authorization guard through this transition.
+    #[doc(hidden)]
+    pub fn begin(
+        self,
+        db: &mut BicDb,
+        cancellation: &CancellationToken,
+    ) -> Result<(PagedConcurrentIndexReservation, PagedConcurrentIndexDrop)> {
+        db.adopt_paged_ordinary_sql_index_for_concurrent_drop(
+            &self.definition,
+            self.identity,
+            self.catalog_digest,
+            cancellation,
+        )
+        .map_err(SqlError::from)
+    }
+}
+
+fn ordinary_drop_unsupported() -> SqlError {
+    SqlError::Unsupported(
+        "DROP INDEX CONCURRENTLY requires a managed index or a directly backed ordinary B-tree"
+            .into(),
+    )
+}
+
+fn ordinary_drop_conflict() -> SqlError {
+    BicDbError::TransactionConflict(
+        "DROP INDEX CONCURRENTLY lost its exact ordinary SQL catalog entry".into(),
+    )
+    .into()
+}
+
+fn index_catalog_digest(index: &serde_json::Value) -> Result<[u8; 32]> {
+    Ok(Sha256::digest(serde_json::to_vec(index)?).into())
+}
+
+fn ordinary_index_catalog_position(
+    indexes: &[serde_json::Value],
+    name: &str,
+) -> Result<Option<usize>> {
+    let mut matching = indexes.iter().enumerate().filter_map(|(position, index)| {
+        (index.get("name").and_then(serde_json::Value::as_str) == Some(name)).then_some(position)
+    });
+    let position = matching.next();
+    if matching.next().is_some() {
+        return Err(ordinary_drop_conflict());
+    }
+    Ok(position)
 }
 
 struct DropRequest {
@@ -147,11 +210,12 @@ impl SqlSession<'_> {
                 }
                 Some(RelationNamespaceOccupant::Indexes(indexes)) => {
                     if indexes.len() == 1 {
-                        let (_, table) = indexes.first().expect("exactly one index owner");
+                        let (catalog_name, table) =
+                            indexes.first().expect("exactly one index owner");
                         self.require_concurrent_drop_ownership(&namespace, name, table)?;
-                        return Err(SqlError::Unsupported(
-                            "DROP INDEX CONCURRENTLY requires a managed index".into(),
-                        ));
+                        return self
+                            .prepare_ordinary_concurrent_drop(&namespace, name, catalog_name, table)
+                            .map(|prepared| Some(PreparedConcurrentIndexDrop::Adopt(prepared)));
                     }
                     return Err(SqlError::InvalidSql(format!(
                         "index {object} has ambiguous owning relations"
@@ -171,6 +235,160 @@ impl SqlSession<'_> {
             }
         }
         concurrent_drop_missing("index", name, "42704", request.if_exists).map(Some)
+    }
+
+    fn prepare_ordinary_concurrent_drop(
+        &self,
+        namespace: &str,
+        name: &str,
+        catalog_name: &str,
+        table: &str,
+    ) -> Result<PreparedOrdinaryConcurrentIndexDrop> {
+        let db = self.db_ref();
+        let record = db
+            .get(SCHEMA_COLLECTION, table)?
+            .ok_or_else(ordinary_drop_unsupported)?;
+        let schema: TableSchema = serde_json::from_value(record.metadata.clone())?;
+        self.require_independent_index(&schema, catalog_name)?;
+        if !db.is_server_paged()
+            || !db.local_namespace_identity_feature_active()
+            || catalog_name != name
+            || schema.partitioning.is_some()
+            || schema.partition_of.is_some()
+            || schema.unlogged
+            || schema.of_type.is_some()
+            || crate::search_path::is_temp_schema(namespace)
+        {
+            return Err(ordinary_drop_unsupported());
+        }
+
+        let indexes = record
+            .metadata
+            .get("indexes")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(ordinary_drop_unsupported)?;
+        let index = ordinary_index_catalog_position(indexes, name)?
+            .map(|position| &indexes[position])
+            .ok_or_else(ordinary_drop_unsupported)?;
+        let saved: IndexSchema = serde_json::from_value(index.clone())?;
+        if saved.unique
+            || saved.access_method != "btree"
+            || saved.metadata_only
+            || saved.partition_only
+            || saved.partition_parent.is_some()
+            || !saved.internal_index_names.is_empty()
+            || !saved.source_expressions.is_empty()
+            || !saved.included_columns.is_empty()
+            || saved.predicate.is_some()
+        {
+            return Err(ordinary_drop_unsupported());
+        }
+        let storage = sql_index_storage_name(namespace, name);
+        let definition = db
+            .index_definitions()
+            .into_iter()
+            .find(|definition| definition.name == storage && definition.collection == table)
+            .ok_or_else(ordinary_drop_unsupported)?;
+        if definition.kind != IndexKind::BTree
+            || definition.unique
+            || definition.predicate.is_some()
+            || definition.exclusion.is_some()
+            || definition.nulls_not_distinct
+            || definition.fields.is_empty()
+        {
+            return Err(ordinary_drop_unsupported());
+        }
+        let mut columns = Vec::with_capacity(definition.fields.len());
+        let mut classes = Vec::with_capacity(definition.fields.len());
+        for field in &definition.fields {
+            let IndexField::MetadataPath(path) = field else {
+                return Err(ordinary_drop_unsupported());
+            };
+            let [key] = path.as_slice() else {
+                return Err(ordinary_drop_unsupported());
+            };
+            let column = schema
+                .column(key)
+                .filter(|column| column.name == *key && !column.hidden)
+                .ok_or_else(ordinary_drop_unsupported)?;
+            let class = pg_default_opclass_for_type(db, "btree", &column.pg_type)?
+                .ok_or_else(ordinary_drop_unsupported)?;
+            columns.push(column.name.clone());
+            classes.push(class.name.to_string());
+        }
+        let expression = columns
+            .iter()
+            .map(|column| pg_partition_key_identifier(column))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if saved.expression != expression
+            || saved.operator_classes != classes
+            || saved.collations
+                != constraint_collation_oids(std::slice::from_ref(&schema), table, &columns)
+        {
+            return Err(ordinary_drop_unsupported());
+        }
+        let identity = PagedConcurrentSqlIndexIdentity {
+            schema_name: namespace.to_owned(),
+            index_name: name.to_owned(),
+            index_oid: u32::try_from(secondary_index_oid(namespace, name))
+                .map_err(|_| ordinary_drop_unsupported())?,
+            table_oid: u32::try_from(table_relation_oid(&schema))
+                .map_err(|_| ordinary_drop_unsupported())?,
+        };
+        Ok(PreparedOrdinaryConcurrentIndexDrop {
+            definition,
+            identity,
+            catalog_digest: index_catalog_digest(index)?,
+        })
+    }
+
+    /// Reclaim one bounded slice. The last slice removes only the bound
+    /// inline SQL entry and then releases its Core owner under the same
+    /// write guard. A restart can repeat this after the catalog commit.
+    #[doc(hidden)]
+    pub fn reclaim_paged_ordinary_index_drop(
+        db: &mut BicDb,
+        reservation: &PagedConcurrentIndexReservation,
+        cancellation: &CancellationToken,
+    ) -> Result<bool> {
+        let identity = reservation
+            .ordinary_sql_drop_identity()
+            .ok_or_else(ordinary_drop_conflict)?;
+        if !db.reclaim_paged_ordinary_sql_index_drop_step(reservation, cancellation)? {
+            return Ok(false);
+        }
+        let descriptor =
+            resolve_concurrent_sql_index(db, &identity.schema_name, &identity.index_name)?
+                .ok_or_else(ordinary_drop_conflict)?;
+        let current = db.verify_paged_concurrent_sql_index_drop_owner(&descriptor)?;
+        if !current.same_run(reservation) {
+            return Err(ordinary_drop_conflict());
+        }
+        let digest = descriptor
+            .ordinary_catalog_digest()
+            .ok_or_else(ordinary_drop_conflict)?;
+        let table = &descriptor.definition.collection;
+        let mut record = db
+            .get(SCHEMA_COLLECTION, table)?
+            .ok_or_else(ordinary_drop_conflict)?;
+        let indexes = record
+            .metadata
+            .get_mut("indexes")
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or_else(ordinary_drop_conflict)?;
+        if let Some(position) = ordinary_index_catalog_position(indexes, &identity.index_name)? {
+            if index_catalog_digest(&indexes[position])? != digest {
+                return Err(ordinary_drop_conflict());
+            }
+            indexes.remove(position);
+            let saved: TableSchema = serde_json::from_value(record.metadata.clone())?;
+            cancellation.check()?;
+            super::partition_admission::publish_schema_change(db, table.clone(), Some(record))?;
+            cache_saved_schema(db, &saved);
+        }
+        db.finish_paged_ordinary_sql_index_drop(reservation, cancellation)?;
+        Ok(true)
     }
 
     fn concurrent_drop_namespace_exists(&self, namespace: &str) -> Result<bool> {

@@ -1274,7 +1274,8 @@ fn xmlforest_uses_its_public_name_in_execution_and_describe() {
              CREATE DOMAIN testdatexmldomain AS date;
              CREATE TABLE testxmlschema.test3 AS SELECT true AS c1,
                  true::testboolxmldomain AS c2, '2013-02-21'::date AS c3,
-                 '2013-02-21'::testdatexmldomain AS c4",
+                 '2013-02-21'::testdatexmldomain AS c4;
+             CREATE VIEW legacy_xml (bicdb_xmlforest) AS SELECT xmlforest(1 AS item)",
         )
         .unwrap();
     let cases = [
@@ -1301,6 +1302,11 @@ fn xmlforest_uses_its_public_name_in_execution_and_describe() {
         ),
         (
             r#"SELECT "bicdb_xmlforest"('item', (1))"#,
+            "bicdb_xmlforest",
+            "<item>1</item>",
+        ),
+        (
+            "SELECT * FROM legacy_xml",
             "bicdb_xmlforest",
             "<item>1</item>",
         ),

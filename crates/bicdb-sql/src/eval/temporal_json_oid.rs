@@ -2065,6 +2065,7 @@ fn postgres_function_column_name(function: &Function) -> String {
     // parenthesized expression for each argument. Keep ordinary helper calls
     // and schema-qualified or quoted function names on the regular path.
     if name == "bicdb_xmlforest"
+        && !crate::oracle::simple_case::enabled()
         && matches!(function.name.0.as_slice(), [part] if part.as_ident().is_some_and(|ident| ident.quote_style.is_none()))
     {
         if let FunctionArguments::List(list) = &function.args {

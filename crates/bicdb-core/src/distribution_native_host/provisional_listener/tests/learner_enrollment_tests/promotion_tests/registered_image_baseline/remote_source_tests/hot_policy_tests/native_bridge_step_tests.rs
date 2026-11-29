@@ -1221,6 +1221,19 @@ fn exercise_open(
         unconfirmed["retained_activation_sha256"],
         unconfirmed["durable_activation_sha256"]
     );
+    assert_eq!(
+        unconfirmed["retained_activation_bridge_sha256"],
+        serde_json::json!(bridges[&victim]),
+        "the first-window write must use this member's own actual bridge"
+    );
+    for member in new.iter().filter(|member| **member != victim) {
+        let peer = evidence_of(member).unwrap();
+        assert!(
+            peer["durable_activation_sha256"].is_null(),
+            "{member}: {peer}"
+        );
+        assert_eq!(peer["activation_confirmed"], false, "{member}: {peer}");
+    }
     let mut activations = BTreeMap::new();
     for member in new {
         let started = Instant::now();

@@ -576,6 +576,8 @@ jobs:
       RUST_TEST_THREADS: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -586,6 +588,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/native-cli-evidence"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/tests.yml
+          git rev-parse HEAD^ > "$RUNNER_TEMP/native-cli-evidence/product-source.txt"
           git rev-parse HEAD > "$RUNNER_TEMP/native-cli-evidence/source-revision.txt"
           git show --no-patch --format=fuller HEAD > "$RUNNER_TEMP/native-cli-evidence/source-commit.txt"
           git archive --format=tar.gz --output="$RUNNER_TEMP/native-cli-evidence/tracked-source.tar.gz" HEAD
@@ -595,7 +599,7 @@ jobs:
             exit 2
           fi
           printf '%s\n' "$BICDB_CLI_TEST_TARGET" > "$RUNNER_TEMP/native-cli-evidence/cli-target.txt"
-          cargo test -p bicdb --test "$BICDB_CLI_TEST_TARGET" --locked -- --list \
+          python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/native-cli-evidence/build-pressure.jsonl" -- cargo test -p bicdb --test "$BICDB_CLI_TEST_TARGET" --locked -- --list \
             2>&1 | tee "$RUNNER_TEMP/native-cli-evidence/selected-tests.log"
           python3 - <<'PYCODE'
           import os, pathlib
@@ -618,7 +622,7 @@ jobs:
             mkdir -p "$BICDB_TEST_CLI_DB_EVIDENCE_ROOT"
           fi
           export BICDB_TEST_SOURCE_SHA="$GITHUB_SHA"
-          cargo test -p bicdb --test "$BICDB_CLI_TEST_TARGET" --locked -- --nocapture --test-threads=1 \
+          python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/native-cli-evidence/run-pressure.jsonl" -- cargo test -p bicdb --test "$BICDB_CLI_TEST_TARGET" --locked -- --nocapture --test-threads=1 \
             2>&1 | tee "$RUNNER_TEMP/native-cli-evidence/tests.log"
           python3 - <<'PYCODE'
           import os, pathlib, re
@@ -704,3 +708,48 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           path: ${{ runner.temp }}/pgwire-library-evidence/
+
+  first-release-safety:
+    needs: validate-selectors
+    name: Bridge release, source publication and voter catch-up
+    if: github.event_name == 'workflow_dispatch' && inputs.core_filter == '' && inputs.cli_target == 'native_range_move_five_process' && inputs.pgwire_filter == '' && inputs.core_target == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: core-native-safety
+          cache-on-failure: true
+      - name: Execute retained-proof and actual catch-up fixtures serially
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/native-core-evidence"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/tests.yml
+          git rev-parse HEAD^ > "$RUNNER_TEMP/native-core-evidence/product-source.txt"
+          check() {
+            local filter=$1
+            local evidence="$RUNNER_TEMP/native-core-evidence"
+            python3 scripts/qualification/guard-build-memory.py --log "$evidence/$filter-pressure.jsonl" -- cargo test \
+              --config 'profile.dev.package."*".opt-level=2' --config profile.dev.opt-level=1 \
+              -p bicdb-core --lib --locked "$filter" -- --test-threads=1 --show-output 2>&1 | tee "$evidence/$filter.log" || return 1
+            grep -Eq '^test result: ok[.] [1-9][0-9]* passed;' "$evidence/$filter.log"
+          }
+          failure=0
+          check native_bridge_step_release_retires_old_custody_then_every_member_releases_own_freeze || failure=1
+          check native_bridge_step_publish_refuses_unprepared_and_recovers_unconfirmed_second_window || failure=1
+          check actual_native_catchup_produces_prefix_one_before_next_prepare_and_ack || failure=1
+          check strong_served_window_reserves_reply_margin_and_obeys_short_parent || failure=1
+          exit "$failure"
+      - name: Retain exact test output and memory witness
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: focused-core-recovery-${{ github.sha }}-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/native-core-evidence/

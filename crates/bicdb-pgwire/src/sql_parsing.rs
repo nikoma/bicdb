@@ -3644,6 +3644,7 @@ pub(crate) fn describe_message(
                 &state.session_state,
                 state.security_context.as_ref(),
                 &mut state.catalog_cache,
+                &temp_schema,
             )? {
                 describe_result(
                     stream,
@@ -3782,6 +3783,7 @@ pub(crate) fn describe_message(
                 &state.session_state,
                 state.security_context.as_ref(),
                 &mut state.catalog_cache,
+                &temp_schema,
             )? {
                 describe_result(
                     stream,
@@ -4267,6 +4269,7 @@ pub(crate) fn returning_describe_result(
     session_state: &SqlSessionGucState,
     security_context: Option<&SecurityContext>,
     catalog_cache: &mut SqlSessionCatalogCache,
+    temp_schema: &str,
 ) -> Result<Option<SqlResult>> {
     let normalized = sql.trim_start().to_ascii_lowercase();
     if !(normalized.starts_with("insert")
@@ -4280,6 +4283,23 @@ pub(crate) fn returning_describe_result(
     };
     if normalized.starts_with("update") || normalized.starts_with("delete") {
         if let Ok(statements) = Parser::parse_sql(&PostgreSqlDialect {}, sql) {
+            if !bicdb_sql::oracle::is_oracle_profile(&server.config.sql_profile) {
+                if let [Statement::Update(update)] = statements.as_slice() {
+                    if let Some(describe_sql) =
+                        bicdb_sql::postgres_update_row_images_describe_sql(update)?
+                    {
+                        return execute_server_sql_for_describe_with_temp(
+                            server,
+                            &describe_sql,
+                            session_state,
+                            security_context,
+                            catalog_cache,
+                            Some(temp_schema),
+                        )
+                        .map(Some);
+                    }
+                }
+            }
             let joined_statement = match statements.as_slice() {
                 [statement @ Statement::Update(update)] if update.from.is_some() => Some(statement),
                 [statement @ Statement::Delete(delete)] if delete.using.is_some() => {

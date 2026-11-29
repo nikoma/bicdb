@@ -486,6 +486,13 @@ impl SqlEngine<'_> {
                 if let Some(selection) = &update.selection {
                     self.check_expr_columns(selection, &scope, &[], false)?;
                 }
+                if crate::update_row_images::update_row_images(update, || {
+                    Ok(!oracle::is_oracle_database(self.db_ref())?)
+                })?
+                .is_some()
+                {
+                    return Ok(());
+                }
                 self.check_dml_returning(update.returning.as_deref(), &scope)
             }
             Statement::Delete(delete) => {

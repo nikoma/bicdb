@@ -2,6 +2,10 @@
 //! unchanged — a separate `impl` block on the same type.
 use super::*;
 
+fn unsupported_update_row_image_target() -> SqlError {
+    SqlError::Unsupported("UPDATE RETURNING row image wildcards require an ordinary table".into())
+}
+
 fn has_relation_columns(columns: &[String], relation: &str) -> bool {
     columns.iter().any(|column| {
         column
@@ -822,9 +826,18 @@ impl<'db> SqlSession<'db> {
         if crate::citext::reads_heap(self.db_ref(), update)? {
             return Err(crate::citext::unsupported_heap_use());
         }
+        let row_images = if merge.is_none() {
+            crate::update_row_images::update_row_images(update, || {
+                Ok(!oracle::is_oracle_database(self.db_ref())?)
+            })?
+        } else {
+            None
+        };
         if merge.is_none() {
-            if let Some(result) = self.execute_inherited_update(update, &ctes, match_policy)? {
-                return Ok(result);
+            if row_images.is_none() {
+                if let Some(result) = self.execute_inherited_update(update, &ctes, match_policy)? {
+                    return Ok(result);
+                }
             }
         } else {
             super::inheritance_dml::reject_merge_into_inheritance_parent(
@@ -859,6 +872,9 @@ impl<'db> SqlSession<'db> {
             self.require_select_on_names(&table, &names, std::slice::from_ref(&target_alias))?;
         }
         if let Some(view) = load_view(self.db_ref(), &table)? {
+            if row_images.is_some() {
+                return Err(unsupported_update_row_image_target());
+            }
             let triggers = self.instead_of_triggers(&view.name, "update")?;
             if !triggers.is_empty() {
                 return self.execute_instead_of_update(update, view, triggers, ctes);
@@ -866,6 +882,16 @@ impl<'db> SqlSession<'db> {
             return self.execute_update_of_view(update, view, ctes, match_policy);
         }
         let schema = load_schema_shared(self.db_ref(), &table)?;
+        if row_images.is_some()
+            && (!ctes.is_empty()
+                || schema.as_ref().is_none_or(|schema| {
+                    schema.partitioning.is_some()
+                        || schema.partition_of.is_some()
+                        || !schema.inheritance_children.is_empty()
+                }))
+        {
+            return Err(unsupported_update_row_image_target());
+        }
         if let Some(schema) = schema.as_deref() {
             // PostgreSQL resolves every SET target, even when no row matches.
             for assignment in &update.assignments {
@@ -937,10 +963,11 @@ impl<'db> SqlSession<'db> {
         // Simple updates of resident rows never parse the row: the assigned
         // columns are spliced into the old row's JSON text and the result is
         // written in its stored form (typed resident rows phase 3).
-        if let Some(schema) = schema
-            .as_ref()
-            .filter(|_| match_policy == UpdateMatchPolicy::First && !original_name_is_source)
-        {
+        if let Some(schema) = schema.as_ref().filter(|_| {
+            row_images.is_none()
+                && match_policy == UpdateMatchPolicy::First
+                && !original_name_is_source
+        }) {
             if let Some(result) = self.try_execute_update_stored(
                 update,
                 &ctes,
@@ -1035,9 +1062,10 @@ impl<'db> SqlSession<'db> {
         // row triggers, or extension event bindings. When none applies (the
         // common OLTP case) the per-row `before` deep clone and the
         // (before, after) pair clone are both skipped.
-        let needs_before_image = schema
-            .as_ref()
-            .is_some_and(|schema| schema.requires_row_move_plan())
+        let needs_before_image = row_images.is_some()
+            || schema
+                .as_ref()
+                .is_some_and(|schema| schema.requires_row_move_plan())
             || match_policy != UpdateMatchPolicy::First
             || match schema.as_deref() {
                 None => true,
@@ -1133,7 +1161,7 @@ impl<'db> SqlSession<'db> {
                     let Some(latest) = latest else {
                         continue;
                     };
-                    if candidate.physical_table.is_some() {
+                    if candidate.physical_table.is_some() || row_images.is_some() {
                         let engine = self.sql_engine_with_ctes(ctes.clone());
                         if !rls_allows_record_with_schema(
                             &engine,
@@ -1603,6 +1631,17 @@ impl<'db> SqlSession<'db> {
         // still borrowed here, so the whole record vector can then MOVE into
         // the write instead of being deep-cloned for the projection.
         let returning_result = match update.returning.as_deref() {
+            Some(returning) if row_images.is_some() => Some(
+                self.project_update_row_images(
+                    &table,
+                    schema
+                        .as_deref()
+                        .expect("row images require a table schema"),
+                    returning,
+                    row_images.as_deref().expect("checked row image projection"),
+                    &before_after_records,
+                )?,
+            ),
             Some(returning) if from_rows.is_none() => {
                 Some(self.project_returning_records_with_alias(
                     &table,
@@ -1729,6 +1768,47 @@ impl<'db> SqlSession<'db> {
             );
         }
         Ok(SqlResult::command(format!("UPDATE {updated}")))
+    }
+
+    fn project_update_row_images(
+        &self,
+        table: &str,
+        schema: &TableSchema,
+        returning: &[SelectItem],
+        images: &[crate::update_row_images::UpdateRowImage],
+        records: &[(Record, Record)],
+    ) -> Result<SqlResult> {
+        use crate::update_row_images::UpdateRowImage;
+        let fields = FieldRef::wildcard(Some(schema));
+        let columns = images
+            .iter()
+            .flat_map(|_| fields.iter().map(FieldRef::name))
+            .collect();
+        let mut rows = Vec::with_capacity(records.len());
+        for (index, (before, after)) in records.iter().enumerate() {
+            if index % 1024 == 0 {
+                self.cancellation.check()?;
+            }
+            let row = images
+                .iter()
+                .flat_map(|image| {
+                    let record = match image {
+                        UpdateRowImage::Before => before,
+                        UpdateRowImage::After => after,
+                    };
+                    fields.iter().map(|field| field.value(record))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            rows.push(row);
+        }
+        Ok(SqlResult::new(columns, rows)
+            .with_column_types(returning_projection_column_types(returning, Some(schema)))
+            .with_column_metadata(returning_projection_column_metadata(
+                self.db_ref(),
+                table,
+                returning,
+                Some(schema),
+            )))
     }
 
     /// Whether an UPDATE's consumers need each row's pre-update image: a

@@ -9518,6 +9518,69 @@ fn extended_query_binary_time_applies_typmod_and_rejects_out_of_range_values() {
 }
 
 #[test]
+fn update_returning_row_images_describe_is_read_only_and_preserves_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let path = dir.path().to_path_buf();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        bicdb_pgwire::handle_client(stream, path).unwrap();
+    });
+    let mut client = TcpStream::connect(address).unwrap();
+    startup(&mut client);
+    read_until_ready(&mut client);
+    send_query(
+        &mut client,
+        "CREATE TEMP TABLE row_image_wire (id integer PRIMARY KEY, note varchar(12));
+         INSERT INTO row_image_wire VALUES (1, 'before')",
+    );
+    read_query_rows(&mut client);
+    send_parse(
+        &mut client,
+        "row_image_update",
+        "UPDATE row_image_wire SET note = 'after' WHERE id=$1 RETURNING old.*, new.*",
+        &[23],
+    );
+    send_describe_statement(&mut client, "row_image_update");
+    send_sync(&mut client);
+    let mut fields = Vec::new();
+    loop {
+        let (tag, payload) = read_message(&mut client);
+        match tag {
+            b'T' => fields = parse_row_description_fields(&payload),
+            b'E' => panic!("server error: {}", String::from_utf8_lossy(&payload)),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert_eq!(fields.len(), 4);
+    let oid = fields[0].table_oid;
+    assert!(oid > 0);
+    assert_eq!(
+        fields,
+        [
+            RowDescriptionField::new("id", oid, 1, 23, 4, -1, 0),
+            RowDescriptionField::new("note", oid, 2, 1043, -1, 16, 0),
+            RowDescriptionField::new("id", oid, 1, 23, 4, -1, 0),
+            RowDescriptionField::new("note", oid, 2, 1043, -1, 16, 0),
+        ],
+    );
+    send_query(&mut client, "SELECT note FROM row_image_wire");
+    assert_eq!(read_query_rows(&mut client), [vec!["before"]]);
+
+    send_bind(&mut client, "", "row_image_update", &["1"]);
+    send_execute(&mut client, "");
+    send_sync(&mut client);
+    assert_eq!(
+        read_query_rows(&mut client),
+        [vec!["1", "before", "1", "after"]],
+    );
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn row_description_matches_postgres_column_origin_and_type_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

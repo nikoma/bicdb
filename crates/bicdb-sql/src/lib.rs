@@ -243,6 +243,8 @@ mod window_exclusion;
 pub use statement_context::SqlDescriptionScope;
 mod session;
 pub use session::*;
+mod update_row_images;
+pub use update_row_images::postgres_update_row_images_describe_sql;
 mod runtime;
 pub use runtime::*;
 mod application_copy;

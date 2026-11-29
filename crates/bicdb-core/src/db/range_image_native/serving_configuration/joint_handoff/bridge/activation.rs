@@ -4,6 +4,7 @@
 use super::*;
 mod continuity;
 mod recovery;
+mod recovery_intent;
 use crate::distribution_range_handoff::{
     NativeJointActivationAdmission, NativeJointDecisionData, NativeJointPreparedServingVoteData,
 };

@@ -47,6 +47,8 @@ const MAX_SHORT_COMMIT_REDRIVES: u32 = 20;
 enum Tail {
     /// Recovered forward (Fence, Certify, Apply, ...).
     Forward,
+    /// The original append also left this open an exact next Pending.
+    ForwardPending,
     /// The leader's own Commit round is finished first (own Commit vote,
     /// then the original Commit re-sent to every other voter), then the
     /// command is recovered forward like `Forward`.
@@ -465,13 +467,13 @@ impl NativeHotRecoveryMaintenance {
         &self,
         range: &crate::RangeDescriptor,
         nonce: Uuid,
+        purpose: &MetadataRecoveryRolePurpose,
         token: &CancellationToken,
     ) -> Result<RecoveryRoleAdmission> {
         self.live(token)?;
         let actor = self.source.transport.local_metadata_read_participant();
         let business = Uuid::now_v7();
         let challenge = Uuid::now_v7();
-        let purpose = MetadataRecoveryRolePurpose::NormalRecovery;
         let witness = self.source.provider.witness_recovery_role(
             &actor,
             business,
@@ -491,8 +493,74 @@ impl NativeHotRecoveryMaintenance {
             range.epoch,
             nonce,
             challenge,
-            &purpose,
+            purpose,
         )
+    }
+    fn fresh_role_for_scope(
+        &self,
+        range: &crate::RangeDescriptor,
+        scope: &RecoveryFenceScope,
+        parent: &CancellationToken,
+    ) -> Result<RecoveryRoleAdmission> {
+        let role = self.fresh_role(range, scope.recovery_nonce, &scope.purpose, parent)?;
+        scope.require_role(&role)?;
+        Ok(role)
+    }
+    fn fresh_forward_pending_role(
+        &self,
+        range: &crate::RangeDescriptor,
+        command: &RangeWriteCommand,
+        nonce: Uuid,
+        parent: &CancellationToken,
+    ) -> Result<RecoveryRoleAdmission> {
+        self.live(parent)?;
+        let decision = {
+            let service = self
+                .source
+                .service
+                .try_lock()
+                .ok_or_else(|| invalid("hot recovery intent actual service busy"))?;
+            let db = self
+                .source
+                .database
+                .try_read()
+                .ok_or_else(|| invalid("hot recovery intent actual DB busy"))?;
+            service.with_writer_data_domain_store(&db, |store| {
+                db.observe_hot_joint_recovery_intent(store, range, command, parent)
+            })?
+        };
+        let purpose =
+            decision
+                .as_ref()
+                .map_or(MetadataRecoveryRolePurpose::NormalRecovery, |decision| {
+                    MetadataRecoveryRolePurpose::CurrentJointRecovery {
+                        joint_decision_sha256: decision.checksum_sha256().into(),
+                    }
+                });
+        let role = self.fresh_role(range, nonce, &purpose, parent)?;
+        if let Some(decision) = decision {
+            let members = role.member_credentials();
+            if crate::distribution_native_read::canonical_range(role.current_range())
+                != crate::distribution_native_read::canonical_range(decision.activation_range())
+                || role.restore_activation() != decision.restore_activation()
+                || role.expected_schema_sha256() != Some(decision.schema_sha256())
+                || members.len() != decision.new_members().len()
+                || decision.new_members().iter().any(|(id, expected)| {
+                    members.get(id).is_none_or(|member| {
+                        member.incarnation != expected.incarnation
+                            || member.active_certificate_sha256 != expected.tls_certificate_sha256
+                            || member.pending_certificate_sha256
+                                != expected.pending_tls_certificate_sha256
+                    })
+                })
+            {
+                return Err(invalid(
+                    "hot recovery role differs from the protected joint decision",
+                ));
+            }
+        }
+        role.require_live_request()?;
+        Ok(role)
     }
     /// The command to recover and how.
     fn candidate(
@@ -603,7 +671,7 @@ impl NativeHotRecoveryMaintenance {
             ));
         }
         self.live(token)?;
-        Ok(Some((entry.command, Tail::Forward)))
+        Ok(Some((entry.command, Tail::ForwardPending)))
     }
     fn joined_unmaterialized_candidate(
         &self,
@@ -1051,7 +1119,7 @@ impl NativeHotRecoveryMaintenance {
             state.cursor = (at + 1) % ranges.len();
             self.trace_joined("candidate_selected", || {
                 let recovery = match &tail {
-                    Tail::Forward => "forward",
+                    Tail::Forward | Tail::ForwardPending => "forward",
                     Tail::Redrive => "redrive",
                     Tail::Abort => "abort",
                     Tail::AbortWithNoEffect(_) => "abort_with_durable_no_effect",
@@ -1063,6 +1131,7 @@ impl NativeHotRecoveryMaintenance {
             });
             let abort = matches!(tail, Tail::Abort | Tail::AbortWithNoEffect(_));
             let commit_redriven = matches!(tail, Tail::Redrive);
+            let own_live_pending = matches!(tail, Tail::ForwardPending) && !self.source.reopened;
             if commit_redriven {
                 // BEFORE the fence: every member's Commit refuses while a
                 // recovery context of the range is active.
@@ -1123,9 +1192,18 @@ impl NativeHotRecoveryMaintenance {
             } else {
                 None
             };
-            let admitted = self
-                .fresh_role(&range, Uuid::now_v7(), parent)
-                .and_then(|role| RecoveryFenceScope::from_role(&role).map(|scope| (role, scope)));
+            let nonce = Uuid::now_v7();
+            let admitted = if own_live_pending {
+                self.fresh_forward_pending_role(&range, &command, nonce, parent)
+            } else {
+                self.fresh_role(
+                    &range,
+                    nonce,
+                    &MetadataRecoveryRolePurpose::NormalRecovery,
+                    parent,
+                )
+            }
+            .and_then(|role| RecoveryFenceScope::from_role(&role).map(|scope| (role, scope)));
             self.trace_joined("candidate_admission", || match &admitted {
                 Ok(_) => format!("command_index={} role_observed", command.index),
                 Err(error) => format!(
@@ -1291,8 +1369,7 @@ impl NativeHotRecoveryMaintenance {
             parent,
         )?;
         // Reacquired actual role, never a cached topology/phase counter.
-        let role = self.fresh_role(&job.range, job.scope.recovery_nonce, parent)?;
-        job.scope.require_role(&role)?;
+        let role = self.fresh_role_for_scope(&job.range, &job.scope, parent)?;
         let phase_parent = parent.child_with_deadline(role.deadline());
         // Per attempt and phase: a transport cooldown may defer a peer only
         // while the origin plus a majority can be observed without it.
@@ -1310,7 +1387,7 @@ impl NativeHotRecoveryMaintenance {
                 if Self::remaining(&phase_parent)? < MIN_PHASE_START_MS {
                     return Err(crate::BicDbError::QueryTimedOut);
                 }
-                let fresh = self.fresh_role(&job.range, job.scope.recovery_nonce, &phase_parent)?;
+                let fresh = self.fresh_role_for_scope(&job.range, &job.scope, &phase_parent)?;
                 let retained_binding = job.replica_binding.is_some();
                 if job.replica_binding.is_none() {
                     job.replica_binding = Some(self.coordinator.capture_hot_replica_binding(
@@ -1388,8 +1465,7 @@ impl NativeHotRecoveryMaintenance {
             }
             if job.phase == Phase::AbortResolve {
                 self.run_abort_resolve(job, &phase_parent)?;
-                let fresh = self.fresh_role(&job.range, job.scope.recovery_nonce, &phase_parent)?;
-                job.scope.require_role(&fresh)?;
+                let fresh = self.fresh_role_for_scope(&job.range, &job.scope, &phase_parent)?;
                 held.require_actual_store_slot()?;
                 fresh.require_live_request()?;
                 job.position = 0;
@@ -1402,8 +1478,7 @@ impl NativeHotRecoveryMaintenance {
                 // This threshold schedules the NEXT real producer. It is NOT
                 // a QQ, role, recovered epoch or admission grant. Original
                 // origin success and all known semantic vetoes are mandatory.
-                let fresh = self.fresh_role(&job.range, job.scope.recovery_nonce, &phase_parent)?;
-                job.scope.require_role(&fresh)?;
+                let fresh = self.fresh_role_for_scope(&job.range, &job.scope, &phase_parent)?;
                 held.require_actual_store_slot()?;
                 if job.phase_observed.len() < job.members.len() / 2 + 1
                     || !job.phase_observed.contains(&self.source.node_id)
@@ -1877,7 +1952,12 @@ impl NativeHotRecoveryMaintenance {
         range: &crate::RangeDescriptor,
         parent: &CancellationToken,
     ) -> Result<RecoveryFenceScope> {
-        RecoveryFenceScope::from_role(&self.fresh_role(range, Uuid::now_v7(), parent)?)
+        RecoveryFenceScope::from_role(&self.fresh_role(
+            range,
+            Uuid::now_v7(),
+            &MetadataRecoveryRolePurpose::NormalRecovery,
+            parent,
+        )?)
     }
 }
 

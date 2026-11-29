@@ -151,8 +151,7 @@ impl NativeHotRecoveryMaintenance {
             // leader active_ranges reservation or engine latch crosses IO.
             for _ in 0..8 {
                 self.live(parent)?;
-                let role = self.fresh_role(&debt.range, debt.scope.recovery_nonce, parent)?;
-                debt.scope.require_role(&role)?;
+                let role = self.fresh_role_for_scope(&debt.range, &debt.scope, parent)?;
                 let phase_parent = parent.child_with_deadline(role.deadline());
                 self.coordinator.require_hot_replica_binding(
                     &self.runtime,
@@ -237,9 +236,7 @@ impl NativeHotRecoveryMaintenance {
                             &phase_parent,
                         )?;
                         self.live(&phase_parent)?;
-                        let fresh =
-                            self.fresh_role(&debt.range, debt.scope.recovery_nonce, parent)?;
-                        debt.scope.require_role(&fresh)?;
+                        let fresh = self.fresh_role_for_scope(&debt.range, &debt.scope, parent)?;
                         self.coordinator.require_hot_replica_binding(
                             &self.runtime,
                             &self.host,

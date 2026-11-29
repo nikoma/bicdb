@@ -255,12 +255,9 @@ fn repeat_pause(repeated: u32) -> Duration {
 /// about 3 s, and a busy refusal is repeated without bound inside the phase.
 /// So one, at the price of about 0.4 s on a fast host.
 const WINDOWED_STEPS_AT_ONCE: usize = 1;
-/// How many members are asked at once for a preparation (the member's own
-/// local work) or the read-only release observation.
-/// Three at once were measured at 0.33 s and 0.62 s where one after the
-/// other needs 0.65 s and 1.0 s. Not more than the measured three: every
-/// request takes metadata reads on the metadata leader, which admits four
-/// at a time and refuses the rest as busy.
+/// Fan out read-only release observations. Three at once took 0.62 s
+/// against 1.0 s serially. The leader admits four concurrent metadata
+/// reads and refuses additional reads as busy.
 const LIGHT_STEPS_AT_ONCE: usize = 3;
 
 /// One independent exchange per member, each on its own scoped thread; all
@@ -3004,12 +3001,14 @@ impl RemoteJoinedHandoffBackend {
             decision_sha256: decision_sha256.to_owned(),
         };
         let phase = bounded(parent, BRIDGE_PHASE);
-        // A preparation is the member's own local work: three at a time.
+        // Cold preparations can saturate the shared host and metadata
+        // leader. Three in parallel exhausted four request windows each;
+        // each finished in under four seconds when driven on its own.
         self.complete_bridge_steps(
             members,
             decision,
             new,
-            LIGHT_STEPS_AT_ONCE,
+            1,
             &operation,
             &phase,
             "bridge preparation",

@@ -1118,7 +1118,7 @@ impl RangeWriteStore {
         self.require_no_image_install(scope.range_id)?;
         self.preflight_recovery_nonce_fields(scope)
     }
-    fn preflight_recovery_nonce_fields(&self, scope: &RecoveryFenceScope) -> Result<()> {
+    pub(super) fn preflight_recovery_nonce_fields(&self, scope: &RecoveryFenceScope) -> Result<()> {
         scope.validate()?;
         if let Some(old) = self.catalog.recovery_fences.get(&scope.range_id) {
             if scope.range_epoch < old.scope.range_epoch

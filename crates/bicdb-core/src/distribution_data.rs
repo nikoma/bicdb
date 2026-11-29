@@ -1311,7 +1311,7 @@ impl ClusterDataNodeService {
             crate::distribution_range_recovery::fence_trace::mark("preflight-joint-domain-begin");
             // FENCE_TRACE_END
             let fact = if let Some(frozen) = frozen {
-                db.observe_fenced_current_joint_recovery_domain(
+                db.observe_current_joint_recovery_domain_for_fence(
                     &self.range_writes,
                     role,
                     scope,
@@ -1319,6 +1319,15 @@ impl ClusterDataNodeService {
                     cancellation,
                 )?
             } else {
+                if self.preflight_native_pending_joint_drain(
+                    &db,
+                    role,
+                    &native,
+                    scope,
+                    cancellation,
+                )? {
+                    return Ok(());
+                }
                 db.observe_current_joint_recovery_domain(
                     &self.range_writes,
                     scope.range_id,
@@ -1335,12 +1344,69 @@ impl ClusterDataNodeService {
             #[cfg(test)]
             crate::distribution_range_recovery::fence_trace::mark("preflight-joint-store-begin");
             // FENCE_TRACE_END
-            self.range_writes
-                .preflight_current_joint_recovery(&db, role, &native, scope, &fact, frozen)
+            self.range_writes.preflight_current_joint_recovery(
+                &db,
+                role,
+                &native,
+                scope,
+                &fact,
+                frozen,
+                cancellation,
+            )
         } else {
             self.range_writes
                 .preflight_recovery_fence(role, &native, scope)
         }
+    }
+
+    fn preflight_native_pending_joint_drain(
+        &self,
+        db: &crate::BicDb,
+        role: &crate::distribution_range_recovery::RecoveryRoleAdmission,
+        native: &crate::db::NativeRecoveryAdmission,
+        scope: &crate::distribution_range_consensus::RecoveryFenceScope,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<bool> {
+        if role.local_node_id() != &role.current_range().leader {
+            return Ok(false);
+        }
+        let prefix = db.native_range_prefix_observation(scope.range_id)?;
+        let Some(index) = prefix
+            .pending_command_index
+            .filter(|_| prefix.materialized_pending_index.is_none() && !prefix.invalidated)
+        else {
+            return Ok(false);
+        };
+        let command = db
+            .native_abort_slot_command(scope.range_id, index)?
+            .ok_or_else(|| data_error("joint Pending drain lacks the original local slot"))?;
+        let probe = self
+            .range_writes
+            .probe(scope.range_id, scope.range_epoch, index)?;
+        if !probe.entry.is_some_and(|entry| {
+            entry.command == command
+                && matches!(
+                    entry.state,
+                    RangeWriteState::QuorumCommitted | RangeWriteState::Applied
+                )
+        }) || !self.range_writes.has_native_abort_attempt(&command)?
+        {
+            return Err(data_error(
+                "joint Pending drain lacks the original committed command",
+            ));
+        }
+        let decision = db
+            .observe_hot_joint_recovery_intent(
+                &self.range_writes,
+                role.current_range(),
+                &command,
+                cancellation,
+            )?
+            .ok_or_else(|| data_error("joint Pending drain lacks the protected activation"))?;
+        self.range_writes
+            .preflight_current_joint_pending_drain(role, native, scope, &decision)?;
+        cancellation.check()?;
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1555,7 +1621,7 @@ impl ClusterDataNodeService {
             #[cfg(test)]
             crate::distribution_range_recovery::fence_trace::mark("fence-joint-domain-begin");
             // FENCE_TRACE_END
-            let fact = db.observe_fenced_current_joint_recovery_domain(
+            let fact = db.observe_current_joint_recovery_domain_for_fence(
                 &self.range_writes,
                 role,
                 scope,
@@ -1574,7 +1640,15 @@ impl ClusterDataNodeService {
             // FENCE_TRACE_END
             self.range_writes
                 .current_mut()
-                .fence_current_joint_recovery(&db, role, &native, scope, &fact, frozen)?;
+                .fence_current_joint_recovery(
+                    &db,
+                    role,
+                    &native,
+                    scope,
+                    &fact,
+                    frozen,
+                    cancellation,
+                )?;
         } else {
             self.range_writes
                 .current_mut()

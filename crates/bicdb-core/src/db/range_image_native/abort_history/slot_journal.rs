@@ -74,6 +74,22 @@ pub(crate) struct NativeAbortSlotIdentity {
     birth: NativeDatabaseBirth,
     store_id: Uuid,
 }
+impl NativeAbortSlotIdentity {
+    pub(crate) fn store_id(&self) -> Uuid {
+        self.store_id
+    }
+}
+fn require_abort_slot_birth(birth: &NativeDatabaseBirth) -> Result<()> {
+    if birth.abort_protocol_version != Some(1)
+        || birth.format_version != 2
+        || birth.metadata_initialization_version != Some(1)
+    {
+        return Err(invalid(
+            "abort slot requires actual from-birth enforced eligibility",
+        ));
+    }
+    Ok(())
+}
 impl BicDb {
     pub(crate) fn native_abort_slot_identity(&self) -> Result<NativeAbortSlotIdentity> {
         let (birth, store_id) = self.abort_slot_identity()?;
@@ -82,6 +98,22 @@ impl BicDb {
             birth,
             store_id,
         })
+    }
+    /// Fresh abort catalogue and slot-reader identity for one proof pass.
+    /// A legacy DB has no protected abort protocol. An enrolled DB must
+    /// verify the full persisted catalogue even if its slot inventory is empty.
+    pub(crate) fn observe_native_abort_slot_identity(
+        &self,
+    ) -> Result<Option<NativeAbortSlotIdentity>> {
+        let Some((birth, store_id)) = self.observe_native_abort_catalogue_identity()? else {
+            return Ok(None);
+        };
+        require_abort_slot_birth(&birth)?;
+        Ok(Some(NativeAbortSlotIdentity {
+            incarnation: self.incarnation_id().to_owned(),
+            birth,
+            store_id,
+        }))
     }
     fn require_own_slot_identity<'i>(
         &self,
@@ -98,14 +130,7 @@ impl BicDb {
         let birth = self
             .read_native_birth()?
             .ok_or_else(|| invalid("abort slot lacks actual native birth"))?;
-        if birth.abort_protocol_version != Some(1)
-            || birth.format_version != 2
-            || birth.metadata_initialization_version != Some(1)
-        {
-            return Err(invalid(
-                "abort slot requires actual from-birth enforced eligibility",
-            ));
-        }
+        require_abort_slot_birth(&birth)?;
         let store = self
             .native_abort_catalogue_store_id()?
             .ok_or_else(|| invalid("native slot catalogue not registered"))?;

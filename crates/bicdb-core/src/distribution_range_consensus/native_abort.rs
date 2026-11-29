@@ -662,16 +662,13 @@ impl RangeWriteStore {
         actual_native_r: u64,
         read: AbortReadValidation<'_, '_>,
     ) -> Result<()> {
-        self.require_actual_abort_catalogue(db)?;
-        if db.native_abort_catalogue_store_id()?.is_none() {
+        // Compare the Store against the very observation used to read the
+        // slots and promises. Entry and exit each take their own observation.
+        let identity = db.observe_native_abort_slot_identity()?;
+        self.require_actual_abort_store_id(identity.as_ref().map(|identity| identity.store_id()))?;
+        let Some(identity) = identity else {
             return Ok(());
-        }
-        // Read and check the slot identity (birth, StoreID against the whole
-        // on-disk range catalogue) ONCE for this check: each slot and promise
-        // record below is still read and validated against it. Re-reading the
-        // catalogue per slot made every Strong read probe quadratic in the
-        // writes this node ever prepared.
-        let identity = db.native_abort_slot_identity()?;
+        };
         let actual = db.native_abort_slot_inventory_for(&identity)?;
         let actual = actual
             .iter()
@@ -741,7 +738,9 @@ impl RangeWriteStore {
         Ok(())
     }
     pub(crate) fn require_actual_abort_catalogue(&self, database: &crate::BicDb) -> Result<()> {
-        let actual = database.native_abort_catalogue_store_id()?;
+        self.require_actual_abort_store_id(database.native_abort_catalogue_store_id()?)
+    }
+    fn require_actual_abort_store_id(&self, actual: Option<Uuid>) -> Result<()> {
         if actual
             != self
                 .catalog

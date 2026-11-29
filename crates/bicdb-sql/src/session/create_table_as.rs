@@ -327,6 +327,24 @@ impl SqlSession<'_> {
     fn create_table_as_inner(&mut self, request: &CreateTableAs, table: &str) -> Result<SqlResult> {
         let source = if request.with_data {
             self.execute_query(&request.query)?
+        } else if !oracle::simple_case::enabled() && supports_ctas_metadata_only(&request.query) {
+            // Build the descriptor without invoking the executor, even for
+            // a set-returning or volatile projection.
+            let _allowances = crate::column_privileges::AllowanceScope::enter();
+            let engine = self.sql_engine();
+            engine.require_query_exact_decimal_units(&request.query)?;
+            engine.require_from_relations_readable(&request.query)?;
+            validate_comparison_signatures(&engine, ComparisonStatement::Query(&request.query))?;
+            let columns = engine
+                .query_describe_output_columns(&request.query)
+                .filter(|columns| columns.iter().all(|(_, ty)| ty.is_some()))
+                .ok_or_else(|| {
+                    SqlError::Unsupported(
+                        "CREATE TABLE AS WITH NO DATA could not bind its source columns".into(),
+                    )
+                })?;
+            let (names, types) = columns.into_iter().unzip();
+            SqlResult::new(names, Vec::new()).with_column_types(types)
         } else {
             self.execute_query(&without_rows(&request.query))?
         };
@@ -405,6 +423,31 @@ impl SqlSession<'_> {
     }
 }
 
+/// Initial no-data Describe support is a SELECT with no FROM, CTE,
+/// subquery, or locks. In particular we do not walk permission checks for a
+/// table through a scalar subquery whose executor will never start.
+fn supports_ctas_metadata_only(query: &Query) -> bool {
+    if query.with.is_some()
+        || !query.locks.is_empty()
+        || !matches!(query.body.as_ref(), SetExpr::Select(select)
+            if select.from.is_empty() && select.into.is_none())
+    {
+        return false;
+    }
+    use sqlparser::ast::{Visit, Visitor};
+    struct NestedQueries(bool);
+    impl Visitor for NestedQueries {
+        type Break = ();
+        fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+            if std::mem::replace(&mut self.0, true) {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    query.visit(&mut NestedQueries(false)).is_continue()
+}
+
 pub(crate) struct RawCreateTableAs {
     /// `CREATE ... TABLE name AS query`, without the column list and the
     /// `WITH [NO] DATA` suffix.
@@ -432,12 +475,129 @@ fn keyword_is(token: &TokenWithSpan, keyword: &str) -> bool {
         if value.eq_ignore_ascii_case(keyword))
 }
 
-/// Recognizes `CREATE [TEMP|TEMPORARY|LOCAL TEMP|GLOBAL TEMP] TABLE [IF NOT
-/// EXISTS] name [(col, ...)] AS query [WITH [NO] DATA]` when it uses a form
-/// sqlparser cannot read (a column-name list or the data clause).
+struct RawCreateTableAsParts<'a> {
+    table_head: &'a str,
+    table_head_with_columns: &'a str,
+    on_commit: Option<&'static str>,
+    source: &'a str,
+    column_names: Vec<String>,
+    with_data: bool,
+    execute: bool,
+    if_not_exists: bool,
+}
+
+impl RawCreateTableAsParts<'_> {
+    fn head_with_on_commit(&self) -> String {
+        match self.on_commit {
+            Some(on_commit) => format!("{} {on_commit}", self.table_head),
+            None => self.table_head.to_owned(),
+        }
+    }
+}
+
+/// Recognizes the CREATE TABLE AS forms sqlparser cannot read in one pass.
 pub(crate) fn raw_create_table_as(sql: &str) -> Option<RawCreateTableAs> {
+    let parts = raw_create_table_as_parts(sql)?;
+    if parts.execute {
+        return None;
+    }
+    Some(RawCreateTableAs {
+        sql: format!("{} AS {}", parts.head_with_on_commit(), parts.source),
+        column_names: parts.column_names,
+        with_data: parts.with_data,
+    })
+}
+
+/// A tokenized CREATE TABLE AS EXECUTE header and its original EXECUTE body.
+/// The host resolves the prepared statement in the current connection.
+#[doc(hidden)]
+pub struct PreparedCreateTableAs<'a>(RawCreateTableAsParts<'a>);
+
+impl<'a> PreparedCreateTableAs<'a> {
+    pub fn parse(sql: &'a str) -> Result<Option<Self>> {
+        let Some(parts) = raw_create_table_as_parts(sql) else {
+            return Ok(None);
+        };
+        if !parts.execute || split_sql_statements(sql).len() != 1 {
+            return Ok(None);
+        }
+        // PostgreSQL checks existence before looking up or binding EXECUTE.
+        // This host route resolves the prepared body before creating a table.
+        if parts.if_not_exists {
+            return Err(SqlError::Unsupported(
+                "CREATE TABLE IF NOT EXISTS AS EXECUTE is not supported".into(),
+            ));
+        }
+        Ok(Some(Self(parts)))
+    }
+
+    pub fn execute_sql(&self) -> &'a str {
+        self.0.source
+    }
+
+    pub fn with_data(&self) -> bool {
+        self.0.with_data
+    }
+
+    /// Place one validated SELECT into the ordinary CTAS path. Render its AST
+    /// so comments or a trailing terminator cannot consume the data clause.
+    pub fn bind_select(&self, sql: &str) -> Result<String> {
+        let statements = parse_statements(sql)?;
+        let [Statement::Query(query)] = statements.as_slice() else {
+            return Err(ctas_error(
+                "42809",
+                "prepared statement is not a SELECT".into(),
+            ));
+        };
+        if !matches!(query.body.as_ref(), SetExpr::Select(_))
+            || query_has_into(query)
+            || prepared_ctas_query_writes(query)
+        {
+            return Err(ctas_error(
+                "42809",
+                "prepared statement is not a SELECT".into(),
+            ));
+        }
+        if !self.with_data() && !supports_ctas_metadata_only(query) {
+            return Err(SqlError::Unsupported(
+                "CREATE TABLE AS EXECUTE WITH NO DATA requires a SELECT without FROM, subqueries, or CTEs".into(),
+            ));
+        }
+        let parts = &self.0;
+        let head = parts.table_head_with_columns;
+        let on_commit = parts.on_commit.unwrap_or("");
+        let bound_query = crate::sql_text::sql_text(query.as_ref());
+        let data = if parts.with_data {
+            "WITH DATA"
+        } else {
+            "WITH NO DATA"
+        };
+        Ok(format!("{head} {on_commit} AS {bound_query} {data}"))
+    }
+}
+
+fn prepared_ctas_query_writes(query: &Query) -> bool {
+    use sqlparser::ast::{Visit, Visitor};
+    struct Writes;
+    impl Visitor for Writes {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            if query_may_write(query) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+    query.visit(&mut Writes).is_break()
+}
+
+fn raw_create_table_as_parts(sql: &str) -> Option<RawCreateTableAsParts<'_>> {
     let head = sql.trim_start();
-    if head.len() < 6 || !head[..6].eq_ignore_ascii_case("create") {
+    if head
+        .get(..6)
+        .is_none_or(|prefix| !prefix.eq_ignore_ascii_case("create"))
+    {
         return None;
     }
     let upper = sql.to_ascii_uppercase();
@@ -469,7 +629,8 @@ pub(crate) fn raw_create_table_as(sql: &str) -> Option<RawCreateTableAs> {
         return None;
     }
     index += 1;
-    if next_is(index, "IF") {
+    let if_not_exists = next_is(index, "IF");
+    if if_not_exists {
         if !(next_is(index + 1, "NOT") && next_is(index + 2, "EXISTS")) {
             return None;
         }
@@ -510,6 +671,7 @@ pub(crate) fn raw_create_table_as(sql: &str) -> Option<RawCreateTableAs> {
             }
         }
     }
+    let columns_end_token = solid.get(index - 1)?;
     // `ON COMMIT {DROP | DELETE ROWS | PRESERVE ROWS}` before AS.
     let mut on_commit = None;
     if next_is(index, "ON") && next_is(index + 1, "COMMIT") {
@@ -530,10 +692,7 @@ pub(crate) fn raw_create_table_as(sql: &str) -> Option<RawCreateTableAs> {
         return None;
     }
     let as_token = solid.get(index)?;
-    // `AS EXECUTE name` is a different statement form.
-    if next_is(index + 1, "EXECUTE") {
-        return None;
-    }
+    let execute = next_is(index + 1, "EXECUTE");
     let mut end = solid.len();
     while end > index + 1 && matches!(solid[end - 1].token, Token::SemiColon) {
         end -= 1;
@@ -551,12 +710,13 @@ pub(crate) fn raw_create_table_as(sql: &str) -> Option<RawCreateTableAs> {
             data_clause = Some(end - 3);
         }
     }
-    if column_names.is_empty() && data_clause.is_none() && on_commit.is_none() {
+    if !execute && column_names.is_empty() && data_clause.is_none() && on_commit.is_none() {
         return None;
     }
     let mut line_starts = vec![0];
     line_starts.extend(sql.match_indices('\n').map(|(offset, _)| offset + 1));
     let name_end = byte_offset(sql, &line_starts, name_end_token.span.end)?;
+    let columns_end = byte_offset(sql, &line_starts, columns_end_token.span.end)?;
     let query_start = byte_offset(sql, &line_starts, as_token.span.end)?;
     let query_end = match data_clause {
         Some(position) => byte_offset(sql, &line_starts, solid[position].span.start)?,
@@ -565,17 +725,14 @@ pub(crate) fn raw_create_table_as(sql: &str) -> Option<RawCreateTableAs> {
     if query_start >= query_end {
         return None;
     }
-    let rewritten = format!(
-        "{}{} AS {}",
-        sql.get(..name_end)?,
-        on_commit
-            .map(|clause| format!(" {clause}"))
-            .unwrap_or_default(),
-        sql.get(query_start..query_end)?.trim()
-    );
-    Some(RawCreateTableAs {
-        sql: rewritten,
+    Some(RawCreateTableAsParts {
+        table_head: sql.get(..name_end)?,
+        table_head_with_columns: sql.get(..columns_end)?,
+        on_commit,
+        source: sql.get(query_start..query_end)?.trim(),
         column_names,
         with_data,
+        execute,
+        if_not_exists,
     })
 }

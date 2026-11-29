@@ -654,7 +654,26 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
         let Some((schema_columns, _)) = self.engine.relation_table_columns(&table, &[]) else {
             return;
         };
-        let target_types = if insert.columns.is_empty() {
+        let indirection = if crate::session::insert_targets::has_insert_indirection(insert) {
+            let table = resolve_session_relation_name_if_exists(self.engine.db_ref(), &table);
+            load_schema_shared(self.engine.db_ref(), &table)
+                .ok()
+                .flatten()
+                .and_then(|schema| {
+                    crate::session::insert_targets::InsertTargets::bind(&table, &schema, insert)
+                        .ok()
+                        .flatten()
+                })
+        } else {
+            None
+        };
+        let target_types = if let Some(indirection) = indirection {
+            indirection
+                .targets
+                .into_iter()
+                .map(|target| Some(target.value_type.pg_type))
+                .collect()
+        } else if insert.columns.is_empty() {
             schema_columns
                 .iter()
                 .map(|(_, pg_type)| pg_type.clone())
@@ -4420,6 +4439,7 @@ pub(crate) type SharedBoundContextCache = Rc<RefCell<BTreeMap<Vec<String>, Bound
 pub struct SqlEngine<'db> {
     pub(crate) db: &'db BicDb,
     pub(crate) tx: Option<&'db Transaction>,
+    pub(crate) in_subtransaction: bool,
     /// Preserve physical heap identities only while materializing locking reads.
     pub(crate) heap_lock_identity: bool,
     pub(crate) settings: SqlSettings,
@@ -4706,6 +4726,7 @@ impl<'db> SqlEngine<'db> {
             fts_limits: bicdb_core::FtsQueryLimits::UNLIMITED,
             routine_host: None,
             sequence_values: None,
+            in_subtransaction: false,
         }
     }
 
@@ -4745,6 +4766,7 @@ impl<'db> SqlEngine<'db> {
             fts_limits: bicdb_core::FtsQueryLimits::UNLIMITED,
             routine_host: None,
             sequence_values: None,
+            in_subtransaction: false,
         }
     }
 
@@ -4805,6 +4827,7 @@ impl<'db> SqlEngine<'db> {
             fts_limits,
             routine_host: None,
             sequence_values: None,
+            in_subtransaction: false,
         }
     }
 
@@ -4846,6 +4869,7 @@ impl<'db> SqlEngine<'db> {
             fts_limits: bicdb_core::FtsQueryLimits::UNLIMITED,
             routine_host: None,
             sequence_values: None,
+            in_subtransaction: false,
         }
     }
 
@@ -5092,6 +5116,7 @@ impl<'db> SqlEngine<'db> {
             .with_routine_host(self.routine_host)
             .with_oracle_output(self.oracle_output.clone());
         engine.heap_lock_identity = self.heap_lock_identity;
+        engine.in_subtransaction = self.in_subtransaction;
         engine.app_exact_decimal_units = self.app_exact_decimal_units;
         engine.sequence_values.clone_from(&self.sequence_values);
         if engine.outer_row.is_none() {
@@ -6327,6 +6352,7 @@ impl<'db> SqlEngine<'db> {
             fts_limits: self.fts_limits,
             routine_host: self.routine_host,
             sequence_values: self.sequence_values.clone(),
+            in_subtransaction: self.in_subtransaction,
         }
     }
 }

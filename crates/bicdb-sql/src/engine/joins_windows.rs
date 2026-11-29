@@ -1997,6 +1997,9 @@ impl<'db> SqlEngine<'db> {
                 return Ok(value);
             }
         }
+        if let Some(value) = eval_integer_float8_call(function, &name, &args, &arg_types)? {
+            return Ok(value);
+        }
         if let Some(value) = eval_network_function_value(&name, &args, &arg_types)?
             .or(eval_user_range_function_value_for(
                 self.db_ref(),
@@ -2902,20 +2905,9 @@ impl<'db> SqlEngine<'db> {
         let raw_name = object_name(&function.name)?.to_ascii_lowercase();
         let name = raw_name.strip_prefix("pg_catalog.").unwrap_or(&raw_name);
         let args = function_args(function);
-        let aggregate = matches!(
-            name,
-            "count"
-                | "sum"
-                | "avg"
-                | "min"
-                | "max"
-                | "bool_and"
-                | "bool_or"
-                | "every"
-                | "array_agg"
-        )
-        .then(|| RowAggregate::from_function(function))
-        .transpose()?;
+        let aggregate = is_window_aggregate(name)
+            .then(|| RowAggregate::from_function(function))
+            .transpose()?;
         let ignore_nulls = matches!(function.null_treatment, Some(NullTreatment::IgnoreNulls));
         let mut rank = 1usize;
         let mut dense_rank = 1usize;
@@ -3100,8 +3092,7 @@ impl<'db> SqlEngine<'db> {
                         SqlValue::Null
                     }
                 }
-                "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every"
-                | "array_agg" => {
+                _ if aggregate.is_some() => {
                     let frame = self
                         .window_frame_range(spec, rows, context, partition, order_keys, position)?;
                     if let Some((frame_start, frame_end)) = frame {
@@ -3119,9 +3110,12 @@ impl<'db> SqlEngine<'db> {
                             })
                             .map(|target| rows[partition[target]].clone())
                             .collect::<Vec<_>>();
-                        if let Some(filter) = &function.filter {
-                            frame_rows =
-                                self.filter_bound_row_predicate(frame_rows, columns, filter)?;
+                        // The statistics reducer evaluates its own FILTER.
+                        if !is_statistical_window_aggregate(name) {
+                            if let Some(filter) = &function.filter {
+                                frame_rows =
+                                    self.filter_bound_row_predicate(frame_rows, columns, filter)?;
+                            }
                         }
                         aggregate
                             .as_ref()

@@ -6,6 +6,12 @@ enum IndexDdlTarget {
     Managed(bicdb_core::PagedConcurrentSqlIndex),
 }
 
+pub(crate) fn unsupported_reindex_index_scope() -> SqlError {
+    SqlError::Unsupported(
+        "REINDEX INDEX supports standalone, blocking rebuilds in the existing tablespace".into(),
+    )
+}
+
 fn unsupported_reindex_inventory() -> SqlError {
     SqlError::Unsupported(
         "REINDEX requires ordinary SQL tables with directly backed B-trees".into(),
@@ -182,6 +188,9 @@ impl<'db> SqlSession<'db> {
         let (index, table) = match self.resolve_index_ddl_target(name)? {
             Some(IndexDdlTarget::Ordinary(index, table)) => (index, table),
             Some(IndexDdlTarget::Managed(index)) => {
+                if self.tx.is_some() {
+                    return Err(unsupported_reindex_index_scope());
+                }
                 self.require_reindex_maintain(
                     &index.identity.index_name,
                     &index.definition.collection,
@@ -210,6 +219,7 @@ impl<'db> SqlSession<'db> {
         let storage_mode = db.format_metadata()?.storage_mode;
         let namespace = relation_catalog_namespace(db, &table)?;
         let storage = sql_index_storage_name(&namespace, &index);
+        let owner = self.fresh_index_reindex_owner(&table, &namespace, &index, &storage, oid)?;
         let Some(definition) = db
             .index_definitions()
             .into_iter()
@@ -217,6 +227,9 @@ impl<'db> SqlSession<'db> {
         else {
             return Err(unsupported());
         };
+        if owner.is_some() && definition.kind != IndexKind::BTree {
+            return Err(unsupported_reindex_index_scope());
+        }
         if storage_mode == bicdb_core::StorageMode::ServerPaged
             && definition.kind == IndexKind::FullText
         {
@@ -229,7 +242,7 @@ impl<'db> SqlSession<'db> {
         let valid = match storage_mode {
             bicdb_core::StorageMode::EmbeddedMemory => db.rebuild_index(&storage)?.valid,
             bicdb_core::StorageMode::ServerPaged => {
-                db.rebuild_paged_btree_index(&storage, None)?
+                db.rebuild_paged_btree_index(&storage, owner)?
                     .verification
                     .valid
             }
@@ -241,6 +254,73 @@ impl<'db> SqlSession<'db> {
             );
         }
         Ok(())
+    }
+
+    fn fresh_index_reindex_owner(
+        &self,
+        table: &str,
+        namespace: &str,
+        index: &str,
+        storage: &str,
+        oid: i64,
+    ) -> Result<Option<bicdb_core::TransactionId>> {
+        let Some(tx) = self.tx.as_ref() else {
+            return Ok(None);
+        };
+        if !self.implicit_simple_batch
+            || self.in_subtransaction()
+            || tx.has_pending_writes(table)
+            || oid != secondary_index_oid(namespace, index)
+        {
+            return Err(unsupported_reindex_index_scope());
+        }
+        let schema =
+            load_schema(self.db_ref(), table)?.ok_or_else(unsupported_reindex_index_scope)?;
+        if schema.schema_name != namespace
+            || schema.partitioning.is_some()
+            || schema.partition_of.is_some()
+            || schema.oracle_partitioning.is_some()
+            || schema.unlogged
+            || crate::search_path::is_temp_schema(namespace)
+            || !schema.indexes.iter().any(|candidate| {
+                candidate.name == index
+                    && candidate.access_method == "btree"
+                    && !candidate.metadata_only
+                    && !candidate.partition_only
+                    && candidate.partition_parent.is_none()
+                    && candidate.internal_index_names.is_empty()
+            })
+        {
+            return Err(unsupported_reindex_index_scope());
+        }
+
+        // The complete batch undo must still own removal of this collection
+        // and this index. DDL that can move or restore either one breaks the
+        // proof based on the original creation entries.
+        let [DdlUndo::DropCollection {
+            name,
+            creation_intent: None,
+            creation_receipt: None,
+        }, DdlUndo::DeleteSchema { table: schema_name }, index_undo @ ..] =
+            self.ddl_undo.as_slice()
+        else {
+            return Err(unsupported_reindex_index_scope());
+        };
+        if name != table || schema_name != table {
+            return Err(unsupported_reindex_index_scope());
+        }
+        let mut owns_index = false;
+        for undo in index_undo {
+            match undo {
+                DdlUndo::DropIndex { name } => owns_index |= name == storage,
+                DdlUndo::RestoreSchema { schema } if schema.name == table => {}
+                _ => return Err(unsupported_reindex_index_scope()),
+            }
+        }
+        if !owns_index {
+            return Err(unsupported_reindex_index_scope());
+        }
+        Ok(Some(tx.id()))
     }
 
     fn require_reindex_maintain(&self, index: &str, table: &str) -> Result<()> {

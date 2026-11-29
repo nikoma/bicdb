@@ -139,8 +139,12 @@ impl KeyWait<'_> {
     pub(super) fn wait_for(
         &self,
         shard: &mut parking_lot::MutexGuard<'_, FxHashMap<RecordLockKey, TransactionId>>,
+        remaining: Option<Duration>,
     ) -> bool {
         let mut duration = wait_period();
+        if let Some(remaining) = remaining {
+            duration = duration.min(remaining);
+        }
         if let Some(deadline) = self.deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -232,7 +236,7 @@ mod tests {
         let mut registration = table.register(&key, 0);
         registration.deadline = Some(Instant::now());
         let mut shard = table.shards[0].lock();
-        assert!(!registration.wait_for(&mut shard));
+        assert!(!registration.wait_for(&mut shard, None));
     }
 
     #[test]

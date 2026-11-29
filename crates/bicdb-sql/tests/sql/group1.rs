@@ -2320,6 +2320,108 @@ fn integer_division_and_integer_casts_follow_postgres_numeric_semantics() {
 }
 
 #[test]
+fn postgres_float8_integer_calls_use_rows_and_respect_routine_search_path() {
+    let (_dir, mut db) = empty_test_db();
+    let mut session = SqlSession::new(&mut db);
+    for sql in [
+        "CREATE TABLE INT8_TBL (q1 bigint, q2 bigint)",
+        "INSERT INTO INT8_TBL VALUES
+            (123, 456), (123, 4567890123456789), (4567890123456789, 123),
+            (4567890123456789, 4567890123456789), (4567890123456789, -4567890123456789)",
+    ] {
+        session.execute(sql).unwrap();
+    }
+    for (sql, expected) in [
+        (
+            "SELECT q1, float8(q1) FROM INT8_TBL",
+            vec![
+                123,
+                123,
+                4567890123456789,
+                4567890123456789,
+                4567890123456789,
+            ],
+        ),
+        (
+            "SELECT q2, float8(q2) FROM INT8_TBL",
+            vec![
+                -4567890123456789,
+                123,
+                456,
+                4567890123456789,
+                4567890123456789,
+            ],
+        ),
+    ] {
+        let result = session.execute(sql).unwrap();
+        assert_eq!(result.columns[1], "float8");
+        assert_eq!(result.column_types[1].as_deref(), Some("float8"));
+        let mut values = result
+            .rows
+            .into_iter()
+            .map(|row| {
+                let [SqlValue::Int(source), SqlValue::Float(cast)] = row.as_slice() else {
+                    panic!("unexpected float8 result {row:?}");
+                };
+                assert_eq!(*cast, *source as f64);
+                *source
+            })
+            .collect::<Vec<_>>();
+        values.sort_unstable();
+        assert_eq!(values, expected);
+    }
+
+    let result = session
+        .execute("SELECT float8(NULL::bigint), float8(4::smallint), pg_catalog.float8(-5::int)")
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            SqlValue::Null,
+            SqlValue::Float(4.0),
+            SqlValue::Float(-5.0)
+        ]]
+    );
+
+    for sql in [
+        "CREATE SCHEMA float_cast_shadow",
+        "CREATE FUNCTION float_cast_shadow.float8(bigint) RETURNS text LANGUAGE SQL AS $$SELECT 'shadow'::text$$",
+        "SET search_path = float_cast_shadow, public",
+    ] {
+        session.execute(sql).unwrap();
+    }
+    let sql = "SELECT float8(q1), pg_catalog.float8(q1) FROM INT8_TBL WHERE q2 = 456";
+    assert_eq!(
+        session.execute(sql).unwrap().rows,
+        vec![vec![SqlValue::Float(123.0), SqlValue::Float(123.0)]]
+    );
+    let no_from = "SELECT float8(123::bigint), pg_catalog.float8(123::bigint)";
+    assert_eq!(
+        session.execute(no_from).unwrap().rows,
+        vec![vec![SqlValue::Float(123.0), SqlValue::Float(123.0)]]
+    );
+    session
+        .execute("SET search_path = float_cast_shadow, pg_catalog, public")
+        .unwrap();
+    let result = session.execute(sql).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            SqlValue::String("shadow".into()),
+            SqlValue::Float(123.0)
+        ]]
+    );
+    assert_eq!(
+        result.column_types,
+        vec![Some("text".into()), Some("float8".into())]
+    );
+
+    let session_result = session.execute(no_from).unwrap();
+    assert_eq!(session_result.rows, result.rows);
+    assert_eq!(session_result.column_types, result.column_types);
+}
+
+#[test]
 fn int2_and_int4_ranges_apply_to_casts_rows_defaults_arrays_and_arithmetic() {
     let (_dir, mut db) = empty_test_db();
     let mut session = SqlSession::new(&mut db);

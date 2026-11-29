@@ -241,3 +241,27 @@ arbiter_test!(
     StorageMode::ServerPaged,
     unrelated_snapshot
 );
+
+fn update_returning_locked_images() -> Case {
+    Case {
+        schema: "CREATE TABLE image_rows (id int PRIMARY KEY, n int);
+                 INSERT INTO image_rows VALUES (1, 10)",
+        winner: "UPDATE image_rows SET n=20 WHERE id=1",
+        upsert: "UPDATE image_rows SET n=n+1 WHERE id=1 RETURNING old.*, new.*",
+        expected: vec![vec!["1", "20", "1", "21"]],
+        verify: "SELECT id,n FROM image_rows",
+        final_rows: vec![vec!["1", "21"]],
+        waits: true,
+    }
+}
+
+arbiter_test!(
+    update_returning_locked_images_memory,
+    StorageMode::EmbeddedMemory,
+    update_returning_locked_images
+);
+arbiter_test!(
+    update_returning_locked_images_paged,
+    StorageMode::ServerPaged,
+    update_returning_locked_images
+);

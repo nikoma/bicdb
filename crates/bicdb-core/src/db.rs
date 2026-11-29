@@ -9986,7 +9986,7 @@ pub struct Transaction {
     // The physical view and vacuum pin have the same lifetime. A detached
     // record snapshot or a snapshot importer can share this exact view.
     paged_snapshot: Option<Arc<bicdb_page::PinnedSnapshot>>,
-    snapshot_export_lifetime: OnceLock<Arc<()>>,
+    snapshot_export_lifetime: OnceLock<Arc<record_read_snapshot::TransactionSnapshotExports>>,
     _not_send: PhantomData<*mut BicDb>,
 }
 
@@ -12285,6 +12285,53 @@ impl BicDb {
         self.sql_citext_btree_v1_active
             .store(true, AtomicOrdering::Release);
         Ok(())
+    }
+
+    /// Fence readers that do not recognize extension ownership of the
+    /// catalog-only PostgreSQL wrapper.
+    #[doc(hidden)]
+    pub fn enable_sql_postgres_fdw_wrapper_catalog_v1(&self) -> Result<()> {
+        self.ensure_writable("enable PostgreSQL foreign wrapper catalog")?;
+        self.install_replicated_reader_features(&[
+            format::SQL_POSTGRES_FDW_WRAPPER_CATALOG_V1.into()
+        ])?;
+        self.check_recovery_state()
+    }
+
+    #[doc(hidden)]
+    pub fn require_sql_postgres_fdw_wrapper_catalog_v1(&self) -> Result<()> {
+        if format::required_reader_features(&self.path)?
+            .iter()
+            .any(|feature| feature == format::SQL_POSTGRES_FDW_WRAPPER_CATALOG_V1)
+        {
+            return Ok(());
+        }
+        Err(BicDbError::FormatCompatibility(
+            "postgres_fdw wrapper catalog is missing its required reader capability".into(),
+        ))
+    }
+
+    /// Fence readers that do not recognize heapless relation and row-type identities.
+    #[doc(hidden)]
+    pub fn enable_sql_postgres_fdw_table_catalog_v1(&self) -> Result<()> {
+        self.ensure_writable("enable PostgreSQL foreign table catalog")?;
+        self.install_replicated_reader_features(&[
+            format::SQL_POSTGRES_FDW_TABLE_CATALOG_V1.into()
+        ])?;
+        self.check_recovery_state()
+    }
+
+    #[doc(hidden)]
+    pub fn require_sql_postgres_fdw_table_catalog_v1(&self) -> Result<()> {
+        if format::required_reader_features(&self.path)?
+            .iter()
+            .any(|feature| feature == format::SQL_POSTGRES_FDW_TABLE_CATALOG_V1)
+        {
+            return Ok(());
+        }
+        Err(BicDbError::FormatCompatibility(
+            "PostgreSQL foreign table catalog is missing its required reader capability".into(),
+        ))
     }
 
     pub(crate) fn install_replicated_reader_features(&self, features: &[String]) -> Result<()> {
@@ -16827,7 +16874,6 @@ impl Transaction {
         self.active_snapshots.decr_remove(self.snapshot_tx.0);
         self.snapshot_tx = TransactionId(snapshot);
         self.applied_snapshot = applied_snapshot;
-        self.snapshot_export_lifetime.take();
         self.paged_snapshot = paged_snapshot;
         Ok(())
     }

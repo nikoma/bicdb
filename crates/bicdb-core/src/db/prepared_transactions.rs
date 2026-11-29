@@ -313,6 +313,13 @@ impl BicDb {
         if tx.state != TxState::Pending || tx.prepared_detached {
             return Err(BicDbError::TransactionNotPending);
         }
+        if tx.snapshot_export_lifetime.get().is_some() {
+            return Err(error(
+                "0A000",
+                "cannot PREPARE a transaction that has exported snapshots",
+                None,
+            ));
+        }
         if tx.has_deferred_hooks() {
             return Err(BicDbError::TransactionConflict(
                 "pending SQL constraint effects must be validated before PREPARE".into(),

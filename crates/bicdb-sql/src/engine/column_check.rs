@@ -486,6 +486,13 @@ impl SqlEngine<'_> {
                 if let Some(selection) = &update.selection {
                     self.check_expr_columns(selection, &scope, &[], false)?;
                 }
+                if crate::update_row_images::update_row_images(update, || {
+                    Ok(!oracle::is_oracle_database(self.db_ref())?)
+                })?
+                .is_some()
+                {
+                    return Ok(());
+                }
                 self.check_dml_returning(update.returning.as_deref(), &scope)
             }
             Statement::Delete(delete) => {
@@ -947,6 +954,20 @@ impl SqlEngine<'_> {
                     == target.relation
             {
                 target.visible_as_source = true;
+            }
+        }
+        if let TableFactor::Table {
+            name, args: None, ..
+        } = factor
+        {
+            let relation = relation_name(name)?;
+            if self.cte(&relation).is_none() {
+                crate::foreign_data::reject_foreign_scan(
+                    self.db_ref(),
+                    self.tx,
+                    &relation,
+                    &current_user_from_gucs(&self.session_gucs),
+                )?;
             }
         }
         let alias = table_factor_alias(factor);

@@ -274,3 +274,62 @@ fn renamed_relation_columns_check_the_underlying_column_grants() {
         .unwrap_err();
     assert_eq!(error.sqlstate(), "42501");
 }
+
+#[test]
+fn bound_numeric_cte_arithmetic_handles_postgres_special_values() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+
+    let sums = rows(
+        &mut session,
+        "WITH v(x) AS
+           (VALUES('0'::numeric),('1'),('-1'),('4.2'),('inf'),('-inf'),('nan'))
+         SELECT x1, x2, x1 + x2 AS sum, x1 - x2 AS diff, x1 * x2 AS prod
+         FROM v AS v1(x1), v AS v2(x2)",
+    );
+    assert_eq!(sums.len(), 49);
+    for expected in [
+        ["0", "4.2", "4.2", "-4.2", "0.0"],
+        ["0", "Infinity", "Infinity", "-Infinity", "NaN"],
+        ["Infinity", "-Infinity", "NaN", "Infinity", "-Infinity"],
+        ["NaN", "NaN", "NaN", "NaN", "NaN"],
+    ] {
+        assert!(
+            sums.iter().any(|row| *row == expected.map(text)),
+            "{expected:?}"
+        );
+    }
+
+    let quotients = rows(
+        &mut session,
+        "WITH v(x) AS
+           (VALUES('0'::numeric),('1'),('-1'),('4.2'),('inf'),('-inf'),('nan'))
+         SELECT x1, x2, x1 / x2 AS quot, x1 % x2 AS mod, div(x1, x2) AS div
+         FROM v AS v1(x1), v AS v2(x2) WHERE x2 != 0",
+    );
+    assert_eq!(quotients.len(), 42);
+    for expected in [
+        ["4.2", "1", "4.2000000000000000", "0.2", "4"],
+        ["Infinity", "1", "Infinity", "NaN", "Infinity"],
+        ["Infinity", "-Infinity", "NaN", "NaN", "NaN"],
+        ["NaN", "1", "NaN", "NaN", "NaN"],
+    ] {
+        assert!(
+            quotients.iter().any(|row| *row == expected.map(text)),
+            "{expected:?}"
+        );
+    }
+    assert_eq!(
+        rows(
+            &mut session,
+            "WITH v(x) AS (VALUES ('inf'::numeric), ('nan'), (NULL))
+             SELECT (SELECT x + 1 FROM (VALUES (7::int)) AS v(x)), v.x + 1 FROM v",
+        ),
+        [
+            [int(8), text("Infinity")],
+            [int(8), text("NaN")],
+            [int(8), SqlValue::Null],
+        ],
+    );
+}

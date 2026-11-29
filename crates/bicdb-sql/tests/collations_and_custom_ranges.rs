@@ -93,6 +93,85 @@ fn icu_collations_order_and_compare() {
 }
 
 #[test]
+fn stock_icu_root_and_legacy_settings_use_their_canonical_semantics() {
+    with_session(|session| {
+        for (sql, canonical) in [
+            ("CREATE COLLATION case_sensitive (provider = icu, locale = '')", "und"),
+            ("CREATE COLLATION case_insensitive (provider = icu, locale = '@colStrength=secondary', deterministic = false)", "und-u-ks-level2"),
+            ("CREATE COLLATION testcoll_ignore_accents (provider = icu, locale = '@colStrength=primary;colCaseLevel=yes')", "und-u-kc-ks-level1"),
+            ("CREATE COLLATION ignore_accents (provider = icu, locale = '@colStrength=primary;colCaseLevel=yes', deterministic = false)", "und-u-kc-ks-level1"),
+        ] {
+            let result = session.execute(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert!(result.notices.iter().any(|notice|
+                notice.message.starts_with(&format!("using standard form \"{canonical}\" for ICU locale"))
+            ));
+        }
+        assert_eq!(
+            rows(session, "SELECT collname, collprovider, collisdeterministic, colllocale
+                 FROM pg_collation WHERE collname IN ('case_sensitive', 'case_insensitive', 'ignore_accents', 'testcoll_ignore_accents')
+                 ORDER BY collname"),
+            [
+                ["case_insensitive", "i", "false", "und-u-ks-level2"],
+                ["case_sensitive", "i", "true", "und"],
+                ["ignore_accents", "i", "false", "und-u-kc-ks-level1"],
+                ["testcoll_ignore_accents", "i", "true", "und-u-kc-ks-level1"],
+            ]
+        );
+        for (sql, expected) in [
+            ("SELECT 'abc' <= 'ABC' COLLATE case_sensitive, 'abc' >= 'ABC' COLLATE case_sensitive", ["true", "false"]),
+            ("SELECT 'abc' <= 'ABC' COLLATE case_insensitive, 'abc' >= 'ABC' COLLATE case_insensitive", ["true", "true"]),
+            ("SELECT 'aaá' > 'AAA' COLLATE \"und-x-icu\", 'aaá' < 'AAA' COLLATE testcoll_ignore_accents", ["true", "true"]),
+        ] {
+            assert_eq!(rows(session, sql), [expected], "{sql}");
+        }
+        session
+            .execute("CREATE TABLE test4 (a int, b text)")
+            .unwrap();
+        session
+            .execute("INSERT INTO test4 VALUES (1, 'cote'), (2, 'côte'), (3, 'coté'), (4, 'côté')")
+            .unwrap();
+        assert_eq!(
+            column(
+                session,
+                "SELECT a FROM test4 WHERE b = 'cote' COLLATE ignore_accents ORDER BY a"
+            ),
+            ["1", "2", "3", "4"]
+        );
+        assert!(rows(
+            session,
+            "SELECT * FROM test4 WHERE b = 'Cote' COLLATE ignore_accents"
+        )
+        .is_empty());
+        assert_eq!(
+            session
+                .execute("CREATE TABLE unsupported (value text COLLATE case_insensitive)")
+                .unwrap_err()
+                .sqlstate(),
+            "0A000"
+        );
+
+        for locale in [
+            "@colStrength=primary;nonsense=yes",
+            "@colStrength=primary;colStrength=secondary",
+            "@colCaseLevel=yes;colCaseLevel=no",
+            "@colCaseLevel=maybe",
+        ] {
+            let sql = format!("CREATE COLLATION rejected (provider = icu, locale = '{locale}')");
+            assert_eq!(
+                session.execute(&sql).unwrap_err().sqlstate(),
+                "22023",
+                "{sql}"
+            );
+        }
+        assert!(rows(
+            session,
+            "SELECT collname FROM pg_collation WHERE collname = 'rejected'"
+        )
+        .is_empty());
+    });
+}
+
+#[test]
 fn collation_ddl_errors_and_dependencies() {
     with_session(|session| {
         session

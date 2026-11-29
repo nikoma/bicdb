@@ -5570,7 +5570,9 @@ fn recursive_search_cycle_wildcard_sends_postgres_record_array_text() {
 
     send_query(
         &mut client,
-        &format!("{prefix} CYCLE f, t SET is_cycle USING path SELECT * FROM search_graph ORDER BY path"),
+        &format!(
+            "{prefix} CYCLE f, t SET is_cycle USING path SELECT * FROM search_graph ORDER BY path"
+        ),
     );
     let (rows, oids) = read_query_rows_and_oids(&mut client);
     assert_eq!(oids, [23, 23, 25, 16, 2287]);

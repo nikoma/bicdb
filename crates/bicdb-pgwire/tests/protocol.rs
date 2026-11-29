@@ -288,6 +288,79 @@ fn postgres_concurrent_index_commands_use_standalone_execution_and_safe_describe
 }
 
 #[test]
+fn fresh_index_reindex_runs_inside_a_managed_cluster_simple_query_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let cluster = PgWireCluster::open(dir.path(), "bicdb", PgWireConfig::default()).unwrap();
+    let server = cluster.default_server().unwrap();
+    let serving = server.clone();
+    let task = thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let mut client = TcpStream::connect(address).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    startup(&mut client);
+    read_until_ready(&mut client);
+
+    let run_batch = |client: &mut TcpStream, sql: &str| {
+        send_query(client, sql);
+        let mut commands = Vec::new();
+        loop {
+            let (tag, payload) = read_message(client);
+            match tag {
+                b'C' => commands.push(String::from_utf8(payload).unwrap()),
+                b'E' => panic!("{}", String::from_utf8_lossy(&payload)),
+                b'Z' => {
+                    assert_eq!(payload, [b'I']);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(commands, ["CREATE TABLE\0", "CREATE INDEX\0", "REINDEX\0"]);
+    };
+    run_batch(
+        &mut client,
+        "CREATE TABLE ri3(a int); CREATE INDEX ri3a ON ri3(a); REINDEX INDEX ri3a",
+    );
+
+    send_query(&mut client, "CREATE SCHEMA reindex_scope");
+    assert!(!read_tags_until_ready(&mut client).0.contains(&b'E'));
+    let qualified =
+        "CREATE TABLE reindex_scope.ri3(a int); CREATE INDEX ri3b ON reindex_scope.ri3(a); REINDEX INDEX reindex_scope.ri3b";
+    send_query(
+        &mut client,
+        &format!("{qualified}; SELECT * FROM missing_reindex_batch_relation"),
+    );
+    let (error, status) = read_error_response_with_status(&mut client);
+    assert!(error.contains("C42P01"), "{error}");
+    assert_eq!(status, b'I');
+    send_query(
+        &mut client,
+        "SELECT to_regclass('reindex_scope.ri3') IS NULL, to_regclass('reindex_scope.ri3b') IS NULL, \
+         to_regclass('public.ri3a') IS NOT NULL",
+    );
+    assert_eq!(read_query_rows(&mut client), vec![vec!["t", "t", "t"]]);
+    run_batch(&mut client, qualified);
+
+    send_query(&mut client, "SELECT 1; REINDEX INDEX public.ri3a");
+    let (error, status) = read_error_response_with_status(&mut client);
+    assert!(error.contains("C0A000"), "{error}");
+    assert_eq!(status, b'I');
+    send_query(&mut client, "BEGIN; REINDEX INDEX public.ri3a");
+    let (error, status) = read_error_response_with_status(&mut client);
+    assert!(error.contains("C0A000"), "{error}");
+    assert_eq!(status, b'E');
+    send_query(&mut client, "ROLLBACK");
+    read_until_ready(&mut client);
+
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    server.request_shutdown();
+    task.join().unwrap().unwrap();
+}
+
+#[test]
 fn postgres_simple_query_batches_report_each_result_and_roll_back_on_error() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

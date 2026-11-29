@@ -1151,10 +1151,8 @@ impl crate::SqlSession<'_> {
                     }
                     self.rebuild_sql_table_indexes(oid)?;
                 } else {
-                    if concurrently || in_block || tablespace {
-                        return Err(SqlError::Unsupported(
-                            "REINDEX INDEX supports standalone, blocking rebuilds in the existing tablespace".to_string(),
-                        ));
+                    if concurrently || tablespace || (in_block && !self.implicit_simple_batch) {
+                        return Err(crate::session::unsupported_reindex_index_scope());
                     }
                     let name = sqlparser::ast::ObjectName(
                         parts

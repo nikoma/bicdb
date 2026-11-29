@@ -222,6 +222,15 @@ fn partition_ancestor_oid_argument(db: &BicDb, value: &SqlValue) -> Result<Optio
     resolve_regclass_oid(db, value.to_cell().trim())
 }
 
+/// Result types shared by PostgreSQL projection typing and Describe.
+pub(crate) fn temp_schema_function_pg_type(name: &str, arity: usize) -> Option<&'static str> {
+    match (name.strip_prefix("pg_catalog.").unwrap_or(name), arity) {
+        ("pg_my_temp_schema", 0) => Some("oid"),
+        ("pg_is_other_temp_schema", 1) => Some("bool"),
+        _ => None,
+    }
+}
+
 pub(crate) fn eval_db_catalog_function_value_with_engine(
     db: &BicDb,
     name: &str,
@@ -1323,6 +1332,29 @@ pub(crate) fn eval_db_catalog_function_value_with_engine(
                 }
             };
             Ok(Some(SqlValue::String(formatted)))
+        }
+        "pg_my_temp_schema" | "pg_catalog.pg_my_temp_schema" if args.is_empty() => {
+            let Some(name) = crate::search_path::active_temp_schema() else {
+                return Ok(Some(SqlValue::Int(0)));
+            };
+            let oid =
+                load_namespace(db, &name)?.map_or(0, |namespace| namespace_oid(&namespace.name));
+            Ok(Some(SqlValue::Int(oid)))
+        }
+        "pg_is_other_temp_schema" | "pg_catalog.pg_is_other_temp_schema" if args.len() == 1 => {
+            if matches!(args[0], SqlValue::Null) {
+                return Ok(Some(SqlValue::Null));
+            }
+            let Some(oid) = sql_value_i64(&args[0]) else {
+                return Ok(None);
+            };
+            let own = crate::search_path::active_temp_schema();
+            let other = list_namespaces(db)?.iter().any(|namespace| {
+                crate::search_path::is_temp_schema(&namespace.name)
+                    && own.as_deref() != Some(namespace.name.as_str())
+                    && namespace_oid(&namespace.name) == oid
+            });
+            Ok(Some(SqlValue::Bool(other)))
         }
         "to_regnamespace" | "pg_catalog.to_regnamespace" => {
             require_arg_count("to_regnamespace", args, 1)?;
@@ -2876,9 +2908,6 @@ pub(crate) fn eval_catalog_function_value(name: &str, args: &[SqlValue]) -> Opti
         | "pg_catalog.pg_function_is_visible"
         | "has_column_privilege"
         | "pg_catalog.has_column_privilege" => Some(SqlValue::Bool(true)),
-        "pg_is_other_temp_schema" | "pg_catalog.pg_is_other_temp_schema" => {
-            Some(SqlValue::Bool(false))
-        }
         "pg_encoding_to_char" | "pg_catalog.pg_encoding_to_char" => match args {
             [SqlValue::Null] => Some(SqlValue::Null),
             [value] => sql_value_i64(value).map(|id| {

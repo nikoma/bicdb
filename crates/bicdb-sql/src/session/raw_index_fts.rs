@@ -897,6 +897,12 @@ impl<'db> SqlSession<'db> {
     }
 
     pub(crate) fn execute_query(&mut self, query: &Query) -> Result<SqlResult> {
+        // CREATE TEMP TABLE AS can allocate the session's first temporary
+        // namespace after the enclosing statement entered its name scopes.
+        let temp_schema = self.temp_schema_name();
+        let _temp_scope = temp_schema
+            .as_deref()
+            .map(|temp| crate::search_path::TempSchemaScope::enter(Some(temp)));
         // An export names the snapshot of its whole SQL statement. With no
         // enclosing transaction, the exported snapshot expires at statement end.
         if self.read_tx().is_none()

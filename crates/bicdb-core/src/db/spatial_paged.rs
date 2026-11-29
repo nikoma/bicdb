@@ -1603,6 +1603,8 @@ impl BicDb {
 
     /// Physical length of the collection's embedded append segment. Paged
     /// stores share their heap across collections and have no such segment.
+    /// A collection with only WAL-backed rows has zero segment bytes until
+    /// checkpoint materializes them.
     pub fn embedded_collection_size_bytes(&self, collection: &str) -> Result<Option<u64>> {
         self.check_recovery_state()?;
         let Some(state) = self.collections.get(collection) else {
@@ -1611,11 +1613,15 @@ impl BicDb {
         if self.paged_records.is_some() {
             return Ok(None);
         }
-        match fs::metadata(self.segment_path(collection)) {
+        let path = self.segment_path(collection);
+        // Check the frame count and file in this order. Checkpoint publishes the
+        // count after writing the segment.
+        let state = state.read();
+        match fs::metadata(path) {
             Ok(metadata) => Ok(Some(metadata.len())),
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
-                    && state.read().record_count() == 0 =>
+                    && state.segment_frame_count == 0 =>
             {
                 Ok(Some(0))
             }

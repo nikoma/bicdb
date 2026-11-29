@@ -4745,6 +4745,7 @@ fn function_is_volatile(name: &str) -> bool {
             | "uuidv7"
             | "set_config"
             | "pg_notify"
+            | "pg_export_snapshot"
             | "pg_terminate_backend"
             | "txid_current"
             | "pg_current_xact_id"

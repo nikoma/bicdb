@@ -1,7 +1,25 @@
 use bicdb_core::{
-    BicDb, DbConfig, IndexDefinition, IndexField, IndexKind, StorageMode, DEFAULT_SEGMENTS_DIR,
+    BicDb, BicDbError, DbConfig, IndexDefinition, IndexField, IndexKind, StorageMode,
+    DEFAULT_SEGMENTS_DIR,
 };
 use bicdb_sql::{SqlSession, SqlValue};
+
+fn checkpoint_embedded_segments(db: &mut BicDb) {
+    let plan = db.checkpoint_begin().unwrap();
+    db.checkpoint_write_segments(&plan).unwrap();
+    db.checkpoint_truncate_wal(plan.keep_from()).unwrap();
+}
+
+fn embedded_segment_path(db: &BicDb, relation: &str) -> std::path::PathBuf {
+    let collection = db
+        .collections()
+        .into_iter()
+        .find(|collection| collection.name == relation)
+        .unwrap();
+    db.data_path()
+        .join(DEFAULT_SEGMENTS_DIR)
+        .join(format!("{}.seg", collection.storage()))
+}
 
 #[test]
 fn oid_and_regclass_compare_by_relation_oid() {
@@ -43,7 +61,9 @@ fn pg_relation_size_measures_the_embedded_table_and_respects_catalog_visibility(
     let root = tempfile::tempdir().unwrap();
     let mut db = BicDb::open_with_config(
         root.path(),
-        DbConfig::default().with_storage_mode(StorageMode::EmbeddedMemory),
+        DbConfig::default()
+            .with_storage_mode(StorageMode::EmbeddedMemory)
+            .with_auto_checkpoint_wal_bytes(0),
     )
     .unwrap();
     let mut session = SqlSession::new(&mut db);
@@ -70,6 +90,16 @@ fn pg_relation_size_measures_the_embedded_table_and_respects_catalog_visibility(
     session
         .execute("INSERT INTO relation_size_rows VALUES (1)")
         .unwrap();
+    assert_eq!(
+        session
+            .execute("SELECT id, pg_relation_size(tableoid) FROM relation_size_rows")
+            .unwrap()
+            .rows,
+        [[SqlValue::Int(1), SqlValue::Int(0)]]
+    );
+    drop(session);
+    checkpoint_embedded_segments(&mut db);
+    let mut session = SqlSession::new(&mut db);
     assert_eq!(
         session
             .execute("SELECT pg_relation_size('relation_size_rows'::regclass) > 0")
@@ -129,6 +159,16 @@ fn pg_relation_size_measures_the_embedded_table_and_respects_catalog_visibility(
             .rows,
         [[SqlValue::Bool(true)]]
     );
+    session
+        .execute("RESET ROLE; DELETE FROM relation_size_rows")
+        .unwrap();
+    drop(session);
+    let segment = embedded_segment_path(&db, "relation_size_rows");
+    std::fs::remove_file(segment).unwrap();
+    assert!(matches!(
+        db.embedded_collection_size_bytes("relation_size_rows"),
+        Err(BicDbError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
+    ));
 }
 
 #[test]
@@ -183,7 +223,9 @@ fn pg_relation_sizes_are_zero_for_storage_less_catalog_objects() {
         let root = tempfile::tempdir().unwrap();
         let mut db = BicDb::open_with_config(
             root.path(),
-            DbConfig::default().with_storage_mode(storage.clone()),
+            DbConfig::default()
+                .with_storage_mode(storage.clone())
+                .with_auto_checkpoint_wal_bytes(0),
         )
         .unwrap();
         let mut session = SqlSession::new(&mut db);
@@ -220,6 +262,9 @@ fn pg_relation_sizes_are_zero_for_storage_less_catalog_objects() {
             );
         }
         if storage == StorageMode::EmbeddedMemory {
+            drop(session);
+            checkpoint_embedded_segments(&mut db);
+            let mut session = SqlSession::new(&mut db);
             assert_eq!(
                 session
                     .execute("SELECT pg_relation_size('size_leaf') > 0")
@@ -262,7 +307,9 @@ fn pg_table_size_excludes_indexes_from_the_measured_embedded_heap() {
     let root = tempfile::tempdir().unwrap();
     let mut db = BicDb::open_with_config(
         root.path(),
-        DbConfig::default().with_storage_mode(StorageMode::EmbeddedMemory),
+        DbConfig::default()
+            .with_storage_mode(StorageMode::EmbeddedMemory)
+            .with_auto_checkpoint_wal_bytes(0),
     )
     .unwrap();
     let mut session = SqlSession::new(&mut db);
@@ -273,6 +320,9 @@ fn pg_table_size_excludes_indexes_from_the_measured_embedded_heap() {
              CREATE INDEX size_indexed_heap_idx ON size_indexed_heap (k)",
         )
         .unwrap();
+    drop(session);
+    checkpoint_embedded_segments(&mut db);
+    let mut session = SqlSession::new(&mut db);
     let statement = "SELECT pg_typeof(pg_table_size('size_indexed_heap')) = 'bigint'::regtype,
                             pg_table_size('size_indexed_heap') > 0,
                             pg_catalog.pg_table_size('size_indexed_heap') = pg_relation_size('size_indexed_heap'),
@@ -301,7 +351,9 @@ fn pg_total_relation_size_measures_index_free_embedded_storage() {
     let root = tempfile::tempdir().unwrap();
     let mut db = BicDb::open_with_config(
         root.path(),
-        DbConfig::default().with_storage_mode(StorageMode::EmbeddedMemory),
+        DbConfig::default()
+            .with_storage_mode(StorageMode::EmbeddedMemory)
+            .with_auto_checkpoint_wal_bytes(0),
     )
     .unwrap();
     let mut session = SqlSession::new(&mut db);
@@ -345,18 +397,36 @@ fn pg_total_relation_size_measures_index_free_embedded_storage() {
                INSERT INTO "Size Scope".measured_rows VALUES (17)"#,
         )
         .unwrap();
-    let segment = root
-        .path()
-        .join(DEFAULT_SEGMENTS_DIR)
-        .join("measured_rows.seg");
+    assert_eq!(
+        session
+            .execute(
+                "SELECT pg_relation_size('measured_rows'), pg_table_size('measured_rows'),
+                        pg_total_relation_size('measured_rows')",
+            )
+            .unwrap()
+            .rows,
+        [[SqlValue::Int(0), SqlValue::Int(0), SqlValue::Int(0)]]
+    );
+    drop(session);
+    let segment = embedded_segment_path(&db, "measured_rows");
+    assert_eq!(
+        std::fs::metadata(&segment).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    checkpoint_embedded_segments(&mut db);
+    let mut session = SqlSession::new(&mut db);
     let actual_length = i64::try_from(std::fs::metadata(segment).unwrap().len()).unwrap();
     assert!(actual_length > 0);
     assert_eq!(
         session
-            .execute("SELECT pg_total_relation_size('measured_rows'::regclass)")
+            .execute(
+                "SELECT pg_relation_size('measured_rows'::regclass),
+                        pg_table_size('measured_rows'::regclass),
+                        pg_total_relation_size('measured_rows'::regclass)",
+            )
             .unwrap()
             .rows,
-        [[SqlValue::Int(actual_length)]]
+        [vec![SqlValue::Int(actual_length); 3]]
     );
     assert_eq!(
         session

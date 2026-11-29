@@ -2,6 +2,40 @@ use bicdb_core::BicDb;
 use bicdb_sql::{SqlSession, SqlValue};
 
 #[test]
+fn current_setting_reads_and_resets_temporal_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let mut sql = SqlSession::new(&mut db);
+    for (name, change, reset, changed) in [
+        (
+            "TimeZone",
+            "SET TIME ZONE 'Pacific/Honolulu'",
+            "RESET TIME ZONE",
+            "Pacific/Honolulu",
+        ),
+        (
+            "DateStyle",
+            "SET DateStyle TO 'SQL, DMY'",
+            "RESET DateStyle",
+            "SQL, DMY",
+        ),
+    ] {
+        let lookup = format!("SELECT current_setting('{name}')");
+        let original = sql.execute(&format!("SHOW {name}")).unwrap().rows;
+        assert_eq!(sql.execute(&lookup).unwrap().rows, original);
+
+        sql.execute(change).unwrap();
+        assert_eq!(
+            sql.execute(&lookup).unwrap().rows,
+            [[SqlValue::String(changed.into())]],
+        );
+
+        sql.execute(reset).unwrap();
+        assert_eq!(sql.execute(&lookup).unwrap().rows, original);
+    }
+}
+
+#[test]
 fn set_default_restores_session_settings_with_local_scope() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = BicDb::open(dir.path()).unwrap();

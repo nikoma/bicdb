@@ -3,6 +3,62 @@ use bicdb_core::{query_budget::QueryMemoryScope, BicDb, DbConfig};
 use bicdb_sql::{SqlSession, SqlValue};
 
 #[test]
+fn pg_type_relation_and_attributes_join_through_postgresql_catalog_oids() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    let rows = session
+        .execute(
+            "SELECT c.oid, c.relnatts, a.attname, format_type(a.atttypid, a.atttypmod)
+             FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'pg_catalog' AND c.relname = 'pg_type'
+               AND a.attname IN ('oid', 'typname', 'typsubscript', 'typdefaultbin', 'typacl')
+             ORDER BY a.attnum",
+        )
+        .unwrap()
+        .rows;
+    let expected = [
+        ("oid", "oid"),
+        ("typname", "name"),
+        ("typsubscript", "regproc"),
+        ("typdefaultbin", "pg_node_tree"),
+        ("typacl", "aclitem[]"),
+    ]
+    .map(|(name, pg_type)| {
+        vec![
+            SqlValue::Int(1247),
+            SqlValue::Int(32),
+            SqlValue::String(name.to_string()),
+            SqlValue::String(pg_type.to_string()),
+        ]
+    });
+    assert_eq!(rows.as_slice(), expected.as_slice());
+
+    assert_eq!(
+        session
+            .execute(
+                "SELECT t.oid, t.typarray FROM pg_class c JOIN pg_type t ON t.oid = c.reltype
+                 WHERE c.oid = 1247 AND t.typrelid = c.oid",
+            )
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::Int(71), SqlValue::Int(210)]]
+    );
+
+    let attribute_counts = [
+        "SELECT count(*) FROM pg_attribute WHERE attrelid = 1247 AND attnum > 0",
+        "SELECT count(*) FROM pg_attribute WHERE attrelid IN (1247, 0) AND attnum > 0",
+    ];
+    for statement in attribute_counts {
+        assert_eq!(
+            session.execute(statement).unwrap().rows,
+            vec![vec![SqlValue::Int(32)]]
+        );
+    }
+}
+
+#[test]
 fn narrow_catalog_join_does_not_retain_unreferenced_metadata() {
     let root = tempfile::tempdir().unwrap();
     let mut db =

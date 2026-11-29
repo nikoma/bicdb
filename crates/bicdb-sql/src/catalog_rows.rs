@@ -9,6 +9,44 @@
 // code compiles unchanged.
 use crate::*;
 
+const PG_TYPE_ROW_TYPE_OID: i64 = 71;
+const PG_TYPE_ROW_ARRAY_TYPE_OID: i64 = 210;
+
+pub(crate) const PG_TYPE_CATALOG_COLUMNS: &[(&str, &str)] = &[
+    ("oid", "oid"),
+    ("typname", "name"),
+    ("typnamespace", "oid"),
+    ("typowner", "oid"),
+    ("typlen", "int2"),
+    ("typbyval", "bool"),
+    ("typtype", "char"),
+    ("typcategory", "char"),
+    ("typispreferred", "bool"),
+    ("typisdefined", "bool"),
+    ("typdelim", "char"),
+    ("typrelid", "oid"),
+    ("typsubscript", "regproc"),
+    ("typelem", "oid"),
+    ("typarray", "oid"),
+    ("typinput", "regproc"),
+    ("typoutput", "regproc"),
+    ("typreceive", "regproc"),
+    ("typsend", "regproc"),
+    ("typmodin", "regproc"),
+    ("typmodout", "regproc"),
+    ("typanalyze", "regproc"),
+    ("typalign", "char"),
+    ("typstorage", "char"),
+    ("typnotnull", "bool"),
+    ("typbasetype", "oid"),
+    ("typtypmod", "int4"),
+    ("typndims", "int4"),
+    ("typcollation", "oid"),
+    ("typdefaultbin", "pg_node_tree"),
+    ("typdefault", "text"),
+    ("typacl", "aclitem[]"),
+];
+
 pub(crate) fn information_schema_check_constraints(
     db: &BicDb,
 ) -> Result<Vec<BTreeMap<String, SqlValue>>> {
@@ -807,6 +845,34 @@ pub(crate) fn pg_class_rows_filtered(
         rows.push(row);
     }
 
+    if catalog_name_matches(names, "pg_type")
+        && catalog_relkind_matches(kinds, "r")
+        && oids.is_none_or(|oids| oids.contains(&PG_TYPE_CATALOG_OID))
+    {
+        let mut row = pg_class_row(
+            PG_TYPE_CATALOG_OID,
+            "pg_type",
+            namespace_oid("pg_catalog"),
+            Some(PG_TYPE_ROW_TYPE_OID),
+            "r",
+            PG_TYPE_CATALOG_COLUMNS.len() as i64,
+            false,
+            false,
+            -1.0,
+            0,
+            false,
+            false,
+            false,
+            SqlValue::Null,
+            SqlValue::Null,
+            0,
+            false,
+            false,
+        );
+        row.insert("relfilenode".to_string(), SqlValue::Int(0));
+        rows.push(row);
+    }
+
     for sequence in list_sequences(db)? {
         if !catalog_name_matches(names, &sequence_catalog_name(&sequence.name))
             || !catalog_relkind_matches(kinds, "S")
@@ -1424,6 +1490,9 @@ pub(crate) fn pg_attribute_rows_for_attrelid(
     db: &BicDb,
     attrelid: i64,
 ) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    if attrelid == PG_TYPE_CATALOG_OID {
+        return Ok(pg_type_attribute_rows());
+    }
     match catalog_relation_target_for_oid(db, attrelid)? {
         Some(CatalogRelationTarget::Relation(relation)) => pg_attribute_rows_with_grants(
             db,
@@ -1539,7 +1608,9 @@ pub(crate) fn pg_attribute_rows_for_attrelids(
 
     let mut rows = Vec::new();
     for attrelid in attrelids {
-        if let Some(relation) = relation_by_oid.get(attrelid) {
+        if *attrelid == PG_TYPE_CATALOG_OID {
+            rows.extend(pg_type_attribute_rows());
+        } else if let Some(relation) = relation_by_oid.get(attrelid) {
             let own_schema = match load_schema(db, relation)? {
                 Some(schema) => Some(schema),
                 None => load_view(db, relation)?
@@ -1708,50 +1779,84 @@ pub(crate) fn pg_attribute_rows_for_sequence(attrelid: i64) -> Vec<BTreeMap<Stri
     .into_iter()
     .enumerate()
     .map(|(idx, (name, pg_type))| {
-        virtual_row([
-            ("attrelid", SqlValue::Int(attrelid)),
-            ("attname", SqlValue::String(name.to_string())),
-            ("atttypid", SqlValue::Int(pg_type_oid(pg_type))),
-            ("attlen", SqlValue::Int(pg_type_len(pg_type))),
-            ("attnum", SqlValue::Int((idx + 1) as i64)),
-            ("atttypmod", SqlValue::Int(-1)),
-            (
-                "attndims",
-                SqlValue::Int(if pg_type_is_array(pg_type) { 1 } else { 0 }),
-            ),
-            ("attbyval", SqlValue::Bool(pg_type_by_value(pg_type))),
-            (
-                "attalign",
-                SqlValue::String(pg_type_align(pg_type).to_string()),
-            ),
-            (
-                "attstorage",
-                SqlValue::String(pg_type_storage(pg_type).to_string()),
-            ),
-            ("attcompression", SqlValue::String(String::new())),
-            ("attnotnull", SqlValue::Bool(false)),
-            ("atthasdef", SqlValue::Bool(false)),
-            ("atthasmissing", SqlValue::Bool(false)),
-            ("attidentity", SqlValue::String(String::new())),
-            ("attgenerated", SqlValue::String(String::new())),
-            ("attisdropped", SqlValue::Bool(false)),
-            ("attislocal", SqlValue::Bool(true)),
-            ("attinhcount", SqlValue::Int(0)),
-            ("attcollation", SqlValue::Int(type_collation_oid(pg_type))),
-            ("attstattarget", SqlValue::Null),
-            ("attacl", SqlValue::Null),
-            ("attoptions", SqlValue::Null),
-            ("attfdwoptions", SqlValue::Null),
-            ("attmissingval", SqlValue::Null),
-        ])
+        pg_builtin_attribute_row(attrelid, (idx + 1) as i64, name, pg_type, false)
     })
     .collect()
+}
+
+fn pg_type_attribute_rows() -> Vec<BTreeMap<String, SqlValue>> {
+    // Virtual catalog scans expose tableoid without a physical tuple locator
+    // or transaction metadata.
+    let tableoid = pg_builtin_attribute_row(PG_TYPE_CATALOG_OID, -6, "tableoid", "oid", true);
+    let columns = PG_TYPE_CATALOG_COLUMNS
+        .iter()
+        .enumerate()
+        .map(|(idx, &(name, pg_type))| {
+            let not_null = !matches!(name, "typdefaultbin" | "typdefault" | "typacl");
+            let mut row = pg_builtin_attribute_row(
+                PG_TYPE_CATALOG_OID,
+                (idx + 1) as i64,
+                name,
+                pg_type,
+                not_null,
+            );
+            if matches!(name, "typdefaultbin" | "typdefault") {
+                row.insert("attcollation".to_string(), SqlValue::Int(950));
+            }
+            row
+        });
+    std::iter::once(tableoid).chain(columns).collect()
+}
+
+fn pg_builtin_attribute_row(
+    attrelid: i64,
+    attnum: i64,
+    name: &str,
+    pg_type: &str,
+    not_null: bool,
+) -> BTreeMap<String, SqlValue> {
+    virtual_row([
+        ("attrelid", SqlValue::Int(attrelid)),
+        ("attname", SqlValue::String(name.to_string())),
+        ("atttypid", SqlValue::Int(pg_type_oid(pg_type))),
+        ("attlen", SqlValue::Int(pg_type_len(pg_type))),
+        ("attnum", SqlValue::Int(attnum)),
+        ("atttypmod", SqlValue::Int(-1)),
+        (
+            "attndims",
+            SqlValue::Int(if pg_type_is_array(pg_type) { 1 } else { 0 }),
+        ),
+        ("attbyval", SqlValue::Bool(pg_type_by_value(pg_type))),
+        (
+            "attalign",
+            SqlValue::String(pg_type_align(pg_type).to_string()),
+        ),
+        (
+            "attstorage",
+            SqlValue::String(pg_type_storage(pg_type).to_string()),
+        ),
+        ("attcompression", SqlValue::String(String::new())),
+        ("attnotnull", SqlValue::Bool(not_null)),
+        ("atthasdef", SqlValue::Bool(false)),
+        ("atthasmissing", SqlValue::Bool(false)),
+        ("attidentity", SqlValue::String(String::new())),
+        ("attgenerated", SqlValue::String(String::new())),
+        ("attisdropped", SqlValue::Bool(false)),
+        ("attislocal", SqlValue::Bool(true)),
+        ("attinhcount", SqlValue::Int(0)),
+        ("attcollation", SqlValue::Int(type_collation_oid(pg_type))),
+        ("attstattarget", SqlValue::Null),
+        ("attacl", SqlValue::Null),
+        ("attoptions", SqlValue::Null),
+        ("attfdwoptions", SqlValue::Null),
+        ("attmissingval", SqlValue::Null),
+    ])
 }
 
 pub(crate) fn pg_attribute_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
     let schemas = relation_schemas(db)?;
     let table_oids = table_oids(db);
-    let mut rows = Vec::new();
+    let mut rows = pg_type_attribute_rows();
     for collection in catalog_table_names(db) {
         let columns = columns_for_relation(&schemas, &collection);
         let attrelid = *table_oids.get(&collection).unwrap_or(&0);
@@ -1846,6 +1951,31 @@ pub(crate) fn pg_type_rows() -> Vec<BTreeMap<String, SqlValue>> {
             ));
         }
     }
+    let mut pg_type = pg_type_row(
+        "record",
+        PG_TYPE_ROW_TYPE_OID,
+        0,
+        PG_TYPE_ROW_ARRAY_TYPE_OID,
+        false,
+    );
+    pg_type.insert(
+        "typname".to_string(),
+        SqlValue::String("pg_type".to_string()),
+    );
+    pg_type.insert("typtype".to_string(), SqlValue::String("c".to_string()));
+    pg_type.insert("typcategory".to_string(), SqlValue::String("C".to_string()));
+    pg_type.insert("typrelid".to_string(), SqlValue::Int(PG_TYPE_CATALOG_OID));
+    rows.push(pg_type);
+
+    let mut pg_type_array = pg_type_row(
+        "_pg_type",
+        PG_TYPE_ROW_ARRAY_TYPE_OID,
+        PG_TYPE_ROW_TYPE_OID,
+        0,
+        true,
+    );
+    pg_type_array.insert("typalign".to_string(), SqlValue::String("d".to_string()));
+    rows.push(pg_type_array);
     rows
 }
 
@@ -7416,6 +7546,7 @@ pub(crate) fn constraint_definition_value(
 pub(crate) fn pg_constraint_definition_for_oid(
     db: &BicDb,
     constraint_oid: i64,
+    pretty: bool,
 ) -> Result<Option<String>> {
     validate_constraint_catalog_oids(db)?;
     if let Some(constraint) = pg_domain_constraint_rows(db, None, None)?
@@ -7424,8 +7555,18 @@ pub(crate) fn pg_constraint_definition_for_oid(
     {
         return Ok(
             match virtual_cell(&constraint, "contype").to_cell().as_str() {
-                "c" => sql_value_text(&virtual_cell(&constraint, "conbin"))
-                    .map(|expression| format!("CHECK ({expression})")),
+                "c" => {
+                    if let Some(expression) = sql_value_text(&virtual_cell(&constraint, "conbin")) {
+                        Some(pg_domain_check_definition(
+                            db,
+                            &constraint,
+                            &expression,
+                            pretty,
+                        )?)
+                    } else {
+                        None
+                    }
+                }
                 "n" => Some("NOT NULL".to_string()),
                 _ => None,
             },
@@ -7492,7 +7633,11 @@ pub(crate) fn pg_constraint_definition_for_oid(
     else {
         return Ok(None);
     };
-    if virtual_cell(&constraint, "contype").to_cell() == "f" {
+    let kind = virtual_cell(&constraint, "contype").to_cell();
+    if kind == "c" && !oracle::is_oracle_database(db)? {
+        definition = pg_format_check_definition(definition, &constraint, pretty);
+    }
+    if kind == "f" {
         for (label, field) in [("ON UPDATE", "confupdtype"), ("ON DELETE", "confdeltype")] {
             let action = match virtual_cell(&constraint, field).to_cell().as_str() {
                 "r" => Some("RESTRICT"),
@@ -7507,6 +7652,76 @@ pub(crate) fn pg_constraint_definition_for_oid(
         }
     }
     Ok(Some(definition))
+}
+
+fn pg_domain_check_definition(
+    db: &BicDb,
+    constraint: &BTreeMap<String, SqlValue>,
+    expression: &str,
+    pretty: bool,
+) -> Result<String> {
+    if oracle::is_oracle_database(db)? {
+        return Ok(format!("CHECK ({expression})"));
+    }
+    let domain = match sql_value_i64(&virtual_cell(constraint, "contypid")) {
+        Some(oid) => load_user_type_by_oid(db, oid)?,
+        None => None,
+    };
+    let typed = domain.as_ref().and_then(|domain| match &domain.kind {
+        UserTypeKind::Domain {
+            base_type,
+            base_user_type: None,
+            ..
+        } => typed_check_comparison_definition_with(expression, &|ident| {
+            (ident_value(ident) == "value").then(|| ("VALUE".into(), base_type.as_str()))
+        }),
+        _ => None,
+    });
+    let definition = typed.unwrap_or_else(|| pg_check_constraint_definition(expression));
+    Ok(pg_format_check_definition(definition, constraint, pretty))
+}
+
+fn pg_format_check_definition(
+    mut definition: String,
+    constraint: &BTreeMap<String, SqlValue>,
+    pretty: bool,
+) -> String {
+    let is_domain =
+        sql_value_i64(&virtual_cell(constraint, "contypid")).is_some_and(|oid| oid != 0);
+    let identifier = |ident: &Ident| {
+        let name = ident_value(ident);
+        if is_domain && ident.quote_style.is_none() && name == "value" {
+            "VALUE".into()
+        } else {
+            pg_partition_key_identifier(&name)
+        }
+    };
+    if let Some(expr) = definition
+        .strip_prefix("CHECK (")
+        .and_then(|body| body.strip_suffix(')'))
+        .and_then(|body| parse_check_expression(body).ok())
+    {
+        if !pretty {
+            definition = format!(
+                "CHECK ({})",
+                crate::partition::deparse_unpretty_expression(&expr, &identifier)
+            );
+        } else if let Expr::AnyOp { .. } = unwrap_nested_expr(&expr) {
+            let unpretty = crate::partition::deparse_unpretty_expression(&expr, &identifier);
+            let body = unpretty
+                .strip_prefix('(')
+                .and_then(|body| body.strip_suffix(')'))
+                .unwrap_or(&unpretty);
+            definition = format!("CHECK ({body})");
+        }
+    }
+    if virtual_cell(constraint, "connoinherit") == SqlValue::Bool(true) {
+        definition.push_str(" NO INHERIT");
+    }
+    if virtual_cell(constraint, "convalidated") == SqlValue::Bool(false) {
+        definition.push_str(" NOT VALID");
+    }
+    definition
 }
 
 pub(crate) fn exclusion_constraint_definition(
@@ -7593,7 +7808,25 @@ pub(crate) fn typed_check_comparison_definition(
     expression: &str,
     schema: &TableSchema,
 ) -> Option<String> {
-    fn render(expr: &Expr, schema: &TableSchema) -> Option<String> {
+    typed_check_comparison_definition_with(expression, &|ident| {
+        let column = schema.column(&ident_value(ident))?;
+        column.user_type.is_none().then(|| {
+            (
+                pg_partition_key_identifier(&column.name),
+                column.pg_type.as_str(),
+            )
+        })
+    })
+}
+
+fn typed_check_comparison_definition_with<'a>(
+    expression: &str,
+    column_type: &impl Fn(&Ident) -> Option<(String, &'a str)>,
+) -> Option<String> {
+    fn render<'a>(
+        expr: &Expr,
+        column_type: &impl Fn(&Ident) -> Option<(String, &'a str)>,
+    ) -> Option<String> {
         match unwrap_nested_expr(expr) {
             Expr::BinaryOp {
                 left,
@@ -7601,8 +7834,8 @@ pub(crate) fn typed_check_comparison_definition(
                 right,
             } => Some(format!(
                 "{} AND {}",
-                render(left, schema)?,
-                render(right, schema)?
+                render(left, column_type)?,
+                render(right, column_type)?
             )),
             Expr::BinaryOp { left, op, right }
                 if matches!(
@@ -7618,10 +7851,7 @@ pub(crate) fn typed_check_comparison_definition(
                 let Expr::Identifier(ident) = unwrap_nested_expr(left) else {
                     return None;
                 };
-                let column = schema.column(&ident_value(ident))?;
-                if column.user_type.is_some() {
-                    return None;
-                }
+                let (name, pg_type) = column_type(ident)?;
                 // A negative integer constant is the quoted integer, then the
                 // coercion: `d > '-1'::integer::double precision`.
                 if let Expr::UnaryOp {
@@ -7638,22 +7868,19 @@ pub(crate) fn typed_check_comparison_definition(
                     if number.contains(['.', 'e', 'E']) {
                         return None;
                     }
-                    let coercion = match column.pg_type.as_str() {
+                    let coercion = match pg_type {
                         "int4" => "",
                         "numeric" => "::numeric",
                         "float8" => "::double precision",
                         "float4" => "::real",
                         _ => return None,
                     };
-                    return Some(format!(
-                        "{} {op} '-{number}'::integer{coercion}",
-                        pg_partition_key_identifier(&column.name)
-                    ));
+                    return Some(format!("{name} {op} '-{number}'::integer{coercion}"));
                 }
                 let Expr::Value(value) = unwrap_nested_expr(right) else {
                     return None;
                 };
-                let constant = match (&value.value, column.pg_type.as_str()) {
+                let constant = match (&value.value, pg_type) {
                     (Value::Number(number, _), "int2" | "int4" | "int8")
                         if !number.contains(['.', 'e', 'E']) =>
                     {
@@ -7669,16 +7896,13 @@ pub(crate) fn typed_check_comparison_definition(
                     }
                     _ => return None,
                 };
-                Some(format!(
-                    "{} {op} {constant}",
-                    pg_partition_key_identifier(&column.name)
-                ))
+                Some(format!("{name} {op} {constant}"))
             }
             _ => None,
         }
     }
     let expr = parse_check_expression(expression).ok()?;
-    render(&expr, schema).map(|body| format!("CHECK ({body})"))
+    render(&expr, column_type).map(|body| format!("CHECK ({body})"))
 }
 
 pub(crate) fn pg_check_constraint_definition(expression: &str) -> String {

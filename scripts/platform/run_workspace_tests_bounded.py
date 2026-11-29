@@ -27,18 +27,47 @@ SERIAL_TARGETS = {
     ("bicdb", "native_initial_member_restart"),
 }
 
+# Keep these package selections separate to balance the long compilations on
+# hosted runners without changing Cargo feature resolution for any target.
+# New workspace members belong to the remaining shard by default.
+SHARD_PACKAGES = {
+    "cli": {"bicdb"},
+    "engine-consumers": {
+        "bicdb-analytics", "bicdb-bench", "bicdb-lua", "bicdb-resp",
+        "bicdb-script", "bicdb-wasm", "bicdb-workflow",
+    },
+}
+REMAINING_SHARD = "remaining"
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exclude", action="append", default=[])
-    args = parser.parse_args()
-    metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"], text=True
-    ))
+
+def workspace_packages(metadata, exclusions, shard):
     members = set(metadata["workspace_members"])
-    packages = [p for p in metadata["packages"] if p["id"] in members and p["name"] not in args.exclude]
-    deps = (Path(os.environ.get("CARGO_TARGET_DIR", metadata["target_directory"])) / "debug/deps").resolve()
-    threads = os.environ.get("RUST_TEST_THREADS", "4")
+    packages = [
+        package for package in metadata["packages"]
+        if package["id"] in members and package["name"] not in exclusions
+    ]
+    if shard is None:
+        return packages
+
+    available = {package["name"] for package in packages}
+    assigned = set()
+    for name, explicit in SHARD_PACKAGES.items():
+        missing = explicit - available
+        duplicate = assigned & explicit
+        if not explicit or missing or duplicate:
+            raise ValueError(
+                f"Invalid workspace shard {name!r}"
+                f" (missing: {sorted(missing)}, duplicate: {sorted(duplicate)})"
+            )
+        assigned.update(explicit)
+    remaining = available - assigned
+    if not remaining:
+        raise ValueError("The remaining workspace shard is empty")
+    selected = remaining if shard == REMAINING_SHARD else SHARD_PACKAGES[shard]
+    return [package for package in packages if package["name"] in selected]
+
+
+def cargo_test_invocations(packages, threads):
     invocations = []
     for package in packages:
         for target in package["targets"]:
@@ -68,9 +97,27 @@ def main():
 
     # The stable sort keeps the original order of every other target.
     invocations.sort(key=later_target)
-    count = 0
     for package, selection, target_threads in invocations:
         command = ["cargo", "test", "-p", package["name"], *selection, "--locked", "--message-format=json-render-diagnostics", "--", f"--test-threads={target_threads}"]
+        yield package, command
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--exclude", action="append", default=[])
+    parser.add_argument("--shard", choices=(*SHARD_PACKAGES, REMAINING_SHARD))
+    args = parser.parse_args()
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"], text=True
+    ))
+    try:
+        packages = workspace_packages(metadata, args.exclude, args.shard)
+    except ValueError as error:
+        parser.error(str(error))
+    deps = (Path(os.environ.get("CARGO_TARGET_DIR", metadata["target_directory"])) / "debug/deps").resolve()
+    threads = os.environ.get("RUST_TEST_THREADS", "4")
+    count = 0
+    for package, command in cargo_test_invocations(packages, threads):
         print("Running:", " ".join(command), flush=True)
         executables = set()
         process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
@@ -92,6 +139,8 @@ def main():
         for executable in executables:
             executable.unlink(missing_ok=True)
         count += 1
+    if args.shard and not count:
+        raise SystemExit(f"Workspace shard {args.shard!r} selected no Cargo test targets")
     print(f"Completed {count} Cargo test targets across {len(packages)} workspace packages", flush=True)
 
 

@@ -899,7 +899,11 @@ impl<'db> SqlEngine<'db> {
                     .unwrap_or(&[]),
                 &result.columns,
             )?;
-            crate::slot_types::register_columns(&alias_name, &columns, &result.column_types);
+            crate::slot_types::register_derived_columns(
+                &alias_name,
+                &columns,
+                &result.column_types,
+            );
             let rows = result
                 .rows
                 .iter()

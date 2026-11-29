@@ -4155,7 +4155,7 @@ pub(crate) fn eval_unary_minus_typed_value(
     }
     if matches!(pg_type, Some("interval")) {
         let text = value.to_cell();
-        return PgInterval::from_postgres_text(&text)
+        return PgInterval::from_rendered_postgres_text(&text)
             .and_then(PgInterval::checked_neg)
             .map(|interval| SqlValue::String(render_interval(interval)))
             .map_err(|error| postgres_interval_input_error(&text, error));

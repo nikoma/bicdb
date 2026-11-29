@@ -2501,14 +2501,23 @@ pub(crate) fn table_row_schema_by_type_name(
     name: &str,
 ) -> Result<Option<TableSchema>> {
     let schemas = schema_catalog_snapshot_shared(db)?;
-    if let Some(schema) = schemas.iter().find(|schema| {
+    let matches = |schema: &TableSchema, equal: fn(&str, &str) -> bool| {
         let logical = crate::eval::rewrite_helpers::logical_relation_name(&schema.name);
-        schema.schema_name.eq_ignore_ascii_case(schema_name)
-            && (schema.name.eq_ignore_ascii_case(name)
+        equal(&schema.schema_name, schema_name)
+            && (equal(&schema.name, name)
                 || logical
                     .as_deref()
-                    .is_some_and(|logical| logical.eq_ignore_ascii_case(name)))
-    }) {
+                    .is_some_and(|logical| equal(logical, name)))
+    };
+    if let Some(schema) = schemas
+        .iter()
+        .find(|schema| matches(schema, |left, right| left == right))
+        .or_else(|| {
+            schemas
+                .iter()
+                .find(|schema| matches(schema, str::eq_ignore_ascii_case))
+        })
+    {
         check_sql_catalog_read(db, SCHEMA_COLLECTION, Some(&schema.name))?;
         return Ok(Some(schema.clone()));
     }
@@ -2516,7 +2525,39 @@ pub(crate) fn table_row_schema_by_type_name(
     Ok(None)
 }
 
+/// Older composite values and column descriptors may store a physical relation
+/// name, optionally prefixed by the literal namespace. A namespace with dots
+/// or quotes therefore cannot be recovered by tokenizing this representation.
+pub(crate) fn stored_table_row_type(
+    db: &BicDb,
+    name: &str,
+) -> Result<Option<(std::sync::Arc<TableSchema>, bool)>> {
+    let (name, array) = name
+        .strip_suffix("[]")
+        .map(|name| (name.trim(), true))
+        .unwrap_or((name, false));
+    let (namespace, physical) = match name.rsplit_once('.') {
+        Some((namespace, physical)) => (Some(namespace), physical),
+        None => (None, name),
+    };
+    if crate::eval::rewrite_helpers::logical_relation_name(physical).is_none() {
+        return Ok(None);
+    }
+    Ok(load_schema_shared(db, physical)?
+        .filter(|schema| namespace.is_none_or(|namespace| namespace == schema.schema_name))
+        .map(|schema| (schema, array)))
+}
+
 pub fn pg_user_type_oid_by_name(db: &BicDb, type_name: &str) -> Result<Option<i32>> {
+    if let Some((schema, array)) = stored_table_row_type(db, type_name.trim())? {
+        return i32::try_from(if array {
+            schema.row_array_type_oid()
+        } else {
+            schema.row_type_oid()
+        })
+        .map(Some)
+        .map_err(|_| SqlError::numeric_value_out_of_range("table row type OID exceeds int4"));
+    }
     let type_name = type_name.trim();
     let (type_name, array) = type_name
         .strip_suffix("[]")
@@ -2575,15 +2616,10 @@ pub fn pg_table_row_array_element_oid(db: &BicDb, oid: i32) -> Result<Option<i32
         .map_err(|_| SqlError::numeric_value_out_of_range("table row type OID exceeds int4"))
 }
 
-pub(crate) fn pg_table_row_regtype_name(db: &BicDb, oid: i64) -> Result<Option<String>> {
-    let Some(CatalogOid::Row(index, position)) = catalog_oid(db, oid)? else {
-        return Ok(None);
-    };
-    let array = index.schemas[position].row_array_type_oid() == oid;
-    let schema = &index.schemas[position];
+pub(crate) fn table_row_sql_name(schema: &TableSchema, array: bool) -> String {
     let display = crate::eval::rewrite_helpers::logical_relation_name(&schema.name)
         .unwrap_or_else(|| schema.name.clone());
-    let name = if schema.schema_name.eq_ignore_ascii_case("public") {
+    let name = if schema.schema_name == "public" {
         pg_quote_ident(&display)
     } else {
         format!(
@@ -2592,7 +2628,22 @@ pub(crate) fn pg_table_row_regtype_name(db: &BicDb, oid: i64) -> Result<Option<S
             pg_quote_ident(&display)
         )
     };
-    Ok(Some(if array { format!("{name}[]") } else { name }))
+    if array {
+        format!("{name}[]")
+    } else {
+        name
+    }
+}
+
+pub(crate) fn pg_table_row_regtype_name(db: &BicDb, oid: i64) -> Result<Option<String>> {
+    let Some(CatalogOid::Row(index, position)) = catalog_oid(db, oid)? else {
+        return Ok(None);
+    };
+    let schema = &index.schemas[position];
+    Ok(Some(table_row_sql_name(
+        schema,
+        schema.row_array_type_oid() == oid,
+    )))
 }
 
 pub fn pg_is_table_row_type_oid(db: &BicDb, oid: i32) -> Result<bool> {
@@ -2634,13 +2685,8 @@ pub fn pg_table_row_type_definition(
         Some(CatalogOid::Row(index, position)) => {
             let schema = &index.schemas[position];
             if schema.row_type_oid() == i64::from(oid) {
-                let name = if schema.schema_name.eq_ignore_ascii_case("public") {
-                    schema.name.clone()
-                } else {
-                    format!("{}.{}", schema.schema_name, schema.name)
-                };
                 return Ok(Some((
-                    name,
+                    table_row_sql_name(schema, false),
                     schema
                         .columns
                         .iter()

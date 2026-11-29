@@ -1511,3 +1511,219 @@ fn each_expression_matches_its_own_index_decoration_and_predicate() {
         [[SqlValue::Bool(false)]],
     );
 }
+
+#[test]
+fn case_functions_coerce_native_bpchar_to_text_for_projections_and_indexes() {
+    for storage in [
+        bicdb_core::StorageMode::EmbeddedMemory,
+        bicdb_core::StorageMode::ServerPaged,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = DbConfig::default().with_storage_mode(storage);
+        let mut db = BicDb::open_with_config(dir.path(), config.clone()).unwrap();
+        {
+            let mut sql = SqlSession::new(&mut db);
+            sql.execute(
+                "CREATE TABLE labels(id int PRIMARY KEY, fixed char(8), plain text);
+                 INSERT INTO labels VALUES (1, ' Apple', ' Apple  '),
+                     (2, E'Banana\\t', E'Banana\\t  '), (3, NULL, NULL), (4, '   ', '   ');
+                 CREATE UNIQUE INDEX labels_case ON labels(lower(fixed) COLLATE \"C\" text_pattern_ops);
+                 CREATE INDEX labels_upper ON labels(upper(fixed::text));",
+            )
+            .unwrap();
+            let rows = sql
+                .execute("SELECT lower(fixed), upper(fixed), lower(plain) FROM labels ORDER BY id")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                rows,
+                [
+                    [
+                        SqlValue::String(" apple".into()),
+                        SqlValue::String(" APPLE".into()),
+                        SqlValue::String(" apple  ".into())
+                    ],
+                    [
+                        SqlValue::String("banana\t".into()),
+                        SqlValue::String("BANANA\t".into()),
+                        SqlValue::String("banana\t  ".into())
+                    ],
+                    [SqlValue::Null, SqlValue::Null, SqlValue::Null],
+                    [
+                        SqlValue::String(String::new()),
+                        SqlValue::String(String::new()),
+                        SqlValue::String("   ".into())
+                    ],
+                ],
+            );
+            assert_eq!(
+                sql.execute(
+                    "SELECT lower(CAST(' Apple' AS char(8))), upper(CAST('Apple' AS char(8))::text)"
+                )
+                .unwrap()
+                .rows,
+                [[SqlValue::String(" apple".into()), SqlValue::String("APPLE".into())]],
+            );
+        }
+        db.close().unwrap();
+        let metadata: bicdb_core::FormatMetadata = serde_json::from_slice(
+            &std::fs::read(dir.path().join(bicdb_core::FORMAT_METADATA_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert!(metadata.feature_flags.contains("sql_bpchar_text_index_v1"));
+
+        let mut db = BicDb::open_with_config(dir.path(), config).unwrap();
+        let mut sql = SqlSession::new(&mut db);
+        sql.execute("INSERT INTO labels VALUES (5, 'Apple', 'different leading space')")
+            .unwrap();
+        let error = sql
+            .execute("INSERT INTO labels VALUES (6, ' apple ', 'same folded text')")
+            .unwrap_err();
+        assert_eq!(error.sqlstate(), "23505");
+        assert_eq!(
+            sql.execute(
+                "INSERT INTO labels VALUES (6, ' apple ', 'changed')
+                 ON CONFLICT(lower(fixed::text) COLLATE \"C\" text_pattern_ops)
+                 DO UPDATE SET plain=excluded.plain RETURNING id, lower(fixed), plain"
+            )
+            .unwrap()
+            .rows,
+            [[
+                SqlValue::Int(1),
+                SqlValue::String(" apple".into()),
+                SqlValue::String("changed".into())
+            ]],
+        );
+        assert_eq!(
+            sql.execute("SELECT id FROM labels WHERE upper(fixed)=' APPLE' ORDER BY id")
+                .unwrap()
+                .rows,
+            [[SqlValue::Int(1)]],
+        );
+        assert_eq!(
+            sql.execute(
+                "INSERT INTO labels VALUES (7, NULL, NULL)
+                 ON CONFLICT(lower(fixed)) DO NOTHING RETURNING id"
+            )
+            .unwrap()
+            .rows,
+            [[SqlValue::Int(7)]],
+        );
+    }
+}
+
+#[test]
+fn conflict_coalesce_arbiters_keep_the_column_type_and_index_predicate() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let mut sql = SqlSession::new(&mut db);
+    sql.execute(
+        "CREATE TABLE slots(k bigint, value text, live boolean);
+         CREATE UNIQUE INDEX active_slot ON slots(coalesce(k, 0)) WHERE live;
+         INSERT INTO slots VALUES (NULL, 'first', true)",
+    )
+    .unwrap();
+    assert_eq!(
+        sql.execute(
+            "INSERT INTO slots AS s VALUES (0, 'changed', true)
+             ON CONFLICT(coalesce(s.k, 0::bigint) int8_ops) WHERE s.live
+             DO UPDATE SET value = excluded.value RETURNING s.k, s.value"
+        )
+        .unwrap()
+        .rows,
+        [[SqlValue::Null, SqlValue::String("changed".to_string())]],
+    );
+    assert_eq!(
+        sql.execute(
+            "INSERT INTO slots VALUES (0, 'outside', false)
+             ON CONFLICT(coalesce(k, 0)) WHERE live DO NOTHING RETURNING k, value"
+        )
+        .unwrap()
+        .rows,
+        [[SqlValue::Int(0), SqlValue::String("outside".to_string())]],
+    );
+    for target in [
+        "(coalesce(k, 0))",
+        "(coalesce(k, 1)) WHERE live",
+        "(coalesce(k, 0) int4_ops) WHERE live",
+        "(k) WHERE live",
+    ] {
+        let query =
+            format!("INSERT INTO slots VALUES (0, 'bad', true) ON CONFLICT {target} DO NOTHING");
+        let error = sql.execute(&query).unwrap_err();
+        assert_eq!(error.sqlstate(), "42P10", "{query}: {error}");
+    }
+}
+
+#[test]
+fn aliased_conflict_targets_are_hidden_before_arbitration() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let mut sql = SqlSession::new(&mut db);
+    sql.execute(
+        "CREATE TABLE selection_scope(id int PRIMARY KEY, value text);
+         INSERT INTO selection_scope VALUES(1, 'seed')",
+    )
+    .unwrap();
+    assert_eq!(
+        sql.execute(
+            "INSERT INTO selection_scope AS s VALUES(1, 'alias')
+             ON CONFLICT(id) DO UPDATE SET value=s.value || excluded.value RETURNING s.value"
+        )
+        .unwrap()
+        .rows,
+        [[SqlValue::String("seedalias".to_string())]],
+    );
+    for query in [
+        "INSERT INTO selection_scope AS s VALUES(2, 'ignored')
+         ON CONFLICT(id) DO UPDATE SET value=selection_scope.value",
+        "INSERT INTO selection_scope AS s VALUES(1, 'ignored')
+         ON CONFLICT(id) DO UPDATE SET value=excluded.value WHERE selection_scope.value='seed'",
+        "INSERT INTO selection_scope AS s VALUES(1, 'ignored')
+         ON CONFLICT(id) DO NOTHING RETURNING selection_scope.value",
+        "INSERT INTO selection_scope AS s VALUES(1, 'ignored')
+         ON CONFLICT(id) DO NOTHING RETURNING selection_scope.*",
+        "INSERT INTO selection_scope AS s VALUES(1, 'ignored')
+         ON CONFLICT(id) DO UPDATE SET value=(SELECT selection_scope.value)",
+        "INSERT INTO public.selection_scope AS selection_scope VALUES(1, 'ignored')
+         ON CONFLICT(id) DO UPDATE SET value=public.selection_scope.value",
+    ] {
+        let error = sql.execute(query).unwrap_err();
+        assert_eq!(error.sqlstate(), "42P01", "{query}: {error}");
+    }
+    assert_eq!(
+        sql.execute(
+            "INSERT INTO selection_scope AS s VALUES(1, 'ignored')
+             ON CONFLICT(id) DO UPDATE SET value=(
+                 SELECT selection_scope.value FROM selection_scope WHERE id=s.id
+             ) RETURNING s.value"
+        )
+        .unwrap()
+        .rows,
+        [[SqlValue::String("seedalias".to_string())]],
+    );
+    assert_eq!(
+        sql.execute("SELECT id, value FROM selection_scope ORDER BY id")
+            .unwrap()
+            .rows,
+        [[SqlValue::Int(1), SqlValue::String("seedalias".to_string())]],
+    );
+
+    sql.execute(
+        "CREATE TABLE excluded(id int PRIMARY KEY, value text);
+         INSERT INTO excluded VALUES(1, 'old')",
+    )
+    .unwrap();
+    assert_eq!(
+        sql.execute(
+            "INSERT INTO excluded AS s VALUES(1, 'new')
+             ON CONFLICT(id) DO UPDATE SET value = excluded.value RETURNING s.value"
+        )
+        .unwrap()
+        .rows,
+        [[SqlValue::String("new".to_string())]],
+    );
+    let query = "INSERT INTO excluded AS s VALUES(1, 'ignored')
+                 ON CONFLICT(id) DO NOTHING RETURNING excluded.value";
+    assert_eq!(sql.execute(query).unwrap_err().sqlstate(), "42P01");
+}

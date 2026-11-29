@@ -573,6 +573,11 @@ pub(crate) enum Aggregate {
     Sum(FieldRef, bool, bool),
     ExactSumUnits(ExactUnitsAggregate, FieldRef),
     Avg(FieldRef, bool),
+    Interval {
+        field: FieldRef,
+        distinct: bool,
+        average: bool,
+    },
     Min(FieldRef, Option<String>),
     Max(FieldRef, Option<String>),
     BoolAnd(FieldRef, bool),
@@ -782,6 +787,15 @@ impl Aggregate {
                         "function avg(money) does not exist",
                     ));
                 }
+                if matches!(name.as_str(), "sum" | "avg")
+                    && field_type.as_deref() == Some("interval")
+                {
+                    return Ok(Self::Interval {
+                        field,
+                        distinct,
+                        average: name == "avg",
+                    });
+                }
                 match name.as_str() {
                     "sum" => Ok(Self::Sum(
                         field,
@@ -808,6 +822,7 @@ impl Aggregate {
             Self::Sum(_, _, _) => "sum".to_string(),
             Self::ExactSumUnits(_, _) => "bicdb_exact_sum_units".to_string(),
             Self::Avg(_, _) => "avg".to_string(),
+            Self::Interval { average, .. } => if *average { "avg" } else { "sum" }.to_string(),
             Self::Min(_, _) => "min".to_string(),
             Self::Max(_, _) => "max".to_string(),
             Self::BoolAnd(_, _) => "bool_and".to_string(),
@@ -906,6 +921,15 @@ impl Aggregate {
             Self::Avg(field, distinct) => {
                 average_aggregate_values(record_aggregate_values(records, field, *distinct, false)?)
             }
+            Self::Interval {
+                field,
+                distinct,
+                average,
+            } => interval_aggregate_values(
+                records.iter().map(|record| field.value(record)),
+                *distinct,
+                *average,
+            ),
             Self::Min(field, pg_type) => {
                 extreme_record_value(records, field, pg_type.as_deref(), false)
             }
@@ -1085,9 +1109,109 @@ pub(crate) fn env_lookup_qualified(
     matches.next().is_none().then(|| kind.clone()).flatten()
 }
 
+/// PostgreSQL's interval aggregates sum each finite component in its storage
+/// width. Infinities do not enter that sum or suppress its overflow checks.
+pub(crate) struct IntervalAggregateState {
+    sum: PgInterval,
+    finite_rows: u64,
+    positive_infinity: bool,
+    negative_infinity: bool,
+}
+
+impl IntervalAggregateState {
+    pub(crate) fn new() -> Self {
+        Self {
+            sum: PgInterval::ZERO,
+            finite_rows: 0,
+            positive_infinity: false,
+            negative_infinity: false,
+        }
+    }
+
+    fn fold(&mut self, interval: PgInterval) -> Result<()> {
+        if interval.is_positive_infinity() {
+            self.positive_infinity = true;
+        } else if interval.is_negative_infinity() {
+            self.negative_infinity = true;
+        } else {
+            self.sum = self
+                .sum
+                .checked_add(interval)
+                .map_err(|_| interval_aggregate_overflow())?;
+            self.finite_rows += 1;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fold_value(&mut self, value: SqlValue) -> Result<()> {
+        if let Some(interval) = interval_aggregate_input(value)? {
+            self.fold(interval)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, average: bool) -> Result<SqlValue> {
+        let interval = match (self.positive_infinity, self.negative_infinity) {
+            (true, true) => return Err(interval_aggregate_overflow()),
+            (true, false) => PgInterval::POSITIVE_INFINITY,
+            (false, true) => PgInterval::NEGATIVE_INFINITY,
+            (false, false) if self.finite_rows == 0 => return Ok(SqlValue::Null),
+            (false, false) if average => self
+                .sum
+                .checked_div(self.finite_rows as f64)
+                .map_err(|_| interval_aggregate_overflow())?,
+            (false, false) => self.sum,
+        };
+        Ok(SqlValue::String(render_interval(interval)))
+    }
+}
+
+fn interval_aggregate_overflow() -> SqlError {
+    SqlError::data_exception("22008", "interval out of range", None)
+}
+
+fn interval_aggregate_input(value: SqlValue) -> Result<Option<PgInterval>> {
+    if matches!(value, SqlValue::Null) {
+        return Ok(None);
+    }
+    let text = value.to_cell();
+    PgInterval::from_rendered_postgres_text(&text)
+        .map(Some)
+        .map_err(|error| postgres_interval_input_error(&text, error))
+}
+
+pub(crate) fn interval_aggregate_values(
+    values: impl IntoIterator<Item = Result<SqlValue>>,
+    distinct: bool,
+    average: bool,
+) -> Result<SqlValue> {
+    let mut state = IntervalAggregateState::new();
+    if distinct {
+        let mut intervals = BTreeMap::new();
+        for value in values {
+            if let Some(interval) = interval_aggregate_input(value?)? {
+                intervals
+                    .entry(interval.comparison_micros())
+                    .or_insert(interval);
+            }
+        }
+        for interval in intervals.into_values() {
+            state.fold(interval)?;
+        }
+    } else {
+        for value in values {
+            state.fold_value(value?)?;
+        }
+    }
+    state.finish(average)
+}
+
 /// `SUM` result type per PostgreSQL: small ints -> int8, int8 -> numeric, floats
 /// -> float8, numeric -> numeric. `None` for non-numeric inputs.
 pub(crate) fn aggregate_pg_type_for_sum(arg_type: String) -> Option<String> {
+    if arg_type == "interval" {
+        return Some(arg_type);
+    }
     Some(
         if is_small_integer_pg_type(&arg_type) {
             "int8"
@@ -1112,6 +1236,9 @@ pub(crate) fn aggregate_pg_type_for_sum(arg_type: String) -> Option<String> {
 
 /// `AVG` result type per PostgreSQL: floats -> float8, integer/numeric -> numeric.
 pub(crate) fn aggregate_pg_type_for_avg(arg_type: String) -> Option<String> {
+    if arg_type == "interval" {
+        return Some(arg_type);
+    }
     Some(
         if matches!(
             arg_type.as_str(),
@@ -1573,6 +1700,7 @@ pub(crate) fn aggregate_result_pg_type(
         }
         Aggregate::CountAll | Aggregate::CountField(_, _) => Some("int8".to_string()),
         Aggregate::ExactSumUnits(_, _) => Some("text".to_string()),
+        Aggregate::Interval { .. } => Some("interval".to_string()),
         Aggregate::Min(field, _) | Aggregate::Max(field, _) => field_pg_type(field, schema),
         Aggregate::BoolAnd(_, _) | Aggregate::BoolOr(_, _) => Some("bool".to_string()),
         Aggregate::StringAgg { .. } => Some("text".to_string()),
@@ -4688,6 +4816,7 @@ pub(crate) fn is_collecting_aggregate(aggregate: &Aggregate) -> bool {
             | Aggregate::CountField(_, true)
             | Aggregate::Sum(_, true, _)
             | Aggregate::Avg(_, true)
+            | Aggregate::Interval { distinct: true, .. }
             | Aggregate::BoolAnd(_, true)
             | Aggregate::BoolOr(_, true)
     )

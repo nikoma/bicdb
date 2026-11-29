@@ -266,6 +266,7 @@ fn oracle_case_v1_replacement_matches(old: &IndexDefinition, new: &IndexDefiniti
             | (IndexField::OracleUpperNationalV1(a), IndexField::OracleUpperNationalV1(b))
             | (IndexField::OracleLowerNationalV1(a), IndexField::OracleLowerNationalV1(b))
             | (IndexField::Trim(a), IndexField::Trim(b))
+            | (IndexField::TrimTrailingSpaces(a), IndexField::TrimTrailingSpaces(b))
             | (IndexField::TimestampDay(a), IndexField::TimestampDay(b))
             | (IndexField::Coalesce { field: a, .. }, IndexField::Coalesce { field: b, .. }) => {
                 field(a, b)
@@ -353,6 +354,7 @@ fn oracle_case_v1_definition(mut definition: IndexDefinition) -> IndexDefinition
             | IndexField::OracleUpperNationalV1(inner)
             | IndexField::OracleLowerNationalV1(inner)
             | IndexField::Trim(inner)
+            | IndexField::TrimTrailingSpaces(inner)
             | IndexField::TimestampDay(inner)
             | IndexField::Coalesce { field: inner, .. } => field(inner),
             IndexField::FirstNonNull(fields) => fields.iter_mut().for_each(field),

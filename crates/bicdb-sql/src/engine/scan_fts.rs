@@ -1403,6 +1403,7 @@ impl<'db> SqlEngine<'db> {
             CountAll,
             CountField,
             Sum { money: bool },
+            Interval { average: bool },
             ExactSumUnits(bicdb_core::ExactDecimalUnitsSum),
             Min,
             Max,
@@ -1451,6 +1452,11 @@ impl<'db> SqlEngine<'db> {
                     crate::eval::Aggregate::Sum(field, false, money) => {
                         (StreamingFoldKind::Sum { money }, field, None)
                     }
+                    crate::eval::Aggregate::Interval {
+                        field,
+                        distinct: false,
+                        average,
+                    } => (StreamingFoldKind::Interval { average }, field, None),
                     crate::eval::Aggregate::ExactSumUnits(aggregate, field) => {
                         self.require_exact_decimal_units()?;
                         (
@@ -1567,6 +1573,10 @@ impl<'db> SqlEngine<'db> {
                 money: bool,
                 partial: Option<SqlValue>,
             },
+            Interval {
+                average: bool,
+                state: crate::eval::IntervalAggregateState,
+            },
             ExactSumUnits(bicdb_core::ExactDecimalUnitsSum),
             Extreme {
                 greatest: bool,
@@ -1601,6 +1611,7 @@ impl<'db> SqlEngine<'db> {
                             }
                         }
                     }
+                    Self::Interval { state, .. } => state.fold_value(value)?,
                     Self::ExactSumUnits(sum) => {
                         crate::eval::add_exact_units_value(sum, value)?;
                     }
@@ -1640,6 +1651,7 @@ impl<'db> SqlEngine<'db> {
                 Ok(match self {
                     Self::Count(count) => SqlValue::Int(count),
                     Self::Sum { partial, .. } => partial.unwrap_or(SqlValue::Null),
+                    Self::Interval { average, state } => return state.finish(average),
                     Self::ExactSumUnits(sum) => {
                         return crate::eval::finish_exact_units_sum(sum);
                     }
@@ -1659,6 +1671,10 @@ impl<'db> SqlEngine<'db> {
                         StreamingFoldKind::Sum { money } => Accumulator::Sum {
                             money: *money,
                             partial: None,
+                        },
+                        StreamingFoldKind::Interval { average } => Accumulator::Interval {
+                            average: *average,
+                            state: crate::eval::IntervalAggregateState::new(),
                         },
                         StreamingFoldKind::ExactSumUnits(sum) => {
                             Accumulator::ExactSumUnits(sum.clone())
@@ -3437,6 +3453,11 @@ impl<'db> SqlEngine<'db> {
                 money: bool,
                 partial: Option<SqlValue>,
             },
+            Interval {
+                field: FieldRef,
+                average: bool,
+                state: crate::eval::IntervalAggregateState,
+            },
             ExactSumUnits {
                 field: FieldRef,
                 sum: bicdb_core::ExactDecimalUnitsSum,
@@ -3480,6 +3501,15 @@ impl<'db> SqlEngine<'db> {
                     field,
                     money,
                     partial: None,
+                },
+                crate::eval::Aggregate::Interval {
+                    field,
+                    distinct: false,
+                    average,
+                } => Fold::Interval {
+                    field,
+                    average,
+                    state: crate::eval::IntervalAggregateState::new(),
                 },
                 crate::eval::Aggregate::ExactSumUnits(aggregate, field) => {
                     self.require_exact_decimal_units()?;
@@ -3566,6 +3596,11 @@ impl<'db> SqlEngine<'db> {
                         Fold::CountField(field, count) => {
                             *count += crate::eval::record_aggregate_count(&matching, field, false)?
                                 as i64;
+                        }
+                        Fold::Interval { field, state, .. } => {
+                            for record in &matching {
+                                state.fold_value(field.value(record)?)?;
+                            }
                         }
                         Fold::ExactSumUnits { field, sum } => {
                             for record in &matching {
@@ -3663,6 +3698,7 @@ impl<'db> SqlEngine<'db> {
             row.push(match fold {
                 Fold::CountAll(count) | Fold::CountField(_, count) => SqlValue::Int(count),
                 Fold::Sum { partial, .. } => partial.unwrap_or(SqlValue::Null),
+                Fold::Interval { average, state, .. } => state.finish(average)?,
                 Fold::ExactSumUnits { sum, .. } => crate::eval::finish_exact_units_sum(sum)?,
                 Fold::Extreme { best, .. } => best,
                 Fold::Bool { state, .. } => state.map(SqlValue::Bool).unwrap_or(SqlValue::Null),

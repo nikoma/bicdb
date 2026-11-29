@@ -1481,17 +1481,20 @@ impl<'db> SqlEngine<'db> {
                 {
                     return Ok(value);
                 }
-                if let Some(value) = context
-                    .row_lookup
-                    .scalar_value_for_relation_alias(row, &ident.value)
-                {
-                    return Ok(value);
+                let source = crate::slot_types::current_table(&ident.value);
+                if source.is_none() {
+                    if let Some(value) = context
+                        .row_lookup
+                        .scalar_value_for_relation_alias(row, &ident.value)
+                    {
+                        return Ok(value);
+                    }
                 }
                 if let Some(value) = context
                     .row_lookup
                     .composite_value_for_relation_alias(row, &ident.value)
                 {
-                    return Ok(hydrate_relation_composite(self.db_ref(), value));
+                    return Ok(hydrate_relation_composite(self.db_ref(), source, value));
                 }
                 if let Some(value) = routine_var_from_ident(&self.routine_vars, ident) {
                     return Ok(value);
@@ -2040,10 +2043,11 @@ impl<'db> SqlEngine<'db> {
             return Ok(anonymous_record_value(args, arg_types));
         }
         if matches!(name.as_str(), "pg_typeof" | "pg_catalog.pg_typeof") {
-            return Ok(pg_typeof_result(
+            return pg_typeof_result_with_db(
+                self.db_ref(),
                 arg_types.first().and_then(Option::as_ref),
                 args.first(),
-            ));
+            );
         }
         if crate::routine_overloads::user_function_takes_builtin_call(
             self.db_ref(),
@@ -3390,11 +3394,15 @@ impl<'db> SqlEngine<'db> {
                 {
                     return Ok(value);
                 }
-                if let Some(value) = scalar_sql_row_value_for_relation_alias(row, &ident.value) {
-                    return Ok(value);
+                let source = crate::slot_types::current_table(&ident.value);
+                if source.is_none() {
+                    if let Some(value) = scalar_sql_row_value_for_relation_alias(row, &ident.value)
+                    {
+                        return Ok(value);
+                    }
                 }
                 if let Some(value) = composite_sql_row_value_for_relation_alias(row, &ident.value) {
-                    return Ok(hydrate_relation_composite(self.db_ref(), value));
+                    return Ok(hydrate_relation_composite(self.db_ref(), source, value));
                 }
                 if let Some(outer_row) = &self.outer_row {
                     if let Some(value) = outer_row.value_from_parts(&[ident_value(ident)]) {
@@ -3828,10 +3836,11 @@ impl<'db> SqlEngine<'db> {
             return Ok(anonymous_record_value(args, arg_types));
         }
         if matches!(name.as_str(), "pg_typeof" | "pg_catalog.pg_typeof") {
-            return Ok(pg_typeof_result(
+            return pg_typeof_result_with_db(
+                self.db_ref(),
                 arg_types.first().and_then(Option::as_ref),
                 args.first(),
-            ));
+            );
         }
         if crate::routine_overloads::user_function_takes_builtin_call(
             self.db_ref(),

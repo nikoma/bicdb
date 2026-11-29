@@ -754,7 +754,7 @@ impl<'db> SqlEngine<'db> {
         table: &str,
         alias: &TableAlias,
     ) -> Result<RowSet> {
-        let Some((columns, base_table)) = self.relation_table_columns(table, &[]) else {
+        let Some((columns, schema)) = self.relation_table_columns(table, &[]) else {
             resolve_session_relation_name(self.db_ref(), table)?;
             return Err(SqlError::Unsupported(
                 "column aliases require a relation with declared columns".into(),
@@ -763,12 +763,10 @@ impl<'db> SqlEngine<'db> {
         let qualifier = &alias.name.value;
         let (old_names, types): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
         let new_names = table_alias_columns(table, qualifier, &alias.columns, &old_names)?;
-        let collations = if base_table {
-            let physical = resolve_session_relation_name(self.db_ref(), table)?;
-            let schema = load_schema_shared(self.db_ref(), &physical)?;
+        let collations = if let Some(schema) = schema {
             old_names
                 .iter()
-                .map(|name| schema.as_ref()?.column(name)?.collation.clone())
+                .map(|name| schema.column(name)?.collation.clone())
                 .collect()
         } else {
             Vec::new()

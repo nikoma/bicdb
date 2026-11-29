@@ -161,6 +161,22 @@ pub(crate) fn current_schema_qualifier_matches(parts: &[String]) -> Option<bool>
     })
 }
 
+/// The exact table bound to a whole-row reference in this query.
+pub(crate) fn current_table(qualifier: &str) -> Option<Arc<TableSchema>> {
+    FRAMES.with(|frames| {
+        let frames = frames.borrow();
+        let mut sources = frames
+            .last()?
+            .relations
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(qualifier));
+        let (_, RelationTypes::Schema(schema)) = sources.next()? else {
+            return None;
+        };
+        sources.next().is_none().then(|| Arc::clone(schema))
+    })
+}
+
 /// The declared type of `qualifier.column` as registered by the innermost
 /// frame that knows `qualifier`: `None` = no frame registered the qualifier
 /// (the caller may resolve it another way), `Some(None)` = registered but

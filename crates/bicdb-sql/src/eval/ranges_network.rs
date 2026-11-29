@@ -3956,9 +3956,9 @@ pub(crate) fn eval_typed_interval_arithmetic(
     let result = if left_interval && right_interval {
         let left_text = left.to_cell();
         let right_text = right.to_cell();
-        let left = PgInterval::from_postgres_text(&left_text)
+        let left = PgInterval::from_rendered_postgres_text(&left_text)
             .map_err(|error| postgres_interval_input_error(&left_text, error))?;
-        let right = PgInterval::from_postgres_text(&right_text)
+        let right = PgInterval::from_rendered_postgres_text(&right_text)
             .map_err(|error| postgres_interval_input_error(&right_text, error))?;
         if matches!(op, BinaryOperator::Plus) {
             left.checked_add(right)
@@ -3972,7 +3972,7 @@ pub(crate) fn eval_typed_interval_arithmetic(
             (right, left)
         };
         let interval_text = interval.to_cell();
-        let interval = PgInterval::from_postgres_text(&interval_text)
+        let interval = PgInterval::from_rendered_postgres_text(&interval_text)
             .map_err(|error| postgres_interval_input_error(&interval_text, error))?;
         let scalar = sql_value_f64(scalar).ok_or_else(|| {
             SqlError::undefined_function("interval arithmetic requires a double precision scalar")

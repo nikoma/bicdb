@@ -79,9 +79,9 @@ pub(crate) enum PersistenceDdl {
     /// `ALTER TABLE name INHERIT parent` (`true`) or `NO INHERIT parent`,
     /// one or more comma-separated actions applied in order.
     Inherit {
-        table: String,
+        table: ObjectName,
         if_exists: bool,
-        parents: Vec<(String, bool)>,
+        parents: Vec<(ObjectName, bool)>,
     },
     /// `ALTER TABLE name SET LOGGED` (`false`) or `SET UNLOGGED` (`true`).
     SetPersistence {
@@ -105,17 +105,24 @@ fn identifier(token: &Token) -> Option<String> {
 
 /// Reads a possibly qualified relation name starting at significant index
 /// `at`; returns it and the next significant index.
-fn relation_at(tokens: &[Token], significant: &[usize], at: usize) -> Option<(String, usize)> {
-    let mut parts = vec![identifier(&tokens[*significant.get(at)?])?];
+fn relation_at(tokens: &[Token], significant: &[usize], at: usize) -> Option<(ObjectName, usize)> {
+    let ident_at = |position: usize| match &tokens[*significant.get(position)?] {
+        Token::Word(word) => Some(match word.quote_style {
+            Some(quote) => Ident::with_quote(quote, &word.value),
+            None => Ident::new(&word.value),
+        }),
+        _ => None,
+    };
+    let mut parts = vec![ident_at(at)?];
     let mut next = at + 1;
     while significant
         .get(next)
         .is_some_and(|&index| tokens[index] == Token::Period)
     {
-        parts.push(identifier(&tokens[*significant.get(next + 1)?])?);
+        parts.push(ident_at(next + 1)?);
         next += 2;
     }
-    Some((relation_name_from_parts(&parts).ok()?, next))
+    Some((ObjectName::from(parts), next))
 }
 
 pub(crate) fn parse_persistence_ddl(sql: &str) -> Result<Option<PersistenceDdl>> {
@@ -170,11 +177,14 @@ pub(crate) fn parse_persistence_ddl(sql: &str) -> Result<Option<PersistenceDdl>>
         let Some((table, next)) = relation_at(&tokens, &sig, position) else {
             return Ok(None);
         };
+        let Ok(table_storage) = relation_name(&table) else {
+            return Ok(None);
+        };
         if at(next).is_some_and(|token| is_keyword(token, "SET")) && sig.len() == next + 2 {
             if let Some(token) = at(next + 1) {
                 if is_keyword(token, "LOGGED") || is_keyword(token, "UNLOGGED") {
                     return Ok(Some(PersistenceDdl::SetPersistence {
-                        table,
+                        table: table_storage,
                         if_exists,
                         unlogged: is_keyword(token, "UNLOGGED"),
                     }));
@@ -253,7 +263,7 @@ pub(crate) fn parse_persistence_ddl(sql: &str) -> Result<Option<PersistenceDdl>>
                 .iter()
                 .map(crate::eval::rewrite_helpers::token_sql)
                 .collect(),
-            table,
+            table: table_storage,
             create: false,
             if_not_exists,
             unlogged: false,
@@ -282,6 +292,9 @@ pub(crate) fn parse_persistence_ddl(sql: &str) -> Result<Option<PersistenceDdl>>
         position += 3;
     }
     let Some((table, after_name)) = relation_at(&tokens, &sig, position) else {
+        return Ok(None);
+    };
+    let Ok(table) = relation_name(&table) else {
         return Ok(None);
     };
     // Column definitions start after the first parenthesis; each element

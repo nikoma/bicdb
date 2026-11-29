@@ -231,6 +231,20 @@ pub(crate) fn pg_typeof_result(
         .unwrap_or(SqlValue::Null)
 }
 
+pub(crate) fn pg_typeof_result_with_db(
+    db: &BicDb,
+    declared_type: Option<&String>,
+    value: Option<&SqlValue>,
+) -> Result<SqlValue> {
+    let result = pg_typeof_result(declared_type, value);
+    if let SqlValue::String(name) = &result {
+        if let Some((schema, array)) = stored_table_row_type(db, name)? {
+            return Ok(SqlValue::String(table_row_sql_name(&schema, array)));
+        }
+    }
+    Ok(result)
+}
+
 /// sqlparser represents PostgreSQL CURRENT_CATALOG as a keyword function.
 /// A quoted user function, qualified column, or actual function call is a
 /// different expression, even when its identifier has the same spelling.

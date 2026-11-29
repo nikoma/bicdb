@@ -1214,10 +1214,17 @@ fn conflict_key_type_and_collation<'a>(
             };
             Some((&column.pg_type, collation))
         }
-        ConflictKeyIdentity::Expression(IndexField::Lower(inner) | IndexField::Upper(inner)) => {
+        ConflictKeyIdentity::Expression(
+            IndexField::Lower(inner)
+            | IndexField::Upper(inner)
+            | IndexField::TrimTrailingSpaces(inner),
+        ) => {
             let (_, collation) =
                 conflict_key_type_and_collation(schema, &conflict_key_identity(schema, inner))?;
             Some(("text", collation))
+        }
+        ConflictKeyIdentity::Expression(IndexField::Coalesce { field, .. }) => {
+            conflict_key_type_and_collation(schema, &conflict_key_identity(schema, field))
         }
         ConflictKeyIdentity::Expression(_) => None,
     }
@@ -2463,7 +2470,8 @@ pub(crate) fn index_field_pg_type(schema: &TableSchema, field: &IndexField) -> O
         | IndexField::OracleUpperNationalV1(_)
         | IndexField::OracleLowerV1(_)
         | IndexField::OracleLowerNationalV1(_)
-        | IndexField::Trim(_) => Some("text".to_string()),
+        | IndexField::Trim(_)
+        | IndexField::TrimTrailingSpaces(_) => Some("text".to_string()),
         IndexField::MetadataPath(_) => None,
     }
 }
@@ -2699,6 +2707,12 @@ pub(crate) fn record_index_field_sql_value(
             SqlValue::Null => SqlValue::Null,
             value => SqlValue::String(value.to_cell().trim().to_string()),
         },
+        IndexField::TrimTrailingSpaces(inner) => {
+            match record_index_field_sql_value(record, inner, schema) {
+                SqlValue::Null => SqlValue::Null,
+                value => SqlValue::String(value.to_cell().trim_end_matches(' ').to_string()),
+            }
+        }
     }
 }
 

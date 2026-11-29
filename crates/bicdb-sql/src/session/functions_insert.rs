@@ -1151,7 +1151,7 @@ impl<'db> SqlSession<'db> {
         }
         let schema = load_schema_shared(self.db_ref(), &table)?;
         if let Some(schema) = schema.as_deref() {
-            super::conflict_scope::validate_excluded_references(insert, &table, schema)?;
+            super::conflict_scope::validate_conflict_references(insert, &table, schema)?;
         }
         let mut inference = None;
         if let (Some(schema), Some(OnInsert::OnConflict(conflict))) =

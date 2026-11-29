@@ -1788,6 +1788,11 @@ impl BicDb {
                 format::SQL_LIKE_INDEX_PREDICATE_FEATURE_FLAG.into(),
             ])?;
         }
+        if definition.uses_trim_trailing_spaces() {
+            self.install_replicated_reader_features(&[
+                format::SQL_BPCHAR_TEXT_INDEX_FEATURE_FLAG.into()
+            ])?;
+        }
         if decimal_predicate::affected(definition) {
             if let Err(error) = format::enable_decimal_predicate_comparison_v1(&self.path) {
                 self.fence_durability("decimal_predicate.format_fence", &error);

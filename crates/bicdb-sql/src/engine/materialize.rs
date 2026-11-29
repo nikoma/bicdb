@@ -370,10 +370,11 @@ impl<'db> SqlEngine<'db> {
                     return Ok(anonymous_record_value(args, arg_types));
                 }
                 if matches!(name.as_str(), "pg_typeof" | "pg_catalog.pg_typeof") {
-                    return Ok(pg_typeof_result(
+                    return pg_typeof_result_with_db(
+                        self.db_ref(),
                         arg_types.first().and_then(Option::as_ref),
                         args.first(),
-                    ));
+                    );
                 }
                 if crate::routine_overloads::user_function_takes_builtin_call(
                     self.db_ref(),
@@ -1860,13 +1861,8 @@ impl<'db> SqlEngine<'db> {
                     .as_ref()
                     .map(|alias| alias.columns.as_slice())
                     .unwrap_or(&[]);
-                let (typed_columns, is_base_table) =
-                    self.relation_table_columns(&table, alias_columns)?;
-                let columns = if is_base_table {
-                    let resolved = resolve_session_relation_name(self.db_ref(), &table).ok()?;
-                    let schema = load_schema_shared(self.db_ref(), &resolved)
-                        .ok()
-                        .flatten()?;
+                let (typed_columns, schema) = self.relation_table_columns(&table, alias_columns)?;
+                let columns = if let Some(schema) = schema {
                     // This schema has already passed exact-row admission.
                     // Derive its stored OID directly: building the global OID
                     // directory would observe unrelated schema rows on a cold
@@ -2890,7 +2886,6 @@ impl<'db> SqlEngine<'db> {
                 ..
             } => {
                 let table = relation_name(name).ok()?;
-                let short = table.rsplit('.').next().unwrap_or(&table).to_string();
                 let alias_name = alias
                     .as_ref()
                     .map(|alias| alias.name.value.clone())
@@ -2899,12 +2894,13 @@ impl<'db> SqlEngine<'db> {
                     .as_ref()
                     .map(|alias| alias.columns.as_slice())
                     .unwrap_or(&[]);
-                let (columns, is_base_table) = self.relation_table_columns(&table, alias_cols)?;
+                let (columns, schema) = self.relation_table_columns(&table, alias_cols)?;
+                let row_type = schema.map(|schema| table_row_sql_name(&schema, false));
                 // Multiple executor binding qualifiers name the same source
                 // fields. They are not extra SQL-visible output columns.
                 env.push(RelationColumns {
                     alias: alias_name.to_ascii_lowercase(),
-                    row_type: is_base_table.then(|| short.to_ascii_lowercase()),
+                    row_type,
                     columns,
                 });
                 Some(())
@@ -2987,12 +2983,12 @@ impl<'db> SqlEngine<'db> {
     /// uses. `None` for virtual/catalog tables, sequences and schemaless
     /// collections — those fall back to the value-independent default.
     ///
-    /// The returned bool identifies base tables for row-type and origin metadata.
+    /// Base tables include their schema for row-type and origin metadata.
     pub(crate) fn relation_table_columns(
         &self,
         table: &str,
         alias_cols: &[TableAliasColumnDef],
-    ) -> Option<(Vec<(String, Option<String>)>, bool)> {
+    ) -> Option<(Vec<(String, Option<String>)>, Option<Arc<TableSchema>>)> {
         if let Some(cte) = self.cte(table) {
             let columns = cte
                 .columns
@@ -3000,7 +2996,7 @@ impl<'db> SqlEngine<'db> {
                 .enumerate()
                 .map(|(idx, name)| (name.clone(), cte.column_type(idx)))
                 .collect();
-            return Some((rename_relation_columns(columns, alias_cols)?, false));
+            return Some((rename_relation_columns(columns, alias_cols)?, None));
         }
         if let Some(view) = load_view(self.db_ref(), table).ok().flatten() {
             let columns = view
@@ -3009,11 +3005,11 @@ impl<'db> SqlEngine<'db> {
                 .filter(|column| !column.hidden)
                 .map(|column| (column.name.clone(), Some(column.pg_type.clone())))
                 .collect();
-            return Some((rename_relation_columns(columns, alias_cols)?, false));
+            return Some((rename_relation_columns(columns, alias_cols)?, None));
         }
         if is_virtual_table(table) {
             let columns = virtual_table_column_types(table)?;
-            return Some((rename_relation_columns(columns, alias_cols)?, false));
+            return Some((rename_relation_columns(columns, alias_cols)?, None));
         }
         if load_sequence(self.db_ref(), table).ok().flatten().is_some() {
             let columns = vec![
@@ -3021,7 +3017,7 @@ impl<'db> SqlEngine<'db> {
                 ("log_cnt".into(), Some("int8".into())),
                 ("is_called".into(), Some("bool".into())),
             ];
-            return Some((rename_relation_columns(columns, alias_cols)?, false));
+            return Some((rename_relation_columns(columns, alias_cols)?, None));
         }
         let table = resolve_session_relation_name(self.db_ref(), table).ok()?;
         let schema = load_schema_shared(self.db_ref(), &table).ok().flatten()?;
@@ -3031,7 +3027,7 @@ impl<'db> SqlEngine<'db> {
             .filter(|column| !column.hidden)
             .map(|column| (column.name.clone(), Some(column.pg_type.clone())))
             .collect();
-        Some((rename_relation_columns(columns, alias_cols)?, true))
+        Some((rename_relation_columns(columns, alias_cols)?, Some(schema)))
     }
 
     /// Infer the logical PostgreSQL type of a projected expression against a

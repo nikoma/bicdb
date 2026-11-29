@@ -5232,6 +5232,8 @@ pub enum IndexField {
     /// Midnight floor of a canonical timestamp-without-time-zone key.
     /// SQL admits only timestamp inputs using the ordered scalar codec.
     TimestampDay(Box<IndexField>),
+    /// PostgreSQL bpchar-to-text coercion removes only trailing ASCII spaces.
+    TrimTrailingSpaces(Box<IndexField>),
 }
 
 impl IndexField {
@@ -5242,6 +5244,7 @@ impl IndexField {
             Self::Upper(inner)
             | Self::Lower(inner)
             | Self::Trim(inner)
+            | Self::TrimTrailingSpaces(inner)
             | Self::TimestampDay(inner)
             | Self::Coalesce { field: inner, .. } => inner.uses_oracle_simple_case_v1(),
             Self::FirstNonNull(fields) => fields.iter().any(Self::uses_oracle_simple_case_v1),
@@ -5249,7 +5252,38 @@ impl IndexField {
         }
     }
 }
+impl IndexField {
+    fn uses_trim_trailing_spaces(&self) -> bool {
+        match self {
+            Self::TrimTrailingSpaces(_) => true,
+            Self::Upper(inner)
+            | Self::Lower(inner)
+            | Self::OracleUpperV1(inner)
+            | Self::OracleUpperNationalV1(inner)
+            | Self::OracleLowerV1(inner)
+            | Self::OracleLowerNationalV1(inner)
+            | Self::Trim(inner)
+            | Self::TimestampDay(inner)
+            | Self::Coalesce { field: inner, .. } => inner.uses_trim_trailing_spaces(),
+            Self::FirstNonNull(fields) => fields.iter().any(Self::uses_trim_trailing_spaces),
+            _ => false,
+        }
+    }
+}
 impl IndexPredicate {
+    fn uses_trim_trailing_spaces(&self) -> bool {
+        match self {
+            Self::Field { field } => field.uses_trim_trailing_spaces(),
+            Self::Literal { .. } => false,
+            Self::Unary { value, .. } | Self::Like { value, .. } => {
+                value.uses_trim_trailing_spaces()
+            }
+            Self::Binary { left, right, .. } => {
+                left.uses_trim_trailing_spaces() || right.uses_trim_trailing_spaces()
+            }
+        }
+    }
+
     fn uses_like(&self) -> bool {
         match self {
             Self::Like { .. } => true,
@@ -5273,6 +5307,24 @@ impl IndexPredicate {
     }
 }
 impl IndexDefinition {
+    pub(crate) fn uses_trim_trailing_spaces(&self) -> bool {
+        self.fields
+            .iter()
+            .any(IndexField::uses_trim_trailing_spaces)
+            || self
+                .predicate
+                .as_ref()
+                .is_some_and(IndexPredicate::uses_trim_trailing_spaces)
+            || self.exclusion.as_ref().is_some_and(|exclusion| {
+                exclusion.elements.iter().any(|element| match element {
+                    IndexExclusionElement::Equal { field } => field.uses_trim_trailing_spaces(),
+                    IndexExclusionElement::Overlaps { start, end, .. } => {
+                        start.uses_trim_trailing_spaces() || end.uses_trim_trailing_spaces()
+                    }
+                })
+            })
+    }
+
     pub(crate) fn uses_oracle_simple_case_v1(&self) -> bool {
         self.fields
             .iter()
@@ -10322,6 +10374,7 @@ fn index_definition_untouched(
             | IndexField::OracleLowerV1(inner)
             | IndexField::OracleLowerNationalV1(inner)
             | IndexField::Trim(inner)
+            | IndexField::TrimTrailingSpaces(inner)
             | IndexField::TimestampDay(inner)
             | IndexField::Coalesce { field: inner, .. } => base_column(inner),
             // Several base columns: treat any change as relevant.
@@ -25117,6 +25170,7 @@ fn validate_secure_index_field(
         | IndexField::OracleLowerV1(inner)
         | IndexField::OracleLowerNationalV1(inner)
         | IndexField::Trim(inner)
+        | IndexField::TrimTrailingSpaces(inner)
         | IndexField::TimestampDay(inner)
         | IndexField::Coalesce { field: inner, .. } => {
             validate_secure_index_field(collection, unique, policy, inner)
@@ -25137,6 +25191,7 @@ fn index_field_contains_geometry(field: &IndexField) -> bool {
         | IndexField::OracleLowerV1(inner)
         | IndexField::OracleLowerNationalV1(inner)
         | IndexField::Trim(inner)
+        | IndexField::TrimTrailingSpaces(inner)
         | IndexField::TimestampDay(inner)
         | IndexField::Coalesce { field: inner, .. } => index_field_contains_geometry(inner),
         IndexField::FirstNonNull(fields) => fields.iter().any(index_field_contains_geometry),
@@ -25172,6 +25227,7 @@ fn validate_index_field(index: &str, field: &IndexField) -> Result<()> {
         | IndexField::OracleLowerV1(inner)
         | IndexField::OracleLowerNationalV1(inner)
         | IndexField::Trim(inner)
+        | IndexField::TrimTrailingSpaces(inner)
         | IndexField::TimestampDay(inner)
         | IndexField::Coalesce { field: inner, .. } => validate_index_field(index, inner)?,
         IndexField::FirstNonNull(fields) => {
@@ -25446,6 +25502,12 @@ fn image_cells_index_key(
                 IndexValue::Null => IndexValue::Null,
                 value => IndexValue::String(index_value_text(&value).trim().to_string()),
             },
+            IndexField::TrimTrailingSpaces(inner) => match field_value(stored, cells, inner)? {
+                IndexValue::Null => IndexValue::Null,
+                value => {
+                    IndexValue::String(index_value_text(&value).trim_end_matches(' ').to_string())
+                }
+            },
         })
     }
     fields
@@ -25580,6 +25642,12 @@ fn stored_index_key(stored: &StoredRecord, fields: &[IndexField]) -> Option<Vec<
                 IndexValue::Null => IndexValue::Null,
                 value => IndexValue::String(index_value_text(&value).trim().to_string()),
             },
+            IndexField::TrimTrailingSpaces(inner) => match field_value(stored, cells, inner)? {
+                IndexValue::Null => IndexValue::Null,
+                value => {
+                    IndexValue::String(index_value_text(&value).trim_end_matches(' ').to_string())
+                }
+            },
         })
     }
     fields
@@ -25652,6 +25720,14 @@ fn record_index_field_json(record: &Record, field: &IndexField) -> Value {
         IndexField::Trim(inner) => match record_index_field_json(record, inner) {
             Value::Null => Value::Null,
             value => Value::String(predicate_value_text(&value).trim().to_string()),
+        },
+        IndexField::TrimTrailingSpaces(inner) => match record_index_field_json(record, inner) {
+            Value::Null => Value::Null,
+            value => Value::String(
+                predicate_value_text(&value)
+                    .trim_end_matches(' ')
+                    .to_string(),
+            ),
         },
     }
 }
@@ -26129,6 +26205,7 @@ fn index_fields_have_timestamp_day(fields: &[IndexField]) -> bool {
         | IndexField::OracleLowerV1(inner)
         | IndexField::OracleLowerNationalV1(inner)
         | IndexField::Trim(inner)
+        | IndexField::TrimTrailingSpaces(inner)
         | IndexField::Coalesce { field: inner, .. } => {
             index_fields_have_timestamp_day(std::slice::from_ref(inner))
         }
@@ -26170,6 +26247,7 @@ pub fn timestamp_day_index_inputs_supported(record: &Record, fields: &[IndexFiel
         | IndexField::OracleLowerV1(inner)
         | IndexField::OracleLowerNationalV1(inner)
         | IndexField::Trim(inner)
+        | IndexField::TrimTrailingSpaces(inner)
         | IndexField::Coalesce { field: inner, .. } => {
             timestamp_day_index_inputs_supported(record, std::slice::from_ref(inner))
         }
@@ -26245,6 +26323,10 @@ fn record_index_field_value(record: &Record, field: &IndexField) -> IndexValue {
         IndexField::Trim(inner) => match record_index_field_value(record, inner) {
             IndexValue::Null => IndexValue::Null,
             value => IndexValue::String(index_value_text(&value).trim().to_string()),
+        },
+        IndexField::TrimTrailingSpaces(inner) => match record_index_field_value(record, inner) {
+            IndexValue::Null => IndexValue::Null,
+            value => IndexValue::String(index_value_text(&value).trim_end_matches(' ').to_string()),
         },
     }
 }
@@ -28051,6 +28133,9 @@ fn index_field_stats_name(field: &IndexField) -> String {
             )
         }
         IndexField::Trim(inner) => format!("trim({})", index_field_stats_name(inner)),
+        IndexField::TrimTrailingSpaces(inner) => {
+            format!("rtrim({})", index_field_stats_name(inner))
+        }
     }
 }
 
@@ -28871,6 +28956,7 @@ fn spatial_field_name(field: &IndexField) -> String {
             )
         }
         IndexField::Trim(inner) => format!("trim({})", spatial_field_name(inner)),
+        IndexField::TrimTrailingSpaces(inner) => format!("rtrim({})", spatial_field_name(inner)),
     }
 }
 

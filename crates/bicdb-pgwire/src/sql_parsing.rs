@@ -1374,6 +1374,10 @@ pub(crate) fn execute_server_virtual_query_for_normalized(
     }
 }
 
+fn is_reindex_sql(normalized: &str) -> bool {
+    normalized.starts_with("reindex ") || normalized.starts_with("reindex(")
+}
+
 pub(crate) fn should_buffer_in_transaction(normalized: &str) -> bool {
     normalized.starts_with("insert ")
         || normalized.starts_with("update ")
@@ -1381,8 +1385,7 @@ pub(crate) fn should_buffer_in_transaction(normalized: &str) -> bool {
         || normalized.starts_with("create ")
         || normalized.starts_with("drop ")
         || normalized.starts_with("alter ")
-        || normalized.starts_with("reindex ")
-        || normalized.starts_with("reindex(")
+        || is_reindex_sql(normalized)
 }
 
 pub(crate) fn buffer_transaction_sql(
@@ -1700,6 +1703,7 @@ pub(crate) fn is_write_sql(normalized: &str) -> bool {
         || normalized.starts_with("drop ")
         || normalized.starts_with("alter ")
         || normalized.starts_with("copy ")
+        || is_reindex_sql(normalized)
         || normalized == "commit"
 }
 
@@ -3310,15 +3314,21 @@ fn parse_message_inner(
                 std::borrow::Cow::Borrowed(_) => sql,
                 std::borrow::Cow::Owned(normalized) => normalized,
             };
-        // Bind unqualified relations through the session's search_path before
-        // the statement is described, as execution will.
-        bicdb_sql::search_path::bind_session_sql_with_temp(
-            db,
-            &sql,
-            session_state.session_gucs(),
-            Some(temp_schema),
-        )?
-        .unwrap_or(sql)
+        if concurrent_index::is_concurrent_index_command(&sql) {
+            // The command has no result shape. Keep its logical names for
+            // authorization and binding under the actual Execute guard.
+            sql
+        } else {
+            // Bind unqualified relations through the session's search_path
+            // before the statement is described, as execution will.
+            bicdb_sql::search_path::bind_session_sql_with_temp(
+                db,
+                &sql,
+                session_state.session_gucs(),
+                Some(temp_schema),
+            )?
+            .unwrap_or(sql)
+        }
     };
     // Parse describes one prepared statement. Apply this after profile lowering
     // so Oracle routine/block bodies have their protected dollar-quoted form;
@@ -3671,7 +3681,9 @@ pub(crate) fn describe_message(
                 // COPY's stream description is sent by Execute, never by
                 // running the mutation during Describe.
                 no_data(stream)?;
-            } else if bicdb_sql::is_constraint_timing_command(&portal_sql)?
+            } else if concurrent_index::is_concurrent_index_command(&portal_sql)
+                || is_reindex_sql(&normalize_executable_sql(&portal_sql))
+                || bicdb_sql::is_constraint_timing_command(&portal_sql)?
                 || bicdb_sql::is_postgres_rule_command(&portal_sql)?
                 || bicdb_sql::is_postgres_text_search_ddl(&portal_sql)
                 || is_mutation_without_returning(&portal_sql)

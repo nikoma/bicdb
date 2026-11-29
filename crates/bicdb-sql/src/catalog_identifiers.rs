@@ -99,7 +99,7 @@ pub fn verify_catalog_identifiers(db: &BicDb) -> Result<()> {
             format!("primary index of {table}"),
         )?;
     }
-    for index in catalog_indexes(&schemas, db) {
+    for index in postgres_catalog_indexes(&schemas, db)? {
         unique_oid(
             &mut relations,
             "pg_class",

@@ -22,6 +22,9 @@ Targets:
                     systemd-run (MemoryMax, Nice)
   --target conn     use an already running server (--host/--port/--user/--admin-db)
 
+The BicDB target can use --psql-client with a local stock 18.4 client and cached regress.so.
+--managed-concurrent-indexes initializes the fresh test store as standalone ServerPaged.
+
 Adaptations applied only for BicDB are listed in ADAPTATIONS below and written to summary.json.
 Expected output is never edited.
 """
@@ -211,11 +214,16 @@ class Target:
                 raise SystemExit(f"unit {self.unit} is already running: another run uses label "
                                  f"{self.label!r}; choose another --label")
             shutil.rmtree(self.datadir, ignore_errors=True)
+            self.initialize_bicdb_store()
             self._start_bicdb()
         else:
             self.user = self.user or "postgres"
             self.admin_db = self.admin_db or "postgres"
         self.wait_ready(120)
+
+    def initialize_bicdb_store(self):
+        if self.args.managed_concurrent_indexes:
+            sh([self.args.bicdb_bin, "init", self.datadir, "--postgres-concurrent-indexes"])
 
     def _start_bicdb(self):
         # A restart must wait until the previous unit is fully gone, or systemd-run refuses the
@@ -293,9 +301,18 @@ class Target:
         return subprocess.run(cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               timeout=timeout)
 
+    def native_psql(self, db, argv, stdin=None, stdout=subprocess.PIPE, timeout=None, appname=None):
+        env = {"PATH": os.environ["PATH"], "TZ": "UTC", **self.env(db)}
+        if appname:
+            env["PGAPPNAME"] = appname
+        return subprocess.run([self.args.psql_client, *argv], cwd=self.builddir, env=env,
+                              stdin=stdin, stdout=stdout, stderr=subprocess.STDOUT, timeout=timeout)
+
     def psql_cmd(self, db, sql, timeout=60):
         try:
-            r = self.docker_exec(db, ["psql", "-X", "-q", "-c", sql], timeout=timeout)
+            argv = ["-X", "-q", "-c", sql]
+            r = (self.native_psql(db, argv, timeout=timeout) if self.args.psql_client
+                 else self.docker_exec(db, ["psql", *argv], timeout=timeout))
         except subprocess.TimeoutExpired:
             return subprocess.CompletedProcess([], 124, b"timeout", b"")
         return r
@@ -408,21 +425,27 @@ def run_test_file(t, args, regress, builddir, test, res):
             note = f"adapted: {len(pairs)} COPY file statement(s) sent as \\copy"
     with open(sql, "rb") as fin, open(res, "wb") as fout:
         try:
-            cmd = ["docker", "exec", "-i", "-w", builddir]
-            env = t.env("regression")
-            env["PGAPPNAME"] = f"pg_regress/{test}"
-            for k, v in env.items():
-                cmd += ["-e", f"{k}={v}"]
-            # Merge stderr into stdout inside the container so messages keep their position
-            # relative to the echoed statements (as `2>&1` in pg_regress).
-            cmd += [CLIENT, "sh", "-c",
-                    "exec psql -X -a -q -d regression -v HIDE_TABLEAM=on -v HIDE_TOAST_COMPRESSION=on 2>&1"]
-            rc = subprocess.run(cmd, stdin=fin, stdout=fout, stderr=subprocess.STDOUT,
-                                timeout=args.timeout).returncode
+            appname = f"pg_regress/{test}"
+            psql_args = ["-X", "-a", "-q", "-d", "regression",
+                         "-v", "HIDE_TABLEAM=on", "-v", "HIDE_TOAST_COMPRESSION=on"]
+            if args.psql_client:
+                rc = t.native_psql("regression", psql_args, stdin=fin, stdout=fout,
+                                   timeout=args.timeout, appname=appname).returncode
+            else:
+                cmd = ["docker", "exec", "-i", "-w", builddir]
+                env = t.env("regression")
+                env["PGAPPNAME"] = appname
+                for k, v in env.items():
+                    cmd += ["-e", f"{k}={v}"]
+                # Merge stderr in the container to preserve its order among echoed statements.
+                cmd += [CLIENT, "sh", "-c", "exec psql " + " ".join(psql_args) + " 2>&1"]
+                rc = subprocess.run(cmd, stdin=fin, stdout=fout, stderr=subprocess.STDOUT,
+                                    timeout=args.timeout).returncode
         except subprocess.TimeoutExpired:
             rc = 124
             note = (note + "; " if note else "") + f"timeout after {args.timeout}s"
-            sh(["docker", "exec", CLIENT, "pkill", "-f", "psql"], check=False)
+            if not args.psql_client:
+                sh(["docker", "exec", CLIENT, "pkill", "-f", "psql"], check=False)
     restore_echo(res, pairs)
     return rc, note, pairs
 
@@ -432,6 +455,10 @@ def main():
     ap.add_argument("--target", choices=["ref", "bicdb", "conn"], required=True)
     ap.add_argument("--out", required=True, help="run directory (results, diffs, summary)")
     ap.add_argument("--bicdb-bin", default="/root/bicdb-handoff-prof-e/target/debug/bicdb")
+    ap.add_argument("--managed-concurrent-indexes", action="store_true",
+                    help="BicDB target: initialize a fresh standalone paged store for managed concurrent index DDL")
+    ap.add_argument("--psql-client", help="BicDB target: use a local PostgreSQL 18.4 psql executable")
+
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int)
     ap.add_argument("--user")
@@ -451,6 +478,17 @@ def main():
     ap.add_argument("--no-adapt", action="store_true",
                     help="accepted for older invocations; unchanged SQL is the default")
     args = ap.parse_args()
+    if args.managed_concurrent_indexes and args.target != "bicdb":
+        ap.error("--managed-concurrent-indexes requires --target bicdb")
+    if args.psql_client:
+        if args.target != "bicdb":
+            ap.error("--psql-client requires --target bicdb")
+        args.psql_client = os.path.abspath(args.psql_client)
+        client_version = sh([args.psql_client, "--version"]).stdout.strip()
+        if not re.match(rf"^psql \(PostgreSQL\) {re.escape(PG_VERSION)}(?:\s|$)", client_version):
+            ap.error(f"expected psql {PG_VERSION}; got {client_version}")
+        if not os.path.isfile(os.path.join(CACHE, "lib", "regress.so")):
+            ap.error("--psql-client requires the stock cached regress.so fixture")
     args.label = re.sub(r"[^a-zA-Z0-9_.-]", "-", args.label or os.path.basename(
         os.path.abspath(args.out).rstrip("/")))
     if args.target in ("ref", "bicdb"):
@@ -465,8 +503,8 @@ def main():
     global CLIENT
     # One psql container per run, so runs against different targets can proceed side by side.
     CLIENT = "pgregress-client-" + args.label
-    if sh(["docker", "inspect", "-f", "{{.State.Running}}", CLIENT],
-          check=False).stdout.strip() == "true":
+    if not args.psql_client and sh(["docker", "inspect", "-f", "{{.State.Running}}", CLIENT],
+                                   check=False).stdout.strip() == "true":
         raise SystemExit(f"container {CLIENT} is running: another run uses label {args.label!r}")
 
     regress = ensure_source()
@@ -489,7 +527,8 @@ def main():
             scope[parts[0]] = (parts[1], parts[2] if len(parts) > 2 else "")
 
     t = Target(args, builddir, regress, libdir)
-    start_client(regress, builddir, libdir, args.target)
+    if not args.psql_client:
+        start_client(regress, builddir, libdir, args.target)
     t.start()
     setup_log = []
     create_database(t, setup_log)
@@ -526,6 +565,7 @@ def main():
                         keep = f"{t.datadir}.unrecoverable-after-{test}"
                         sh(["systemctl", "stop", t.unit], check=False)
                         os.rename(t.datadir, keep)
+                        t.initialize_bicdb_store()
                         t._start_bicdb()
                         t.wait_ready(120)
                         create_database(t, setup_log)
@@ -554,7 +594,8 @@ def main():
         setup_log.append({"restarts": restarts})
         write_summary(args, builddir, rows, setup_log, total, t)
         t.stop()
-        sh(["docker", "rm", "-f", CLIENT], check=False)
+        if not args.psql_client:
+            sh(["docker", "rm", "-f", CLIENT], check=False)
 
 
 def write_summary(args, builddir, rows, setup_log, total, t):
@@ -572,6 +613,8 @@ def write_summary(args, builddir, rows, setup_log, total, t):
         "pg_version": PG_VERSION, "target": args.target, "label": args.label,
         "date": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "bicdb_bin": args.bicdb_bin if args.target == "bicdb" else None,
+        "managed_concurrent_indexes": args.managed_concurrent_indexes,
+        "psql_client": args.psql_client,
         "adaptations": (dict(ADAPTATIONS, **({"client_side_copy": CLIENT_SIDE_COPY}
                                              if args.adapt else {}))
                         if args.target == "bicdb" else {}),

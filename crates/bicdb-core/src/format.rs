@@ -94,25 +94,145 @@ pub const NATIVE_REMOTE_JOINT_DECISION_FEATURE_FLAG: &str = "native_remote_joint
 // An older writer can bypass the logical sequence immediately before
 // publishing or resuming an unfinished B-tree build.
 const PAGED_BTREE_BUILD_WRITER_FENCE: &str = "paged_btree_build_writer_fence_v1";
+pub(crate) const PAGED_CONCURRENT_INDEX_RESERVATION_V1: &str =
+    "paged_concurrent_index_reservation_v1";
+pub(crate) const PAGED_CONCURRENT_INDEX_BASELINE_V1: &str = "paged_concurrent_index_baseline_v1";
+pub(crate) const PAGED_CONCURRENT_INDEX_READY_V1: &str = "paged_concurrent_index_ready_v1";
+pub(crate) const PAGED_CONCURRENT_INDEX_VALIDATION_V1: &str =
+    "paged_concurrent_index_validation_v1";
+pub(crate) const PAGED_CONCURRENT_SQL_INDEX_IDENTITY_V1: &str =
+    "paged_concurrent_sql_index_identity_v1";
+pub(crate) const PAGED_CONCURRENT_SQL_INDEX_PUBLISHED_V1: &str =
+    "paged_concurrent_sql_index_published_v1";
+pub(crate) const PAGED_CONCURRENT_SQL_INDEX_DROP_V1: &str = "paged_concurrent_sql_index_drop_v1";
+pub(crate) const PAGED_MANAGED_INDEX_REINDEX_V1: &str = "paged_managed_index_reindex_v1";
 
 pub(crate) fn enable_paged_btree_build_writer_fence(
     root: &Path,
     health: &bicdb_page::DurabilityHealth,
 ) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_BTREE_BUILD_WRITER_FENCE,
+        "paged_btree_build_writer.format_fence",
+    )
+}
+
+pub(crate) fn enable_paged_concurrent_index_reservation(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_CONCURRENT_INDEX_RESERVATION_V1,
+        "paged_concurrent_index_reservation.format_fence",
+    )
+}
+
+pub(crate) fn enable_paged_concurrent_index_baseline(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_CONCURRENT_INDEX_BASELINE_V1,
+        "paged_concurrent_index_baseline.format_fence",
+    )
+}
+
+pub(crate) fn enable_paged_concurrent_index_ready(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_CONCURRENT_INDEX_READY_V1,
+        "paged_concurrent_index_ready.format_fence",
+    )
+}
+
+pub(crate) fn enable_paged_concurrent_index_validation(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_CONCURRENT_INDEX_VALIDATION_V1,
+        "paged_concurrent_index_validation.format_fence",
+    )
+}
+
+pub(crate) fn enable_paged_concurrent_sql_index_identity(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_CONCURRENT_SQL_INDEX_IDENTITY_V1,
+        "paged_concurrent_sql_index_identity.format_fence",
+    )
+}
+
+pub(crate) fn enable_paged_concurrent_sql_index_published(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_CONCURRENT_SQL_INDEX_PUBLISHED_V1,
+        "paged_concurrent_sql_index_published.format_fence",
+    )
+}
+
+pub(crate) fn enable_paged_concurrent_sql_index_drop(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_CONCURRENT_SQL_INDEX_DROP_V1,
+        "paged_concurrent_sql_index_drop.format_fence",
+    )
+}
+
+pub(crate) fn enable_paged_managed_index_reindex(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_MANAGED_INDEX_REINDEX_V1,
+        "paged_managed_index_reindex.format_fence",
+    )
+}
+
+fn enable_paged_index_feature(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+    feature: &str,
+    operation: &'static str,
+) -> Result<()> {
     let lock = feature_flags_lock(root);
     let _guard = lock.lock();
     let mut metadata = read_or_legacy_metadata(root)?;
     validate_supported(&metadata)?;
-    metadata
-        .feature_flags
-        .insert(PAGED_BTREE_BUILD_WRITER_FENCE.into());
+    metadata.feature_flags.insert(feature.into());
     // Retry the durable fence even if a previous directory sync exposed it.
     persist_metadata_with(root, &metadata, true, |path, bytes, fsync| {
         storage::replace_durably(
             path,
             storage::ReplaceContents::Plain(bytes),
             fsync,
-            "paged_btree_build_writer.format_fence",
+            operation,
             storage::FailClosed::Always(health),
         )
     })
@@ -129,6 +249,14 @@ pub(crate) fn enable_paged_btree_reindex(root: &Path) -> Result<()> {
 const KNOWN_FEATURE_FLAGS: &[&str] = &[
     PAGED_BTREE_REINDEX_V1_FEATURE_FLAG,
     PAGED_BTREE_BUILD_WRITER_FENCE,
+    PAGED_CONCURRENT_INDEX_RESERVATION_V1,
+    PAGED_CONCURRENT_INDEX_BASELINE_V1,
+    PAGED_CONCURRENT_INDEX_READY_V1,
+    PAGED_CONCURRENT_INDEX_VALIDATION_V1,
+    PAGED_CONCURRENT_SQL_INDEX_IDENTITY_V1,
+    PAGED_CONCURRENT_SQL_INDEX_PUBLISHED_V1,
+    PAGED_CONCURRENT_SQL_INDEX_DROP_V1,
+    PAGED_MANAGED_INDEX_REINDEX_V1,
     SQL_CITEXT_HEAP_V1_FEATURE_FLAG,
     SQL_CITEXT_BTREE_V1_FEATURE_FLAG,
     NATIVE_JOINED_REMOTE_IMAGE_FEATURE_FLAG,
@@ -1521,6 +1649,28 @@ mod replicated_reader_tests {
             .unwrap()
             .iter()
             .any(|flag| flag == PAGED_BTREE_BUILD_WRITER_FENCE));
+    }
+
+    #[test]
+    fn concurrent_index_reservation_fence_rejects_older_local_owners() {
+        let root = tempfile::tempdir().unwrap();
+        let health = bicdb_page::DurabilityHealth::default();
+        enable_paged_concurrent_index_reservation(root.path(), &health).unwrap();
+        let metadata = read_or_legacy_metadata(root.path()).unwrap();
+        let old_flags = KNOWN_FEATURE_FLAGS
+            .iter()
+            .copied()
+            .filter(|flag| *flag != PAGED_CONCURRENT_INDEX_RESERVATION_V1)
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            validate_supported_with_flags(&metadata, &old_flags),
+            Err(BicDbError::FormatCompatibility(message))
+                if message.contains(PAGED_CONCURRENT_INDEX_RESERVATION_V1)
+        ));
+        assert!(!required_reader_features(root.path())
+            .unwrap()
+            .iter()
+            .any(|flag| flag == PAGED_CONCURRENT_INDEX_RESERVATION_V1));
     }
 
     #[test]

@@ -449,6 +449,34 @@ impl<'db> SqlSession<'db> {
         Ok(())
     }
 
+    pub(super) fn require_independent_index(
+        &self,
+        schema: &TableSchema,
+        index: &str,
+    ) -> Result<()> {
+        let primary = !primary_key_columns_for_schema(schema).is_empty()
+            && schema.primary_key_constraint_name() == index;
+        let key_owned = schema.constraints.iter().any(|constraint| matches!(constraint,
+            ConstraintSchema::Unique { name, .. } | ConstraintSchema::UniqueWithNullPolicy { name, .. } if name.as_str() == index));
+        let exclusion_owned = schema.constraints.iter().any(|constraint| {
+            matches!(constraint, ConstraintSchema::Exclusion { name, .. } if name.as_str() == index)
+        });
+        if (primary || key_owned) && oracle::is_oracle_database(self.db_ref())? {
+            return Err(oracle::errors::database_error(
+                -2429,
+                "2BP01",
+                "cannot drop index used for enforcement of unique/primary key",
+            ));
+        }
+        if primary || key_owned || exclusion_owned {
+            return Err(SqlError::dependent_objects_still_exist(format!(
+                "cannot drop index {index} because constraint {index} on table {} requires it",
+                catalog_display_name(&schema.name)
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn execute_drop_indexes(
         &mut self,
         names: &[ObjectName],
@@ -471,24 +499,7 @@ impl<'db> SqlSession<'db> {
             };
             self.require_table_ownership(&table, "drop an index on it")?;
             if let Some(schema) = load_schema(self.db_ref(), &table)? {
-                let primary = !primary_key_columns_for_schema(&schema).is_empty()
-                    && schema.primary_key_constraint_name() == index;
-                let key_owned = schema.constraints.iter().any(|constraint| matches!(constraint,
-                    ConstraintSchema::Unique { name, .. } | ConstraintSchema::UniqueWithNullPolicy { name, .. } if name == &index));
-                let exclusion_owned = schema.constraints.iter().any(|constraint| {
-                    matches!(constraint,
-                    ConstraintSchema::Exclusion { name, .. } if name == &index)
-                });
-                if (primary || key_owned) && oracle::is_oracle_database(self.db_ref())? {
-                    return Err(oracle::errors::database_error(
-                        -2429,
-                        "2BP01",
-                        "cannot drop index used for enforcement of unique/primary key",
-                    ));
-                }
-                if primary || key_owned || exclusion_owned {
-                    return Err(SqlError::dependent_objects_still_exist(format!("cannot drop index {index} because constraint {index} on table {} requires it", catalog_display_name(&table))));
-                }
+                self.require_independent_index(&schema, &index)?;
             }
             for descendant in self.partition_index_drop_plan(&table, &index)? {
                 planned.insert(descendant);

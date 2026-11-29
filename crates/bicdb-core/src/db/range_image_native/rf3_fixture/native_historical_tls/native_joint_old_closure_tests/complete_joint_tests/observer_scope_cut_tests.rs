@@ -83,6 +83,9 @@ pub(super) fn exercise(
         .unwrap(),
     ));
     let foreign_database = fixture.native.databases[&node("n2")].clone();
+    let foreign_freeze = fixture.runtimes[&node("n2")]
+        .source_capture_freeze(&scope)
+        .unwrap();
     let identities_checked = Arc::new(AtomicBool::new(false));
     let identities_cut = identities_checked.clone();
     let parent = token();
@@ -120,6 +123,24 @@ pub(super) fn exercise(
             assert!(error
                 .to_string()
                 .contains("substituted actual DB/Prepared/Store/observer/request"));
+            let local_freeze = actual
+                .prepared()
+                .physical_for_completion_scope()
+                .actual_frozen();
+            assert_eq!(foreign_freeze.owner(), local_freeze.owner());
+            assert!(actual
+                .store()
+                .require_recovery_scope_image_idle(
+                    &actual.request().scope,
+                    Some((actual.database(), &foreign_freeze)),
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("frozen permit belongs to another range/database"));
+            actual.store().require_recovery_scope_image_idle(
+                &actual.request().scope,
+                Some((actual.database(), local_freeze)),
+            )?;
             identities_cut.store(true, Ordering::Release);
             Ok(())
         },

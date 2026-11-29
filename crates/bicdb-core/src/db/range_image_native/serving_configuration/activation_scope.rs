@@ -79,8 +79,14 @@ impl NativeActivationReadScope<'_> {
         if !Arc::ptr_eq(&writer, &self.writer) {
             return Err(invalid("activation scope changed original writer object"));
         }
-        self.writer
-            .require_activation_lifetime(database, fresh.current_range())?;
+        self.writer.require_activation_hook_lifetime(database)?;
+        let frozen = prepared.physical_for_completion_scope().actual_frozen();
+        if frozen.owner() != prepared.scope().freeze_owner()? {
+            return Err(invalid("activation changed the exact current joint freeze"));
+        }
+        database
+            .range_mutation_gate()
+            .validate_quiescent_frozen(prepared.scope().range_id, frozen)?;
         prepared
             .physical_for_completion_scope()
             .require_owned_pin_gate(database)?;
@@ -195,8 +201,6 @@ impl NativeActivationReadScope<'_> {
         self.prepared
             .physical_for_completion_scope()
             .require_owned_pin_live(self.database)?;
-        self.writer
-            .require_database(self.database, self.fresh.current_range())?;
         self.joint()?.require_current_in_activation_scope(self)?;
         self.prepared.require_current_in_activation_scope(self)?;
         self.require_identity(self.database, self.prepared, self.store, self.fresh)
@@ -232,7 +236,7 @@ impl BicDb {
         }
         slot.require_live()?;
         let writer = store.native_writer_host_state()?;
-        writer.require_database(self, fresh.current_range())?;
+        writer.require_activation_hook_lifetime(self)?;
         let journal = self.try_native_image_journal()?;
         prepared
             .physical_for_completion_scope()

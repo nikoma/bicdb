@@ -297,6 +297,13 @@ impl NativeWriterHostState {
         database: &BicDb,
         range: &RangeDescriptor,
     ) -> Result<()> {
+        self.require_activation_hook_lifetime(database)?;
+        self.require_range(range)
+    }
+    pub(in crate::db::range_image_native) fn require_activation_hook_lifetime(
+        &self,
+        database: &BicDb,
+    ) -> Result<()> {
         let registration = self.require_lifetime()?;
         database.check_recovery_state()?;
         if database.incarnation_id() != self.record.database_incarnation
@@ -314,7 +321,7 @@ impl NativeWriterHostState {
                 "native writer policy is not the actual installed hook",
             ));
         }
-        self.require_range(range)
+        Ok(())
     }
     /// Necessary read boundary only: same existing original registration,
     /// DB/open, hook, schema/health and immutable DATA policy checks. This

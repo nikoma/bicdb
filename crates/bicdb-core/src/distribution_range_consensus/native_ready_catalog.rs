@@ -82,9 +82,14 @@ impl RangeWriteStore {
         scope: &RecoveryFenceScope,
         frozen: &crate::distribution_range_mutation::FrozenRangeMutationPermit,
     ) -> Result<RecoveryImageHistoryObligationsV1> {
-        self.require_persisted_recovery_scope(scope)?;
+        let require_scope = || -> Result<()> {
+            self.require_durable_recovery_catalog()?;
+            self.require_recovery_scope_image_idle(scope, Some((db, frozen)))?;
+            self.require_active_recovery_scope_record(scope)
+        };
+        require_scope()?;
         let result = self.observe_recovery_image_obligations_body(db, native, scope, frozen)?;
-        self.require_persisted_recovery_scope(scope)?;
+        require_scope()?;
 
         // FENCE_TRACE_BEGIN
         #[cfg(test)]
@@ -232,9 +237,13 @@ impl RangeWriteStore {
         observation: &RecoveryResolvedCatalogObservation,
         role: &RecoveryRoleAdmission,
         native: &NativeRecoveryAdmission,
+        actual: Option<(
+            &crate::BicDb,
+            &crate::distribution_range_mutation::FrozenRangeMutationPermit,
+        )>,
         mut verify: impl FnMut(u64, &str) -> Result<()>,
     ) -> Result<()> {
-        self.revalidate_recovery_resolved_observation(observation, role, native)?;
+        self.revalidate_recovery_resolved_observation(observation, role, native, actual)?;
         let saved = self
             .catalog
             .recovery_fences
@@ -269,7 +278,7 @@ impl RangeWriteStore {
             }
             verify(index, &checksum)?;
         }
-        self.revalidate_recovery_resolved_observation(observation, role, native)
+        self.revalidate_recovery_resolved_observation(observation, role, native, actual)
     }
     #[cfg(test)]
     pub(crate) fn test_corrupt_compacted_marker(
@@ -312,9 +321,13 @@ impl RangeWriteStore {
         role: &RecoveryRoleAdmission,
         native: &NativeRecoveryAdmission,
         actual_database_path: &Path,
+        actual: Option<(
+            &crate::BicDb,
+            &crate::distribution_range_mutation::FrozenRangeMutationPermit,
+        )>,
         mut verify: impl FnMut(&RangeWriteLogEntry) -> Result<()>,
     ) -> Result<()> {
-        self.revalidate_recovery_resolved_observation(observation, role, native)?;
+        self.revalidate_recovery_resolved_observation(observation, role, native, actual)?;
         if !self.fsync || self.root.canonicalize()? != actual_database_path.canonicalize()? {
             return Err(range_write_error(
                 "native readiness catalogue belongs to another physical database",
@@ -343,6 +356,6 @@ impl RangeWriteStore {
             }
             verify(entry)?;
         }
-        self.revalidate_recovery_resolved_observation(observation, role, native)
+        self.revalidate_recovery_resolved_observation(observation, role, native, actual)
     }
 }

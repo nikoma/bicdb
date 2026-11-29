@@ -201,8 +201,6 @@ jobs:
           # this job and the parallel job together cover every Core test.
           - name: bicdb-core native multi-node (serial)
             args: -p bicdb-core --lib
-          - name: bicdb-sql
-            args: -p bicdb-sql
           - name: bicdb-pgwire
             args: -p bicdb-pgwire
     steps:
@@ -234,10 +232,6 @@ jobs:
           python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/native.jsonl" -- cargo test --config 'profile.dev.package."*".opt-level=2' --config profile.dev.opt-level=1 ${{ matrix.suite.args }} --locked --
           distribution_native_host:: range_image_native::rf3_fixture::
           --test-threads=1
-      - name: cargo test bicdb-sql with bounded linked artifacts
-        if: matrix.suite.name == 'bicdb-sql'
-        run: python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/sql.jsonl" -- ./scripts/run-cargo-test-targets-bounded.sh bicdb-sql
-
       - name: Retain required CI memory pressure evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -246,6 +240,58 @@ jobs:
           retention-days: 3
           if-no-files-found: warn
           path: ${{ runner.temp }}/required-ci-pressure/
+
+  sql-shards:
+    needs: validate-selectors
+    if: github.event_name != 'workflow_dispatch' || (inputs.core_filter == '' && inputs.cli_target == '' && inputs.pgwire_filter == '' && inputs.core_target == '')
+    name: bicdb-sql shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install test-target scanner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sql-${{ matrix.shard }}
+          cache-on-failure: true
+      - name: cargo test bicdb-sql with bounded linked artifacts
+        env:
+          SQL_TEST_SHARD: ${{ matrix.shard }}
+        run: python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/sql.jsonl" -- ./scripts/run-cargo-test-targets-bounded.sh bicdb-sql "$SQL_TEST_SHARD" 2
+      - name: Retain required CI memory pressure evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: required-ci-pressure-sql-${{ matrix.shard }}-${{ github.sha }}-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/required-ci-pressure/
+
+  sql:
+    name: bicdb-sql
+    needs: [validate-selectors, sql-shards]
+    if: always() && (github.event_name != 'workflow_dispatch' || (inputs.core_filter == '' && inputs.cli_target == '' && inputs.pgwire_filter == '' && inputs.core_target == ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require both SQL shards to pass
+        env:
+          SELECTORS_RESULT: ${{ needs.validate-selectors.result }}
+          SHARDS_RESULT: ${{ needs.sql-shards.result }}
+        shell: bash
+        run: |
+          if [[ "$SELECTORS_RESULT" != success || "$SHARDS_RESULT" != success ]]; then
+            printf 'SQL checks failed (selectors: %s, shards: %s)\n' "$SELECTORS_RESULT" "$SHARDS_RESULT" >&2
+            exit 1
+          fi
 
   workspace-shards:
     needs: validate-selectors

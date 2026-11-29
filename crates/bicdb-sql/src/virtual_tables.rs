@@ -4194,18 +4194,31 @@ pub(crate) fn generate_series_numeric_values(
 
 fn generate_series_timestamp(kind: GenerateSeriesKind, value: &SqlValue) -> Result<PgTimestamp> {
     let text = value.to_cell();
-    let parsed = if kind == GenerateSeriesKind::Timestamptz {
-        parse_timestamptz(&text).map_err(|error| postgres_timestamptz_input_error(&text, error))?
+    if kind == GenerateSeriesKind::Timestamptz {
+        parse_timestamptz(&text).map_err(|error| postgres_timestamptz_input_error(&text, error))
     } else {
         PgTimestamp::from_postgres_text(&text, false)
-            .map_err(|error| postgres_timestamp_input_error(&text, error))?
-    };
-    if parsed.finite_micros().is_none() {
-        return Err(SqlError::InvalidSql(
-            "generate_series bounds must be finite timestamps".to_string(),
-        ));
+            .map_err(|error| postgres_timestamp_input_error(&text, error))
     }
-    Ok(parsed)
+}
+
+/// A validated step can prove some infinite bounds already past the stop.
+/// Only finite bounds can enter the materializing iterator.
+fn generate_series_finite_bounds(
+    start: PgTimestamp,
+    stop: PgTimestamp,
+    span: i128,
+) -> Result<Option<(i64, i64)>> {
+    use PgTimestamp::{Finite, NegativeInfinity, PositiveInfinity};
+
+    match (start, stop) {
+        (Finite(start), Finite(stop)) => Ok(Some((start, stop))),
+        (PositiveInfinity, _) | (_, NegativeInfinity) if span > 0 && start != stop => Ok(None),
+        (NegativeInfinity, _) | (_, PositiveInfinity) if span < 0 && start != stop => Ok(None),
+        _ => Err(SqlError::InvalidSql(
+            "generate_series bounds must be finite timestamps".to_string(),
+        )),
+    }
 }
 
 fn generate_series_step(step: &SqlValue) -> Result<(PgInterval, i128)> {
@@ -4241,16 +4254,15 @@ pub(crate) fn estimate_generate_series_timestamp_rows(
     if values.iter().any(|value| matches!(value, SqlValue::Null)) {
         return Ok(0);
     }
-    let start = generate_series_timestamp(kind, &values[0])?
-        .finite_micros()
-        .unwrap_or(0);
-    let stop = generate_series_timestamp(kind, &values[1])?
-        .finite_micros()
-        .unwrap_or(0);
+    let start = generate_series_timestamp(kind, &values[0])?;
+    let stop = generate_series_timestamp(kind, &values[1])?;
     if values.len() == 4 {
         timestamp_calendar_timezone(values.get(3))?;
     }
     let (_, span) = generate_series_step(&values[2])?;
+    let Some((start, stop)) = generate_series_finite_bounds(start, stop, span)? else {
+        return Ok(0);
+    };
     let distance = i128::from(stop) - i128::from(start);
     if distance != 0 && (distance > 0) != (span > 0) {
         return Ok(0);
@@ -4282,10 +4294,12 @@ pub(crate) fn generate_series_timestamp_values(
     }
     let timezone = timestamp_calendar_timezone(timezone.first())?;
     let (step, span) = generate_series_step(step)?;
-    let stop = generate_series_timestamp(kind, stop)?
-        .finite_micros()
-        .expect("finite generate_series stop");
-    let mut timestamp = generate_series_timestamp(kind, start)?;
+    let stop = generate_series_timestamp(kind, stop)?;
+    let start = generate_series_timestamp(kind, start)?;
+    let Some((start, stop)) = generate_series_finite_bounds(start, stop, span)? else {
+        return Ok(Vec::new());
+    };
+    let mut timestamp = PgTimestamp::Finite(start);
     let mut series = Vec::new();
     loop {
         let micros = timestamp

@@ -4074,6 +4074,9 @@ pub(crate) const PG_BUILTIN_PROC_ROWS: &[(i64, &str, i64, i64)] = &[
     (6222, "date_add", 1184, 3),
     (6223, "date_subtract", 1184, 2),
     (6273, "date_subtract", 1184, 3),
+    (939, "generate_series", 1184, 3),
+    (6274, "generate_series", 1184, 4),
+    (6354, "generate_series_timestamp_support", 2281, 1),
     (1598, "random", 701, 0),
     (1599, "setseed", 2278, 1),
     (6212, "random_normal", 701, 2),
@@ -4327,6 +4330,27 @@ fn pg_proc_rows_uncached(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> 
                     row.insert("provolatile".into(), SqlValue::String("i".into()));
                 } else {
                     row.insert("proargtypes".into(), SqlValue::String("1184 1186".into()));
+                }
+            }
+            if matches!(oid, 939 | 6274 | 6354) {
+                row.insert("prolang".into(), SqlValue::Int(12));
+                row.insert("proisstrict".into(), SqlValue::Bool(true));
+                if oid != 939 {
+                    row.insert("provolatile".into(), SqlValue::String("i".into()));
+                }
+                if oid == 6354 {
+                    row.insert("proargtypes".into(), SqlValue::String("2281".into()));
+                } else {
+                    let (arguments, source) = if oid == 6274 {
+                        ("1184 1184 1186 25", "generate_series_timestamptz_at_zone")
+                    } else {
+                        ("1184 1184 1186", "generate_series_timestamptz")
+                    };
+                    row.insert("proargtypes".into(), SqlValue::String(arguments.into()));
+                    row.insert("proretset".into(), SqlValue::Bool(true));
+                    row.insert("prorows".into(), SqlValue::Float(1000.0));
+                    row.insert("prosupport".into(), SqlValue::Int(6354));
+                    row.insert("prosrc".into(), SqlValue::String(source.into()));
                 }
             }
             if oid == 3035 {

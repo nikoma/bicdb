@@ -1580,6 +1580,109 @@ fn generate_series_uses_the_explicit_timezone_for_calendar_steps() {
 }
 
 #[test]
+fn timestamp_generate_series_accepts_only_out_of_range_infinite_bounds() {
+    let (_dir, mut db) = db();
+    let mut session = SqlSession::new(&mut db);
+    for sql in [
+        "SELECT generate_series('infinity'::timestamp,'2000-01-01'::timestamp,'1 day')",
+        "SELECT generate_series('infinity'::timestamptz,'-infinity'::timestamptz,'1 day','UTC')",
+        "SELECT * FROM generate_series('-infinity'::timestamptz,'2000-01-01'::timestamptz,'-1 day','UTC')",
+        "SELECT * FROM generate_series('2000-01-01'::timestamptz,'-infinity'::timestamptz,'1 day')",
+        "SELECT * FROM generate_series('2000-01-01'::timestamptz,'infinity'::timestamptz,'-1 day','UTC')",
+        "SELECT * FROM generate_series('infinity'::timestamptz,'2000-01-01'::timestamptz,'0',NULL)",
+    ] {
+        assert!(session.execute(sql).unwrap().rows.is_empty(), "{sql}");
+    }
+
+    for (step, zone, message) in [
+        (
+            "0",
+            "Invalid/Zone",
+            "time zone \"Invalid/Zone\" not recognized",
+        ),
+        (
+            "infinity",
+            "Invalid/Zone",
+            "time zone \"Invalid/Zone\" not recognized",
+        ),
+        ("0", "UTC", "step size cannot equal zero"),
+        ("infinity", "UTC", "step size cannot be infinite"),
+    ] {
+        let sql = format!(
+            "SELECT * FROM generate_series('infinity'::timestamptz,'2000-01-01'::timestamptz,'{step}','{zone}')"
+        );
+        let error = session.execute(&sql).unwrap_err();
+        assert_eq!(error.sqlstate(), "22023", "{sql}");
+        assert!(error.to_string().contains(message), "{sql}: {error}");
+    }
+
+    for sql in [
+        "SELECT * FROM generate_series('2000-01-01'::timestamptz,'infinity'::timestamptz,'1 day','UTC')",
+        "SELECT * FROM generate_series('infinity'::timestamptz,'infinity'::timestamptz,'1 day','UTC')",
+    ] {
+        let error = session.execute(sql).unwrap_err();
+        assert!(error.to_string().contains("generate_series bounds must be finite timestamps"));
+    }
+}
+
+#[test]
+fn zoned_generate_series_has_exact_catalog_identity_without_hiding_overloading() {
+    let (_dir, mut db) = db();
+    let mut session = SqlSession::new(&mut db);
+    let identities = session
+        .execute(
+            "SELECT to_regproc('pg_catalog.generate_series'), to_regproc('generate_series'),
+                    'pg_catalog.generate_series(timestamptz,timestamptz,interval)'::regprocedure::oid::bigint,
+                    'pg_catalog.generate_series(timestamptz,timestamptz,interval,text)'::regprocedure::oid::bigint",
+        )
+        .unwrap();
+    assert_eq!(
+        identities.rows,
+        vec![vec![
+            SqlValue::Null,
+            SqlValue::Null,
+            SqlValue::Int(939),
+            SqlValue::Int(6274)
+        ]]
+    );
+
+    let metadata = session
+        .execute(
+            "SELECT proargtypes::text, prorettype::bigint, proisstrict, proretset,
+                    provolatile::text, proparallel::text, prolang::bigint,
+                    prosupport::oid::bigint, prosrc::text, prorows
+             FROM pg_proc WHERE oid = 6274",
+        )
+        .unwrap();
+    assert_eq!(
+        metadata.rows,
+        vec![vec![
+            text("1184 1184 1186 25"),
+            SqlValue::Int(1184),
+            SqlValue::Bool(true),
+            SqlValue::Bool(true),
+            text("i"),
+            text("s"),
+            SqlValue::Int(12),
+            SqlValue::Int(6354),
+            text("generate_series_timestamptz_at_zone"),
+            SqlValue::Float(1000.0),
+        ]],
+    );
+    let support = session
+        .execute("SELECT proname::text, proargtypes::text, prorettype::bigint FROM pg_proc WHERE oid = 6354")
+        .unwrap();
+    assert_eq!(
+        support.rows,
+        vec![vec![
+            text("generate_series_timestamp_support"),
+            text("2281"),
+            SqlValue::Int(2281)
+        ]]
+    );
+}
+
+#[test]
 fn date_add_and_subtract_use_the_selected_calendar() {
     let (_dir, mut db) = db();
     let mut sql = SqlSession::new(&mut db);

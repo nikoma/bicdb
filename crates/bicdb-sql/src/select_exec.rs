@@ -3700,6 +3700,9 @@ pub(crate) fn sql_value_distinct_key(value: &SqlValue) -> SqlValueDistinctKey {
         SqlValue::JsonText(value) => SqlValueDistinctKey::Json(value.raw().to_string()),
         SqlValue::Json(value) => SqlValueDistinctKey::Json(canonical_json_value_key(value)),
         SqlValue::Geometry(value) => SqlValueDistinctKey::Geometry(value.to_wkt()),
+        SqlValue::PgGeometric(value) => {
+            SqlValueDistinctKey::String(value.to_postgres_roundtrip_text())
+        }
         SqlValue::Composite(value) => SqlValueDistinctKey::Composite(
             value
                 .fields
@@ -4196,7 +4199,7 @@ pub(crate) fn virtual_rows(
         "pg_cast" => pg_cast_rows(db),
         "pg_init_privs" | "pg_transform" => Ok(Vec::new()),
         "pg_depend" => pg_depend_rows(db),
-        "pg_db_role_setting" => Ok(Vec::new()),
+        "pg_db_role_setting" => pg_db_role_setting_rows(db, transaction),
         "pg_inherits" => pg_inherits_rows(db),
         "pg_largeobject_metadata" => {
             crate::pg_large_objects::functions::pg_largeobject_metadata_rows(db)
@@ -4221,8 +4224,8 @@ pub(crate) fn virtual_rows(
         "pg_default_acl" => pg_default_acl_rows(db),
         "pg_tablespace" => Ok(pg_tablespace_rows()),
         "pg_auth_members" => pg_auth_members_rows(db),
-        "pg_roles" => pg_roles_rows(db),
-        "pg_user" => pg_user_rows(db),
+        "pg_roles" => pg_roles_rows(db, transaction),
+        "pg_user" => pg_user_rows(db, transaction),
         "pg_policy" => pg_policy_rows(db),
         "pg_policies" => pg_policies_rows(db),
         "pg_subscription" | "pg_subscription_rel" => Ok(Vec::new()),
@@ -5769,6 +5772,11 @@ pub(crate) fn virtual_table_column_types(table: &str) -> Option<Vec<(String, Opt
             ("prosqlbody", "pg_node_tree"),
             ("proconfig", "text[]"),
             ("proacl", "aclitem[]"),
+        ],
+        "pg_db_role_setting" => &[
+            ("setdatabase", "oid"),
+            ("setrole", "oid"),
+            ("setconfig", "text[]"),
         ],
         "pg_database" => &[
             ("oid", "oid"),

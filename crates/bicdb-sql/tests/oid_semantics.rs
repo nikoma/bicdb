@@ -2,6 +2,41 @@ use bicdb_core::BicDb;
 use bicdb_sql::{SqlSession, SqlValue};
 
 #[test]
+fn oid_and_regclass_compare_by_relation_oid() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute(
+            "CREATE TABLE oid_comparison (a int);
+             INSERT INTO oid_comparison VALUES (1)",
+        )
+        .unwrap();
+    assert_eq!(
+        session
+            .execute(
+                "SELECT ctid IS NOT NULL, tableoid = 'oid_comparison'::regclass,
+                        'oid_comparison'::regclass = tableoid,
+                        to_regclass('oid_comparison') = tableoid
+                 FROM oid_comparison WHERE tableoid = 'oid_comparison'::regclass",
+            )
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::Bool(true); 4]]
+    );
+    assert_eq!(
+        session
+            .execute(
+                "SELECT NULL::oid = 'oid_comparison'::regclass,
+                        'pg_class'::regclass < 1259::oid",
+            )
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::Null, SqlValue::Bool(false)]]
+    );
+}
+
+#[test]
 fn oid_uses_postgresql_unsigned_input_cast_comparison_and_catalog_semantics() {
     let root = tempfile::tempdir().unwrap();
     let mut db = BicDb::open(root.path()).unwrap();

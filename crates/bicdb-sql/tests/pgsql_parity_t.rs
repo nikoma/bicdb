@@ -1934,12 +1934,9 @@ fn insert_indirection_respects_writable_view_projection_and_checks() {
         ),
         "0A000"
     );
-    assert_eq!(
-        sqlstate(
-            &mut session,
-            r#"INSERT INTO base_targets (id, "base.items"[1]) VALUES (6, 9)"#
-        ),
-        "0A000"
+    exec(
+        &mut session,
+        r#"INSERT INTO base_targets (id, "base.items"[1]) VALUES (6, 9)"#,
     );
     assert_eq!(
         sqlstate(
@@ -1956,5 +1953,60 @@ fn insert_indirection_respects_writable_view_projection_and_checks() {
             r#"SELECT id, "base.items"::text FROM base_targets ORDER BY id"#,
         ),
         ["1|{4,NULL,8}", "2|{5}"],
+    );
+}
+
+#[test]
+fn insert_indirection_preserves_direct_shallow_values_for_rules_and_view_triggers() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = open(root.path());
+    let mut session = SqlSession::new(&mut db);
+    exec(
+        &mut session,
+        "CREATE TABLE rule_requests (id int, parts int[]);
+         CREATE TABLE rule_events (id int, parts int[]);
+         CREATE RULE copy_request AS ON INSERT TO rule_requests
+           DO ALSO INSERT INTO rule_events VALUES (NEW.id, NEW.parts);
+         INSERT INTO rule_requests (id, parts[1], parts[3]) VALUES (1, 4, 8);
+         CREATE TABLE trigger_events (id int, parts int[]);
+         CREATE VIEW trigger_requests AS SELECT id, parts FROM trigger_events;",
+    );
+    session
+        .execute(
+            "CREATE FUNCTION save_indirect_request() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               INSERT INTO trigger_events VALUES (NEW.id, NEW.parts);
+               RETURN NEW;
+             END
+             $$",
+        )
+        .unwrap();
+    exec(
+        &mut session,
+        "CREATE TRIGGER save_request INSTEAD OF INSERT ON trigger_requests
+           FOR EACH ROW EXECUTE FUNCTION save_indirect_request();
+         INSERT INTO trigger_requests (id, parts[1], parts[3]) VALUES (2, 5, 9);
+         CREATE ROLE no_rule_write;
+         SET ROLE no_rule_write;",
+    );
+    assert_eq!(
+        sqlstate(
+            &mut session,
+            "INSERT INTO rule_requests (id, parts[1]) VALUES (3, 6)"
+        ),
+        "42501"
+    );
+    exec(&mut session, "RESET ROLE");
+    assert_eq!(
+        rows(&mut session, "SELECT id, parts::text FROM rule_requests"),
+        ["1|{4,NULL,8}"],
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT id, parts::text FROM rule_events"),
+        ["1|{4,NULL,8}"],
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT id, parts::text FROM trigger_events"),
+        ["2|{5,NULL,9}"],
     );
 }

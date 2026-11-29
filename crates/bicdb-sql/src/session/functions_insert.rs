@@ -1211,9 +1211,15 @@ impl<'db> SqlSession<'db> {
             let triggers = self.instead_of_triggers(&view.name, "insert")?;
             if !triggers.is_empty() {
                 if has_indirection {
-                    return Err(SqlError::Unsupported(
-                        "INSERT indirection through INSTEAD OF triggers is unsupported".into(),
-                    ));
+                    if !ctes.is_empty() {
+                        return Err(SqlError::Unsupported(
+                            "INSERT indirection through INSTEAD OF triggers with a CTE is unsupported"
+                                .into(),
+                        ));
+                    }
+                    let lowered =
+                        super::legacy_insert_targets::lower(self.db_ref(), &table, insert)?;
+                    return self.execute_instead_of_insert(&lowered, view, triggers, ctes);
                 }
                 return self.execute_instead_of_insert(insert, view, triggers, ctes);
             }

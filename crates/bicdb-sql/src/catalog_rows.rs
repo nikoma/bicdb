@@ -637,6 +637,16 @@ pub(crate) fn pg_class_rows_filtered(
     kinds: Option<&BTreeSet<String>>,
     oids: Option<&BTreeSet<i64>>,
 ) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    pg_class_rows_in_tx(db, None, names, kinds, oids)
+}
+
+pub(crate) fn pg_class_rows_in_tx(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+    names: Option<&BTreeSet<String>>,
+    kinds: Option<&BTreeSet<String>>,
+    oids: Option<&BTreeSet<i64>>,
+) -> Result<Vec<BTreeMap<String, SqlValue>>> {
     let table_oids = table_oids(db);
     let relation_names_for_oids = relation_names_for_oid_filter(&table_oids, oids);
     let oid_filter_is_only_relations = oids.is_some_and(|oids| {
@@ -843,6 +853,40 @@ pub(crate) fn pg_class_rows_filtered(
             );
         }
         rows.push(row);
+    }
+
+    if catalog_relkind_matches(kinds, "f") {
+        let foreign = crate::foreign_data::load_foreign_catalog(db, transaction)?;
+        for table in &foreign.tables {
+            if !catalog_name_matches(names, &table.name)
+                || oids.is_some_and(|oids| !oids.contains(&table.oid))
+            {
+                continue;
+            }
+            let mut row = pg_class_row(
+                table.oid,
+                &table.name,
+                namespace_oid(&table.schema),
+                Some(table.row_types.row_oid),
+                "f",
+                table.columns.len() as i64,
+                false,
+                false,
+                -1.0,
+                0,
+                false,
+                false,
+                false,
+                SqlValue::Null,
+                SqlValue::Null,
+                0,
+                false,
+                false,
+            );
+            row.insert("relowner".into(), SqlValue::Int(role_oid(&table.owner)));
+            row.insert("relfilenode".into(), SqlValue::Int(0));
+            rows.push(row);
+        }
     }
 
     if catalog_name_matches(names, "pg_type")
@@ -1527,6 +1571,13 @@ pub(crate) fn pg_attribute_rows_for_attrelid(
     db: &BicDb,
     attrelid: i64,
 ) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    let foreign = crate::foreign_data::load_foreign_catalog(db, None)?;
+    if let Some(table) = foreign.tables.iter().find(|table| table.oid == attrelid) {
+        return Ok(pg_attribute_rows_for_columns(
+            attrelid,
+            table.catalog_columns(),
+        ));
+    }
     if attrelid == PG_TYPE_CATALOG_OID {
         return Ok(pg_type_attribute_rows());
     }
@@ -1621,6 +1672,7 @@ fn index_attribute_columns(db: &BicDb, index_oid: i64) -> Result<Option<Vec<Colu
 
 pub(crate) fn pg_attribute_rows_for_attrelids(
     db: &BicDb,
+    transaction: Option<&Transaction>,
     attrelids: &BTreeSet<i64>,
 ) -> Result<Vec<BTreeMap<String, SqlValue>>> {
     let relation_by_oid = (*table_oids(db))
@@ -1650,6 +1702,7 @@ pub(crate) fn pg_attribute_rows_for_attrelids(
         })
         .collect::<BTreeMap<_, _>>();
 
+    let foreign = crate::foreign_data::load_foreign_catalog(db, transaction)?;
     let mut rows = Vec::new();
     for attrelid in attrelids {
         if *attrelid == PG_TYPE_CATALOG_OID {
@@ -1658,6 +1711,11 @@ pub(crate) fn pg_attribute_rows_for_attrelids(
             if crate::stat_activity::catalog_identity_available(db)? {
                 rows.extend(pg_stat_activity_attribute_rows());
             }
+        } else if let Some(table) = foreign.tables.iter().find(|table| table.oid == *attrelid) {
+            rows.extend(pg_attribute_rows_for_columns(
+                *attrelid,
+                table.catalog_columns(),
+            ));
         } else if let Some(relation) = relation_by_oid.get(attrelid) {
             let own_schema = match load_schema(db, relation)? {
                 Some(schema) => Some(schema),
@@ -1917,7 +1975,10 @@ fn pg_builtin_attribute_row(
     ])
 }
 
-pub(crate) fn pg_attribute_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+pub(crate) fn pg_attribute_rows(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+) -> Result<Vec<BTreeMap<String, SqlValue>>> {
     let schemas = relation_schemas(db)?;
     let table_oids = table_oids(db);
     let mut rows = pg_type_attribute_rows();
@@ -1949,6 +2010,13 @@ pub(crate) fn pg_attribute_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlVa
         rows.extend(pg_attribute_rows_for_columns(
             relation_oid,
             composite_attribute_columns(attributes),
+        ));
+    }
+    let foreign = crate::foreign_data::load_foreign_catalog(db, transaction)?;
+    for table in &foreign.tables {
+        rows.extend(pg_attribute_rows_for_columns(
+            table.oid,
+            table.catalog_columns(),
         ));
     }
     Ok(rows)
@@ -2045,6 +2113,13 @@ fn pg_builtin_composite_type_rows(
 }
 
 pub(crate) fn pg_type_rows_for_db(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    pg_type_rows_for_db_in_tx(db, None)
+}
+
+pub(crate) fn pg_type_rows_for_db_in_tx(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+) -> Result<Vec<BTreeMap<String, SqlValue>>> {
     let mut rows = pg_type_rows();
     if crate::stat_activity::catalog_identity_available(db)? {
         rows.extend(pg_builtin_composite_type_rows(
@@ -2438,6 +2513,25 @@ pub(crate) fn pg_type_rows_for_db(db: &BicDb) -> Result<Vec<BTreeMap<String, Sql
         array_row.insert("typnamespace".to_string(), SqlValue::Int(namespace));
         array_row.insert("typalign".to_string(), SqlValue::String("d".to_string()));
         rows.push(array_row);
+    }
+    let foreign = crate::foreign_data::load_foreign_catalog(db, transaction)?;
+    for table in &foreign.tables {
+        let types = &table.row_types;
+        let [mut row, mut array] = pg_builtin_composite_type_rows(
+            &catalog_display_name(&table.name),
+            table.oid,
+            types.row_oid,
+            types.array_oid,
+        );
+        array.insert("typname".into(), SqlValue::String(types.array_name.clone()));
+        for ty in [&mut row, &mut array] {
+            ty.insert(
+                "typnamespace".into(),
+                SqlValue::Int(namespace_oid(&table.schema)),
+            );
+            ty.insert("typowner".into(), SqlValue::Int(role_oid(&table.owner)));
+        }
+        rows.extend([row, array]);
     }
     Ok(rows)
 }
@@ -2958,6 +3052,31 @@ pub(crate) fn append_postgres_fdw_dependencies(
                 )
             }),
     );
+    for table in &catalog.tables {
+        rows.extend([
+            dependency(
+                PG_CLASS_CATALOG_OID,
+                table.oid,
+                SERVER_CATALOG_OID,
+                table.server_oid,
+                "n",
+            ),
+            dependency(
+                PG_TYPE_CATALOG_OID,
+                table.row_types.row_oid,
+                PG_CLASS_CATALOG_OID,
+                table.oid,
+                "i",
+            ),
+            dependency(
+                PG_TYPE_CATALOG_OID,
+                table.row_types.array_oid,
+                PG_TYPE_CATALOG_OID,
+                table.row_types.row_oid,
+                "i",
+            ),
+        ]);
+    }
     Ok(())
 }
 

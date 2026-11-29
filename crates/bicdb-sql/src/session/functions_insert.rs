@@ -4769,6 +4769,11 @@ impl<'db> SqlSession<'db> {
 /// PostgreSQL resolves a DML target before checking privileges on it: a
 /// missing relation is 42P01, not a permission failure.
 pub(crate) fn require_dml_target_exists(db: &BicDb, table: &str) -> Result<()> {
+    if crate::foreign_data::foreign_table(db, None, table)?.is_some() {
+        return Err(SqlError::Unsupported(
+            "foreign table writes are not supported".into(),
+        ));
+    }
     if relation_exists(db, table)
         || load_view(db, table)?.is_some()
         || load_schema(db, table)?.is_some()

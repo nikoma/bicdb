@@ -521,7 +521,20 @@ impl ActualServiceNativeJointPreparedEvidence {
         fresh: &CommittedNativeJointDecisionObservation,
         history: PreparedHistory<'_>,
     ) -> Result<crate::db::NativeJointPhaseOwner> {
-        self.require_original_phase_owner(scope.database(), store)?;
+        if matches!(&history, PreparedHistory::Custody(_))
+            && fresh
+                .native_receipt()
+                .native_metadata_initialization_version()
+                == 1
+        {
+            // These checks only inspect the held journal scope, the retained
+            // preparation and its pin. Prove the full owner once, at the end,
+            // against that same database and Store. Keep lifetime and exact
+            // registration identity checked before the read-only validation.
+            self.require_phase_writer_lifetime(&self.writer_domain.phase_owner())?;
+        } else {
+            self.require_original_phase_owner(scope.database(), store)?;
+        }
         history.require_publication_scope(self, scope)?;
         fresh.require_current_with_publication_scope(scope)?;
         scope.require_owned_preparation(
@@ -884,9 +897,18 @@ impl ClusterDataNodeService {
         parent.check()?;
         admission.require_publication_service_entry(self)?;
         let database = checked_database_read(&self.db, &self.storage_policy)?;
-        actual.require_original_phase_owner(&database, &self.range_writes)?;
+        // The protected remote publisher makes no mutation before the exact
+        // original owner is proved under its native journal. On recovery it
+        // also requires that proof before returning the existing bridge.
+        // Both run under this same service and database guard.
+        let protected_remote = admission.is_protected_remote_publication();
+        if protected_remote {
+            actual.require_phase_writer_lifetime(&actual.writer_domain.phase_owner())?;
+        } else {
+            actual.require_original_phase_owner(&database, &self.range_writes)?;
+        }
         self.require_native_catalog_database(&database)?;
-        if !admission.has_protected_remote_publication_window() {
+        if !protected_remote {
             actual.writer_domain.require_current(
                 &database,
                 &self.range_writes,

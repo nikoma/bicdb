@@ -28,7 +28,9 @@ fn json_introspection_binds_unknown_string_literals() {
                       jsonb_typeof('true'), jsonb_typeof('"s"'),
                       jsonb_array_length('[1,2,3,{"f1":1,"f2":[5,6]},4]'),
                       jsonb_array_length('[]'), jsonb_array_length(NULL),
-                      json_array_length('[]'), json_typeof('1e131072')"#,
+                      json_array_length('[]'), json_typeof('1e131072'),
+                      jsonb_typeof('{"x":"\\u0000"}'::jsonb),
+                      json_typeof('{"x":"\u0000"}'::json)"#,
         )
         .unwrap();
     assert_eq!(
@@ -46,6 +48,8 @@ fn json_introspection_binds_unknown_string_literals() {
             SqlValue::Null,
             SqlValue::Int(0),
             SqlValue::String("number".into()),
+            SqlValue::String("object".into()),
+            SqlValue::String("object".into()),
         ]]
     );
 
@@ -84,6 +88,11 @@ fn json_introspection_binds_unknown_string_literals() {
         ),
         (
             r#"SELECT jsonb_typeof('{"x":"\u0000"}')"#,
+            "22P05",
+            "unsupported Unicode escape sequence",
+        ),
+        (
+            r#"SELECT (json '{"\u0000":"value"}')::jsonb"#,
             "22P05",
             "unsupported Unicode escape sequence",
         ),

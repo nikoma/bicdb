@@ -393,54 +393,114 @@ fn run(
             "ack_source":"actual public API result only; not the first-origin probe"}),
         )?;
     }
+    const PEER_OBSERVATION_WINDOW: Duration = Duration::from_millis(750);
+    enum PeerMaterialization {
+        Verified(serde_json::Value),
+        Behind(serde_json::Value),
+    }
+    let expected_range = crate::distribution_native_read::canonical_range(&range);
+    let failed_id = crate::cluster_event_record_id("items", &failed)?;
+    let old_id = crate::cluster_event_record_id("items", &old)?;
+    let observe_peer = |i: usize, deadline: Instant| -> Result<PeerMaterialization> {
+        let host = &f.hosts[i];
+        // Ordinary Apply and autonomous recovery also borrow this database.
+        // Hold its exclusive guard across the complete read-only observation.
+        let db = host
+            .seed
+            .database
+            .try_write_until(deadline)
+            .ok_or_else(|| {
+                BicDbError::Cluster("actual peer DB busy during physical observation".into())
+            })?;
+        let lineage = db.current_native_range_source_lineage(range.id)?;
+        check(
+            lineage.cluster_id() == &topology.cluster_id
+                && lineage.bootstrap_id() == host.seed.spec.bootstrap_id
+                && lineage.local_node_id() == &node(i)
+                && lineage.local_member_incarnation() == host.seed.spec.member_incarnation
+                && Some(lineage.logical_genesis_sha256()) == before["H0"].as_str()
+                && crate::distribution_native_read::canonical_range(lineage.native_write_range()?)
+                    == expected_range,
+            "actual peer native lineage identity differs",
+        )?;
+        db.require_native_command_materialized(&lineage, &old_command)?;
+        let previous = db
+            .get(crate::CLUSTER_EVENTS_COLLECTION, &old_id)?
+            .ok_or_else(|| BicDbError::Cluster("actual old ACK peer row missing".into()))?;
+        check(
+            previous.metadata == old_value,
+            "actual old ACK peer payload differs",
+        )?;
+        let record = db.get(crate::CLUSTER_EVENTS_COLLECTION, &failed_id)?;
+        if lineage.range_index() < entry.command.index {
+            check(
+                lineage.range_index() == old_r
+                    && Some(lineage.logical_history_sha256()) == before["H"].as_str()
+                    && record.is_none(),
+                "actual peer behind the expected command has a different predecessor or a row",
+            )?;
+            return Ok(PeerMaterialization::Behind(serde_json::json!({
+                "native_R":lineage.range_index(),"expected_R":entry.command.index,
+                "H0":lineage.logical_genesis_sha256(),"H":lineage.logical_history_sha256(),
+                "typed_local_B":lineage.actual_local_visibility_sequence(),
+                "old_ack_full_record":previous,"new_record_absent":true
+            })));
+        }
+        db.require_native_command_materialized(&lineage, &entry.command)?;
+        let record = record
+            .ok_or_else(|| BicDbError::Cluster("actual peer materialized row missing".into()))?;
+        check(
+            record.metadata == failed_value,
+            "actual peer full committed payload differs",
+        )?;
+        Ok(PeerMaterialization::Verified(serde_json::json!({
+            "native_R":lineage.range_index(),"H0":lineage.logical_genesis_sha256(),
+            "H":lineage.logical_history_sha256(),
+            "typed_local_B":lineage.actual_local_visibility_sequence(),
+            "full_record":record,"old_ack_full_record":previous
+        })))
+    };
     let mut physical = Vec::new();
-    let mut materialized = 0;
-    for (i, host) in f.hosts.iter().enumerate() {
+    let mut behind = Vec::new();
+    let mut first_error = None;
+    let first_deadline = Instant::now() + PEER_OBSERVATION_WINDOW;
+    for (i, _) in f.hosts.iter().enumerate() {
         if node(i) == range.leader {
             continue;
         }
-        // Collect BOTH actual peers before asserting. The DB guard ends before
-        // any diagnostic fsync; a failed prerequisite is retained, not skipped.
-        let actual = (|| -> Result<serde_json::Value> {
-            let db = host.seed.database.read();
-            let lineage = db.current_native_range_source_lineage(range.id)?;
-            db.require_native_command_materialized(&lineage, &entry.command)?;
-            db.require_native_command_materialized(&lineage, &old_command)?;
-            let record = db
-                .get(
-                    crate::CLUSTER_EVENTS_COLLECTION,
-                    &crate::cluster_event_record_id("items", &failed)?,
-                )?
-                .ok_or_else(|| {
-                    BicDbError::Cluster("actual peer materialized row missing".into())
-                })?;
-            let previous = db
-                .get(
-                    crate::CLUSTER_EVENTS_COLLECTION,
-                    &crate::cluster_event_record_id("items", &old)?,
-                )?
-                .ok_or_else(|| BicDbError::Cluster("actual old ACK peer row missing".into()))?;
-            check(
-                record.metadata == failed_value && previous.metadata == old_value,
-                "actual peer full committed/old ACK payload differs",
-            )?;
-            Ok(serde_json::json!({"native_R":lineage.range_index(),
-                "H0":lineage.logical_genesis_sha256(),"H":lineage.logical_history_sha256(),
-                "typed_local_B":lineage.actual_local_visibility_sequence(),
-                "full_record":record,"old_ack_full_record":previous}))
-        })();
-        match actual {
-            Ok(facts) => {materialized += 1;physical.push(serde_json::json!({"node":node(i),"verified_actual_native":facts}));}
-            Err(error) => physical.push(serde_json::json!({"node":node(i),"actual_materialization_error":error.to_string()})),
+        // Record both first samples. Observations drop their DB guard before
+        // handing a sample back to the diagnostic journal.
+        match observe_peer(i, first_deadline) {
+            Ok(PeerMaterialization::Verified(facts)) => {
+                physical.push(serde_json::json!({"node":node(i),"verified_actual_native":facts}));
+            }
+            Ok(PeerMaterialization::Behind(facts)) => {
+                eprintln!(
+                    "NATIVE_ORIGIN_FAULT_PEER node={} first_native_R={} expected_R={}",
+                    node(i),
+                    facts["native_R"],
+                    entry.command.index
+                );
+                physical.push(serde_json::json!({"node":node(i),"actual_native_behind":facts}));
+                behind.push(i);
+            }
+            Err(error) => {
+                eprintln!("NATIVE_ORIGIN_FAULT_PEER node={} error={error}", node(i));
+                physical.push(serde_json::json!({"node":node(i),"actual_materialization_error":error.to_string()}));
+                first_error.get_or_insert(error);
+            }
         }
     }
     journal.append(serde_json::json!({"kind":"actual_native_cut","origin":origin,
         "actual_command":entry.command,"raw_state":entry.state,"peer_native_materialization":physical,
         "native_proof_not_inferred_from_raw_counters":true}))?;
     check(
-        materialized == 2,
-        "two actual peer native materialization prerequisites failed",
+        physical.len() == 2,
+        "two actual peers are required for the physical proof",
     )?;
+    if let Some(error) = first_error {
+        return Err(error);
+    }
     // Record BOTH actual public reads before safety assertions. An error does
     // not prove rollback/absence; complete typed wire errors are in the journal.
     let old_after = read(journal, &client, &old);
@@ -452,6 +512,40 @@ fn run(
     )?;
     let health_start = Instant::now();
     let health_end = health_start + Duration::from_secs(20);
+    let deadline = health_end.min(health_start + PEER_OBSERVATION_WINDOW);
+    let require_window = || {
+        check(
+            Instant::now() < deadline,
+            "actual peer did not materialize within the observation window",
+        )
+    };
+    for i in behind {
+        loop {
+            require_window()?;
+            match observe_peer(i, deadline) {
+                Ok(PeerMaterialization::Verified(facts)) => {
+                    require_window()?;
+                    journal.append(
+                        serde_json::json!({"kind":"actual_lagging_peer_materialized",
+                        "node":node(i),"verified_actual_native":facts}),
+                    )?;
+                    break;
+                }
+                Ok(PeerMaterialization::Behind(_)) => {
+                    std::thread::sleep(
+                        Duration::from_millis(5)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
+                Err(error) => {
+                    eprintln!("NATIVE_ORIGIN_FAULT_PEER node={} error={error}", node(i));
+                    journal.append(serde_json::json!({"kind":"actual_lagging_peer_error",
+                        "node":node(i),"actual_materialization_error":error.to_string()}))?;
+                    return Err(error);
+                }
+            }
+        }
+    }
     let mut healthy = false;
     let mut ever_next_ack = false;
     let mut rounds = 0;

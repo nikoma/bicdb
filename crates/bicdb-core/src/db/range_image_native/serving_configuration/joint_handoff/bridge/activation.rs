@@ -100,19 +100,20 @@ impl NativeJointServingBridgeRecord {
         &self,
         database: &BicDb,
         native: &NativeRecoveryAdmission,
-    ) -> Result<SourceRangeImageLineage> {
+    ) -> Result<(SourceRangeImageLineage, NativeJointDecisionReceipt)> {
         let actual = database.current_native_range_source_lineage(self.prepared.range_id)?;
-        self.require_actual_point_from_lineage(database, native, &actual)?;
-        Ok(actual)
+        let decision = self.require_actual_point_from_lineage(database, native, &actual)?;
+        Ok((actual, decision))
     }
     fn require_actual_point_from_lineage(
         &self,
         database: &BicDb,
         native: &NativeRecoveryAdmission,
         actual: &SourceRangeImageLineage,
-    ) -> Result<()> {
-        self.require_actual_anchor(database, native, &actual.birth, &actual.base)?;
-        self.require_materialized_point(actual)
+    ) -> Result<NativeJointDecisionReceipt> {
+        let decision = self.require_actual_anchor(database, native, &actual.birth, &actual.base)?;
+        self.require_materialized_point(actual)?;
+        Ok(decision)
     }
     fn require_materialized_point(&self, actual: &SourceRangeImageLineage) -> Result<()> {
         if actual.range_index() < self.prepared.range_index
@@ -537,17 +538,27 @@ impl NativeJointServingBridgeReceipt {
         &'a self,
         database: &'a BicDb,
     ) -> Result<NativeJointBridgeReadScope<'a>> {
+        self.current_read_scope_and_decision(database)
+            .map(|(scope, _)| scope)
+    }
+
+    pub(crate) fn current_read_scope_and_decision<'a>(
+        &'a self,
+        database: &'a BicDb,
+    ) -> Result<(NativeJointBridgeReadScope<'a>, NativeJointDecisionReceipt)> {
         let journal = database.try_native_image_journal()?;
-        // Validate the exact receipt, current pointer/archive and materialized
-        // anchor ONCE under this same retained journal. The returned lineage
-        // is that actual validated read, never a second unlocked observation.
-        let lineage = self.require_current_lineage(database)?;
-        Ok(NativeJointBridgeReadScope {
-            database,
-            native: self,
-            journal: NativeJointScopeJournal::Owned(journal),
-            lineage: NativeJointScopeLineage::Owned(lineage),
-        })
+        // The returned receipt and lineage are the actual validated point,
+        // with the native journal held through the caller's local checks.
+        let (lineage, decision) = self.require_current_lineage(database)?;
+        Ok((
+            NativeJointBridgeReadScope {
+                database,
+                native: self,
+                journal: NativeJointScopeJournal::Owned(journal),
+                lineage: NativeJointScopeLineage::Owned(lineage),
+            },
+            decision,
+        ))
     }
     // Only the actual completion scope supplies this journal + validated
     // lineage. The private enum cannot be constructed by another module.
@@ -690,11 +701,14 @@ impl NativeJointServingBridgeReceipt {
     // Private read reuse only. A borrowed scope acquires its journal BEFORE
     // calling this and keeps it through all local validation; the ordinary
     // currentness API above discards the lineage and returns no scoped grant.
-    fn require_current_lineage(&self, database: &BicDb) -> Result<SourceRangeImageLineage> {
+    fn require_current_lineage(
+        &self,
+        database: &BicDb,
+    ) -> Result<(SourceRangeImageLineage, NativeJointDecisionReceipt)> {
         self.record.validate()?;
-        let lineage = self.record.require_actual_point(database, &self.native)?;
+        let actual = self.record.require_actual_point(database, &self.native)?;
         self.require_pointer_archive(database)?;
-        Ok(lineage)
+        Ok(actual)
     }
     fn require_pointer_archive(&self, database: &BicDb) -> Result<()> {
         let range = self.record.prepared.range_id;

@@ -355,13 +355,26 @@ impl NativeUnassignedLearnerHost {
                 "fresh learner metadata cannot substitute another physical birth",
             ));
         }
-        let mut slot = self
-            .provider
-            .metadata
-            .try_lock()
-            .ok_or_else(|| invalid("learner source metadata busy"))?;
+        // A voter can inspect the current source while the local learner
+        // refreshes it. Wait briefly without retaining a database or service
+        // guard, and publish only while the new observation is still live.
+        let refresh = parent.child_with_deadline(Instant::now() + Duration::from_millis(500));
+        let mut slot = loop {
+            parent.check()?;
+            observed.require_live_request(business)?;
+            if refresh.check().is_err() {
+                return Err(invalid("learner source metadata busy"));
+            }
+            if let Some(slot) = self
+                .provider
+                .metadata
+                .try_lock_for(Duration::from_millis(5))
+            {
+                break slot;
+            }
+        };
         observed.require_live_request(business)?;
-        parent.check()?;
+        refresh.check()?;
         *slot = SourceMetadata { observed, business };
         Ok(())
     }

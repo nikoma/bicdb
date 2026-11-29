@@ -169,20 +169,22 @@ impl BicDb {
         store: &RangeWriteStore,
         receipt: &NativeJointCatalogueActivationReceipt,
         frozen: &FrozenRangeMutationPermit,
+        certain_recovery_only: bool,
     ) -> Result<NativeJointActivatedOpenGuard> {
-        receipt.require_current(self, store)?;
-        let gate = self.range_mutation_gate();
-        let generation = gate.bind_serving_generation(receipt.range().id, frozen)?;
-        Ok(NativeJointActivatedOpenGuard {
-            database: self.native_metadata_owner_open_lifetime(),
-            health: self.native_metadata_owner_health()?,
-            gate,
-            generation,
-            store_open_id: store.recovery_store_open_id(),
-            range: canonical(receipt.range()),
-            activation_sha256: receipt.activation_sha256()?,
-            members: receipt.native().data().new_members().clone(),
-            armed: AtomicBool::new(false),
+        receipt.with_current_open_install(self, store, certain_recovery_only, || {
+            let gate = self.range_mutation_gate();
+            let generation = gate.bind_serving_generation(receipt.range().id, frozen)?;
+            Ok(NativeJointActivatedOpenGuard {
+                database: self.native_metadata_owner_open_lifetime(),
+                health: self.native_metadata_owner_health()?,
+                gate,
+                generation,
+                store_open_id: store.recovery_store_open_id(),
+                range: canonical(receipt.range()),
+                activation_sha256: receipt.activation_sha256()?,
+                members: receipt.native().data().new_members().clone(),
+                armed: AtomicBool::new(false),
+            })
         })
     }
 }

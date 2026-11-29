@@ -759,14 +759,21 @@ impl ClusterDataNodeService {
             .recover_native_joint_catalogue_activation(&database, admission)?
         {
             traced("existing activation recovery proofs");
-            self.range_writes
+            let installed = self
+                .range_writes
                 .current_mut()
                 .install_native_joint_activated_open(
                     &database,
                     &recovered,
                     actual.lease.try_frozen()?,
-                )?;
-            traced("existing activation installed");
+                    skip_refsync && !admission.has_protected_remote_open_window(),
+                );
+            traced(if installed.is_ok() {
+                "existing activation installed"
+            } else {
+                "existing activation installation refused"
+            });
+            installed?;
             parent.check()?;
             admission.require_live()?;
             traced("existing activation final liveness");
@@ -790,10 +797,21 @@ impl ClusterDataNodeService {
                 parent,
             )?;
         traced("recovery check and activation write");
-        self.range_writes
+        let installed = self
+            .range_writes
             .current_mut()
-            .install_native_joint_activated_open(&database, &receipt, actual.lease.try_frozen()?)?;
-        traced("activated open installed");
+            .install_native_joint_activated_open(
+                &database,
+                &receipt,
+                actual.lease.try_frozen()?,
+                false,
+            );
+        traced(if installed.is_ok() {
+            "activated open installed"
+        } else {
+            "activated open installation refused"
+        });
+        installed?;
         #[cfg(test)]
         trace.complete();
         Ok(receipt)

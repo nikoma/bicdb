@@ -3018,15 +3018,18 @@ impl BicDb {
             .as_ref()
             .ok_or_else(|| BicDbError::Index("paged index lost its page store".into()))?
             .clone();
+        let collection = state.definition.collection.clone();
+        let (snapshot, physical_index, physical_collection) =
+            store.pin_index_read(name, &collection);
         Ok(UniqueIndexRangeCursor {
-            snapshot: store.latest_snapshot(),
-            physical_index: store.resolve_index_name(name),
-            collection: state.definition.collection.clone(),
+            snapshot: Some(snapshot),
+            physical_index,
+            collection,
+            physical_collection,
             store,
             prefix: prefix.to_vec(),
             lower,
             upper,
-            exhausted: false,
         })
     }
 
@@ -3968,19 +3971,24 @@ impl BicDb {
 impl UniqueIndexRangeCursor {
     /// Return at most `limit` record keys without fetching record payloads.
     pub fn next_batch(&mut self, limit: usize) -> Result<Vec<String>> {
-        if self.exhausted || limit == 0 {
+        if limit == 0 {
             return Ok(Vec::new());
         }
+        let Some(pin) = self.snapshot.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let snapshot = pin.snapshot();
         let mut start = self.prefix.clone();
         start.push(self.lower.0.clone());
         let encoded_start = encode_index_key(&start);
         let field = self.prefix.len();
         let mut keys = Vec::with_capacity(limit.min(4096));
         let mut last = None;
-        for entry in
-            self.store
-                .scan_index_from_refs(&self.snapshot, &self.physical_index, &encoded_start)?
-        {
+        for entry in self.store.scan_physical_index_from_refs(
+            snapshot,
+            self.physical_index.clone(),
+            &encoded_start,
+        )? {
             let (encoded, entry_ref, entry_value) = entry?;
             let key = decode_index_key(&encoded);
             if !key.starts_with(&self.prefix) {
@@ -3997,22 +4005,21 @@ impl UniqueIndexRangeCursor {
             {
                 break;
             }
-            keys.push(resolve_paged_entry_pk(
-                &self.store,
-                &self.snapshot,
-                &self.collection,
-                &self.physical_index,
-                entry_ref,
-                &entry_value,
-                paged_tid_hints_enabled(),
-            )?);
+            let pk = paged_entry_pk(&self.physical_index, entry_ref, |id| {
+                self.store
+                    .pk_for_physical_intern_id(snapshot, &self.physical_collection, id)
+            })?;
+            if paged_tid_hints_enabled() {
+                stash_tid_hint(&self.collection, &pk, &entry_value);
+            }
+            keys.push(pk);
             last = Some(value.clone());
             if keys.len() == limit {
                 break;
             }
         }
         if keys.len() < limit {
-            self.exhausted = true;
+            self.snapshot = None;
         }
         if let Some(last) = last {
             self.lower = (last, false);

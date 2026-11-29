@@ -1890,6 +1890,20 @@ impl<'db> SqlEngine<'db> {
             }
         }
         if let Some(selection) = &select.selection {
+            if let Some(schema) = schema.as_ref() {
+                if let Some((index_name, key)) =
+                    crate::citext::index_probe(self.db_ref(), schema, selection)?
+                {
+                    candidates.push(QueryPlan {
+                        kind: PlanKind::IndexLookup {
+                            index_name,
+                            prefix: vec![key],
+                        },
+                        estimated_rows: total_rows.min(1),
+                        estimated_cost: 1.1,
+                    });
+                }
+            }
             self.add_index_filter_candidates(
                 collection,
                 alias,

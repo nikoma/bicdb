@@ -383,7 +383,13 @@ impl<'db> SqlSession<'db> {
             partitions.push(partition);
         }
         for partition in partitions {
-            self.apply_raw_create_partition_table(partition)?;
+            if self.has_catalog_only_partition_indexes(&partition.parent_table)? {
+                self.with_statement_transaction(|session| {
+                    session.apply_raw_create_partition_table(partition)
+                })?;
+            } else {
+                self.apply_raw_create_partition_table(partition)?;
+            }
         }
         Ok(Some(SqlResult::command("CREATE TABLE")))
     }
@@ -641,6 +647,7 @@ impl<'db> SqlSession<'db> {
             owner: Some(current_user_from_gucs(&self.session_gucs)),
             partitioning: partition.partitioning,
             partition_of: Some(PartitionOfSchema {
+                primary_index_attached: false,
                 parent_table: partition.parent_table,
                 parent_schema: if parent.schema_name.is_empty() {
                     partition.parent_schema
@@ -674,12 +681,23 @@ impl<'db> SqlSession<'db> {
         if statements.is_empty() {
             return Ok(None);
         }
+        enum Action {
+            Table(RawAlterTablePartition),
+            AttachIndex(ObjectName, ObjectName),
+        }
         let mut tag = None;
-        let mut table_actions = Vec::new();
+        let mut actions = Vec::new();
         for statement in &statements {
             if let Some(action) = raw_alter_table_partition_action(statement)? {
                 tag = Some("ALTER TABLE");
-                table_actions.push(action);
+                actions.push(Action::Table(action));
+                continue;
+            }
+            if let Some((parent, child)) = raw_alter_index_partition_action(statement)? {
+                tag = Some("ALTER INDEX");
+                if !oracle::is_oracle_database(self.db_ref())? {
+                    actions.push(Action::AttachIndex(parent, child));
+                }
                 continue;
             }
             let Some(command_tag) = raw_partition_ddl_command_tag(statement)? else {
@@ -687,8 +705,27 @@ impl<'db> SqlSession<'db> {
             };
             tag = Some(command_tag);
         }
-        for action in table_actions {
-            self.apply_raw_alter_table_partition(action)?;
+        for action in actions {
+            match action {
+                Action::Table(action) => {
+                    let inherits_catalog_indexes = match &action {
+                        RawAlterTablePartition::Attach { parent_table, .. } => {
+                            self.has_catalog_only_partition_indexes(parent_table)?
+                        }
+                        _ => false,
+                    };
+                    if inherits_catalog_indexes {
+                        self.with_statement_transaction(|session| {
+                            session.apply_raw_alter_table_partition(action)
+                        })?;
+                    } else {
+                        self.apply_raw_alter_table_partition(action)?;
+                    }
+                }
+                Action::AttachIndex(parent, child) => {
+                    self.execute_attach_partition_index(&parent, &child)?
+                }
+            }
         }
         Ok(Some(SqlResult::command(tag.unwrap_or("ALTER TABLE"))))
     }
@@ -731,6 +768,7 @@ impl<'db> SqlSession<'db> {
                     ));
                 }
                 partition.partition_of = Some(PartitionOfSchema {
+                    primary_index_attached: false,
                     parent_table,
                     parent_schema: if parent.schema_name.is_empty() {
                         parent_schema
@@ -1379,17 +1417,8 @@ impl<'db> SqlSession<'db> {
                 Arc::make_mut(&mut self.session_gucs).insert(setting, option);
                 Ok(())
             }
-            "statement_timeout"
-            | "lock_timeout"
-            | "idle_in_transaction_session_timeout"
-            | "idle_session_timeout"
-            | "transaction_timeout" => {
-                let timeout = value.to_cell();
-                if timeout.trim().is_empty() {
-                    return Err(SqlError::InvalidSql(format!(
-                        "SET {setting} expects a timeout value"
-                    )));
-                }
+            name if crate::timeout_guc::is_timeout(name) => {
+                let timeout = crate::timeout_guc::normalize(name, &value.to_cell())?;
                 Arc::make_mut(&mut self.session_gucs).insert(setting, timeout);
                 Ok(())
             }
@@ -1479,6 +1508,14 @@ impl<'db> SqlSession<'db> {
     pub(crate) fn execute_statement(&mut self, statement: &Statement) -> Result<SqlResult> {
         self.ensure_read_only_statement(statement)?;
         recycle_bin::ensure_replica_catalog_statement_ready(self.db_ref(), statement)?;
+        crate::citext::guard_heap_statement(self.db_ref(), statement)?;
+        let citext_bound = crate::citext::bind_statement(
+            self.db_ref(),
+            statement,
+            &current_user_from_gucs(&self.session_gucs),
+        )?;
+        let _citext = crate::citext::ScalarScope::enter(citext_bound.is_some());
+        let statement = citext_bound.as_deref().unwrap_or(statement);
         // User-defined operators bind to their functions before execution.
         let bound = match crate::pg_operators::operators_to_bind(self.db_ref(), statement)? {
             Some(operators) => crate::pg_operators::bind_statement_operators(
@@ -2199,19 +2236,40 @@ impl<'db> SqlSession<'db> {
         &mut self,
         create_extension: &CreateExtension,
     ) -> Result<SqlResult> {
-        self.require_extension_creation_authority(&ident_value(&create_extension.name))?;
+        let name = ident_value(&create_extension.name);
+        let default_schema = if name == crate::citext::NAME {
+            crate::search_path::current_schema_names(false)
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+        } else {
+            "public".to_string()
+        };
         let extension = ExtensionSchema {
-            name: ident_value(&create_extension.name),
+            name,
             schema: create_extension
                 .schema
                 .as_ref()
                 .map(ident_value)
-                .unwrap_or_else(|| "public".to_string()),
+                .unwrap_or(default_schema),
             version: create_extension.version.as_ref().map(ident_value),
+            citext_type: None,
         };
+        self.create_postgres_extension(extension, create_extension.if_not_exists)
+    }
+
+    fn create_postgres_extension(
+        &mut self,
+        extension: ExtensionSchema,
+        if_not_exists: bool,
+    ) -> Result<SqlResult> {
+        if extension.name == crate::citext::NAME {
+            return self.create_citext_extension(extension, if_not_exists);
+        }
+        self.require_extension_creation_authority(&extension.name)?;
         reject_postgis_extension(&extension.name)?;
         let (name, schema) = (extension.name.clone(), extension.schema.clone());
-        save_extension_if_missing(self.db_mut()?, extension, create_extension.if_not_exists)?;
+        save_extension_if_missing(self.db_mut()?, extension, if_not_exists)?;
         self.install_extension_objects(&name, &schema)?;
         Ok(SqlResult::command("CREATE EXTENSION"))
     }
@@ -2220,12 +2278,8 @@ impl<'db> SqlSession<'db> {
         let Some((extension, if_not_exists)) = parse_raw_create_extension(sql)? else {
             return Ok(None);
         };
-        self.require_extension_creation_authority(&extension.name)?;
-        reject_postgis_extension(&extension.name)?;
-        let (name, schema) = (extension.name.clone(), extension.schema.clone());
-        save_extension_if_missing(self.db_mut()?, extension, if_not_exists)?;
-        self.install_extension_objects(&name, &schema)?;
-        Ok(Some(SqlResult::command("CREATE EXTENSION")))
+        self.create_postgres_extension(extension, if_not_exists)
+            .map(Some)
     }
 
     pub(crate) fn execute_raw_extension_catalog(&mut self, sql: &str) -> Result<Option<SqlResult>> {
@@ -2273,6 +2327,7 @@ impl<'db> SqlSession<'db> {
                                 name: name.clone(),
                                 schema: "public".to_string(),
                                 version: Some(installation.manifest.identity.version.clone()),
+                                citext_type: None,
                             },
                             false,
                         ) {
@@ -2318,6 +2373,7 @@ impl<'db> SqlSession<'db> {
                         name: name.clone(),
                         schema: "public".to_string(),
                         version: Some(version),
+                        citext_type: None,
                     })?),
                 )?;
                 if self.tx.is_some() {
@@ -2365,6 +2421,10 @@ impl<'db> SqlSession<'db> {
                         )));
                     }
                     return Ok(Some(SqlResult::command("DROP EXTENSION")));
+                }
+                if let Some(member) = legacy.as_ref().and_then(|ext| ext.citext_type.as_ref()) {
+                    self.require_object_ownership(&member.owner, "extension citext", "drop it")?;
+                    crate::citext::guard_extension_drop(self.db_ref(), member.oid, cascade)?;
                 }
                 self.remove_extension_objects(&name, cascade)?;
                 let resources = if installation.is_some() {

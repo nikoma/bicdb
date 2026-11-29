@@ -109,7 +109,6 @@ impl SqlSession<'_> {
                 )));
             }
         }
-        self.capture_role_undo(&role_name)?;
         match change {
             RoleSettingChange::Set(parameter, value) => {
                 let value =
@@ -118,6 +117,11 @@ impl SqlSession<'_> {
                     } else {
                         setting_value(&value)
                     };
+                let value = if crate::timeout_guc::is_timeout(&parameter) {
+                    crate::timeout_guc::normalize(&parameter, &value)?
+                } else {
+                    value
+                };
                 role.settings.insert(parameter, value);
             }
             RoleSettingChange::Reset(Some(parameter)) => {
@@ -125,6 +129,7 @@ impl SqlSession<'_> {
             }
             RoleSettingChange::Reset(None) => role.settings.clear(),
         }
+        self.capture_role_undo(&role_name)?;
         delete_role_record(self.db_mut()?, &role_name)?;
         create_role_record(self.db_mut()?, role, false)?;
         Ok(Some(SqlResult::command("ALTER ROLE")))

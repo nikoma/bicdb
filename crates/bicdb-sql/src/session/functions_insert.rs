@@ -1166,6 +1166,10 @@ impl<'db> SqlSession<'db> {
         }
         let schema = load_schema_shared(self.db_ref(), &table)?;
         if let Some(schema) = schema.as_deref() {
+            if crate::citext::has_heap_columns(schema) {
+                crate::citext::validate_heap_insert(insert, ctes.is_empty())?;
+                crate::citext::validate_index_writes(self.db_ref(), schema)?;
+            }
             super::conflict_scope::validate_conflict_references(insert, &table, schema)?;
         }
         let mut inference = None;
@@ -4418,9 +4422,13 @@ impl<'db> SqlSession<'db> {
         if let Some(value) = eval_session_function_value(&name, &args, &self.session_gucs)? {
             return Ok(Some(value));
         }
-        if let Some(value) =
-            eval_privilege_function_value(self.db_ref(), &name, &args, &self.session_gucs)?
-        {
+        if let Some(value) = eval_privilege_function_value(
+            self.db_ref(),
+            self.read_tx(),
+            &name,
+            &args,
+            &self.session_gucs,
+        )? {
             return Ok(Some(value));
         }
         if let Some(value) = eval_fts_function_value(&name, &args, Some(&arg_types))? {

@@ -3424,6 +3424,23 @@ pub(crate) fn list_routines(db: &BicDb) -> Result<Vec<RoutineSchema>> {
 }
 
 pub(crate) fn save_routine(db: &mut BicDb, routine: &RoutineSchema) -> Result<()> {
+    for name in routine
+        .arg_types
+        .iter()
+        .map(|arg| arg.pg_type.as_str())
+        .chain(std::iter::once(routine.return_type.as_str()))
+    {
+        if !name.to_ascii_lowercase().contains(crate::citext::NAME) {
+            continue;
+        }
+        if let Some(oid) = resolve_regtype_oid(db, name)? {
+            if load_user_type_by_oid(db, i64::from(oid))?
+                .is_some_and(|ty| crate::citext::is_member(&ty.kind))
+            {
+                return Err(crate::citext::unsupported());
+            }
+        }
+    }
     if routine.oracle_invalid.is_some() {
         db.enable_oracle_invalid_routines_v1()?;
     }
@@ -3917,6 +3934,9 @@ pub(crate) fn alter_table_drop_column(
         }
     });
     schema.indexes.retain(|index| {
+        if index.partition_only {
+            return !crate::ddl_alter::index_references_column(index, &actual);
+        }
         !index
             .expression
             .split(',')

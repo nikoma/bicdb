@@ -1,7 +1,7 @@
 //! Foreign-data wrappers, servers and user mappings: DDL, options and their
 //! validator, USAGE privileges, dependencies, comments and the catalogs.
 //! Expected results were checked against PostgreSQL 18.4.
-use bicdb_core::{BicDb, DbConfig};
+use bicdb_core::{BicDb, DbConfig, StorageMode};
 use bicdb_sql::SqlSession;
 
 fn rows(session: &mut SqlSession<'_>, sql: &str) -> Vec<Vec<String>> {
@@ -262,6 +262,72 @@ fn foreign_data_ddl_rolls_back_with_its_transaction() {
             vec![vec!["kept".to_string()]]
         );
     });
+}
+
+#[test]
+fn foreign_catalog_writes_are_private_until_commit_in_both_storage_modes() {
+    for mode in [StorageMode::EmbeddedMemory, StorageMode::ServerPaged] {
+        let root = tempfile::tempdir().unwrap();
+        let config = DbConfig::default()
+            .with_fsync(false)
+            .with_storage_mode(mode);
+        let mut db = BicDb::open_with_config(root.path(), config).unwrap();
+        let mut writer = SqlSession::new(&mut db);
+        run(&mut writer, "CREATE ROLE fd_snapshot_role");
+        run(&mut writer, "CREATE FOREIGN DATA WRAPPER wrapper");
+        run(&mut writer, "BEGIN");
+        run(
+            &mut writer,
+            "CREATE SERVER snapshot_srv FOREIGN DATA WRAPPER wrapper",
+        );
+        run(
+            &mut writer,
+            "GRANT USAGE ON FOREIGN SERVER snapshot_srv TO fd_snapshot_role",
+        );
+        run(&mut writer, "SAVEPOINT before_comment");
+        run(&mut writer, "COMMENT ON SERVER snapshot_srv IS 'discarded'");
+        run(&mut writer, "ROLLBACK TO before_comment");
+        run(
+            &mut writer,
+            "COMMENT ON SERVER snapshot_srv IS 'visible after commit'",
+        );
+        assert_eq!(
+            rows(
+                &mut writer,
+                "SELECT has_server_privilege('fd_snapshot_role', 'snapshot_srv', 'USAGE')"
+            ),
+            vec![vec!["true".to_string()]],
+        );
+        let pending = writer.take_pending_transaction().unwrap();
+        drop(writer);
+
+        let mut other = SqlSession::new(&mut db);
+        let dependency = other.execute("DROP ROLE fd_snapshot_role").unwrap_err();
+        assert_eq!(dependency.sqlstate(), "40001");
+        run(&mut other, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        assert!(rows(&mut other, "SELECT srvname FROM pg_foreign_server").is_empty());
+        let reader = other.take_pending_transaction().unwrap();
+        drop(other);
+
+        let mut writer = SqlSession::new(&mut db).with_pending_transaction(pending);
+        run(&mut writer, "COMMIT");
+        drop(writer);
+
+        let mut other = SqlSession::new(&mut db).with_pending_transaction(reader);
+        assert!(rows(&mut other, "SELECT srvname FROM pg_foreign_server").is_empty());
+        run(&mut other, "COMMIT");
+        assert_eq!(
+            rows(&mut other, "SELECT srvname FROM pg_foreign_server"),
+            vec![vec!["snapshot_srv".to_string()]],
+        );
+        assert_eq!(
+            rows(
+                &mut other,
+                "SELECT description FROM pg_description WHERE classoid = 1417"
+            ),
+            vec![vec!["visible after commit".to_string()]],
+        );
+    }
 }
 
 #[test]

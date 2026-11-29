@@ -6,6 +6,7 @@ use crate::*;
 
 pub(crate) fn eval_privilege_function_value(
     db: &BicDb,
+    transaction: Option<&Transaction>,
     name: &str,
     args: &[SqlValue],
     session_gucs: &HashMap<String, String>,
@@ -68,6 +69,7 @@ pub(crate) fn eval_privilege_function_value(
         | "has_server_privilege"
         | "pg_catalog.has_server_privilege" => Ok(Some(crate::foreign_data::has_privilege_value(
             db,
+            transaction,
             name,
             args,
             &current_user_from_gucs(session_gucs),
@@ -416,17 +418,20 @@ pub(crate) fn eval_db_catalog_function_value_with_engine(
                 bicdb_core::unix_micros_to_scn(micros) as i64
             )));
         }
+        "pg_relation_size" | "pg_table_size" | "pg_total_relation_size" | "pg_indexes_size" => {
+            return pg_relation_storage_size(db, bare_name, args, session_gucs).map(Some);
+        }
         // Disk space of the connected database (its data directory). Each
         // database is its own store, so another database's size is not
         // visible from here.
         "pg_database_size" => {
             require_arg_count(bare_name, args, 1)?;
+            let current = session_gucs
+                .map(current_database_from_gucs)
+                .unwrap_or_else(|| "bicdb".to_string());
             match &args[0] {
                 SqlValue::Null => return Ok(Some(SqlValue::Null)),
                 SqlValue::String(requested) => {
-                    let current = session_gucs
-                        .map(current_database_from_gucs)
-                        .unwrap_or_else(|| "bicdb".to_string());
                     if *requested != current {
                         return Err(SqlError::data_exception(
                             "3D000",
@@ -435,7 +440,29 @@ pub(crate) fn eval_db_catalog_function_value_with_engine(
                         ));
                     }
                 }
-                _ => {}
+                value @ SqlValue::Int(_) => {
+                    let oid = i64::from(oid_value(value)?);
+                    let database = pg_database_rows(db)?.into_iter().find(|row| {
+                        matches!(row.get("oid"), Some(SqlValue::Int(candidate)) if *candidate == oid)
+                    });
+                    let Some(database) = database else {
+                        return Err(SqlError::undefined_object(format!(
+                            "database with OID {oid} does not exist"
+                        )));
+                    };
+                    if !matches!(database.get("datname"), Some(SqlValue::String(name)) if *name == current)
+                    {
+                        return Err(SqlError::Unsupported(
+                            "pg_database_size requires access to the connected database's storage"
+                                .to_string(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(SqlError::undefined_function(
+                        "pg_database_size expects a database name or OID",
+                    ));
+                }
             }
             return Ok(Some(SqlValue::Int(
                 i64::try_from(directory_size_bytes(db.data_path())).unwrap_or(i64::MAX),
@@ -1500,6 +1527,187 @@ pub(crate) fn eval_db_catalog_function_value_with_engine(
     }
 }
 
+fn pg_relation_storage_size(
+    db: &BicDb,
+    function: &str,
+    args: &[SqlValue],
+    session_gucs: Option<&HashMap<String, String>>,
+) -> Result<SqlValue> {
+    let relation_size = function == "pg_relation_size";
+    if args.len() != 1 && !(relation_size && args.len() == 2) {
+        return Err(SqlError::undefined_function(if relation_size {
+            "pg_relation_size expects one or two arguments".to_string()
+        } else {
+            format!("{function} expects one argument")
+        }));
+    }
+    if args.iter().any(|value| matches!(value, SqlValue::Null)) {
+        return Ok(SqlValue::Null);
+    }
+    let oid = i64::from(oid_value(&resolve_oid_alias_value(
+        db,
+        "regclass",
+        args[0].clone(),
+    )?)?);
+    let unsupported = || {
+        SqlError::Unsupported(format!(
+            "{function} requires a relation with individually measured storage"
+        ))
+    };
+    let postgres_profile = session_gucs
+        .and_then(|gucs| gucs.get("bicdb.sql_profile"))
+        .is_none_or(|profile| profile == oracle::POSTGRES_PROFILE)
+        && !oracle::is_oracle_database(db)?;
+    let (relation, partitioned_index) = match catalog_relation_target_for_oid(db, oid)? {
+        Some(CatalogRelationTarget::Relation(relation)) => (relation, false),
+        Some(_) => return Err(unsupported()),
+        None => {
+            if virtual_catalog_name_for_oid(oid).is_some() {
+                return Err(unsupported());
+            }
+            let oids = BTreeSet::from([oid]);
+            let rows = pg_class_rows_filtered(db, None, None, Some(&oids))?;
+            let [row] = rows.as_slice() else {
+                return if rows.is_empty() {
+                    Ok(SqlValue::Null)
+                } else {
+                    Err(unsupported())
+                };
+            };
+            if !postgres_profile
+                || !matches!(row.get("relkind"), Some(SqlValue::String(kind)) if kind == "I")
+            {
+                return Err(unsupported());
+            }
+            let indexes = pg_index_rows_filtered(db, None, None, Some(&oids))?;
+            let [index] = indexes.as_slice() else {
+                return Err(unsupported());
+            };
+            let Some(SqlValue::Int(parent_oid)) = index.get("indrelid") else {
+                return Err(unsupported());
+            };
+            let Some(CatalogRelationTarget::Relation(parent)) =
+                catalog_relation_target_for_oid(db, *parent_oid)?
+            else {
+                return Err(unsupported());
+            };
+            (parent, true)
+        }
+    };
+    let role = session_gucs
+        .map(rls_check_user_from_gucs)
+        .unwrap_or_else(current_role_name);
+    // As with pg_class relation statistics, keep another tenant's storage
+    // footprint private when the current role cannot read that relation.
+    if !role_has_table_privilege(db, &role, &relation, "SELECT")? {
+        return Ok(SqlValue::Null);
+    }
+    if relation_size {
+        if let Some(fork) = args.get(1) {
+            match fork.to_cell().as_str() {
+                // The shared allocator and visibility state are not per-relation forks.
+                "fsm" | "vm" | "init" => return Ok(SqlValue::Int(0)),
+                "main" => {}
+                _ => {
+                    return Err(SqlError::coded(
+                        "22023",
+                        "invalid fork name",
+                        None,
+                        Some(r#"Valid fork names are "main", "fsm", "vm", and "init"."#.into()),
+                    ));
+                }
+            }
+        }
+    }
+    let ordinary_view = (relation_size || postgres_profile)
+        && load_view(db, &relation)?.is_some_and(|view| !view.materialized);
+    let partitioned_relation = postgres_profile
+        && load_schema_raw_shared(db, &relation)?
+            .is_some_and(|schema| schema.partitioning.is_some());
+    if partitioned_index || ordinary_view || partitioned_relation {
+        // These catalog objects have no SQL heap or index files of their own.
+        // In particular, the partition tree's storage belongs to its leaves.
+        return Ok(SqlValue::Int(0));
+    }
+    if !relation_size {
+        if function == "pg_table_size" {
+            // The embedded heap segment does not include its indexes. The
+            // attachment store still has to be absent before these are all
+            // of a table's bytes.
+            if !postgres_profile || is_internal_sql_collection(&relation) {
+                return Err(unsupported());
+            }
+        } else if !pg_relation_without_indexes(db, &relation, session_gucs)? {
+            return Err(unsupported());
+        }
+        if function == "pg_indexes_size" {
+            return Ok(SqlValue::Int(0));
+        }
+        if db.is_server_paged() {
+            return Err(unsupported());
+        }
+        // Attachments share a content-addressed store across collections.
+        // Directory absence proves there are no blob files to attribute.
+        match std::fs::symlink_metadata(db.data_path().join(bicdb_core::DEFAULT_LARGE_VALUES_DIR)) {
+            Ok(_) => return Err(unsupported()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(BicDbError::from(error).into()),
+        }
+    }
+    let bytes = db
+        .embedded_collection_size_bytes(&relation)?
+        .ok_or_else(unsupported)?;
+    Ok(SqlValue::Int(i64::try_from(bytes).map_err(|_| {
+        SqlError::numeric_value_out_of_range("relation size exceeds bigint")
+    })?))
+}
+
+fn pg_relation_without_indexes(
+    db: &BicDb,
+    relation: &str,
+    session_gucs: Option<&HashMap<String, String>>,
+) -> Result<bool> {
+    if session_gucs
+        .and_then(|gucs| gucs.get("bicdb.sql_profile"))
+        .is_some_and(|profile| profile != oracle::POSTGRES_PROFILE)
+        || oracle::is_oracle_database(db)?
+        || is_internal_sql_collection(relation)
+        || !db.has_collection(relation)
+    {
+        return Ok(false);
+    }
+    let Some(schema) = load_schema_raw_shared(db, relation)? else {
+        return Ok(false);
+    };
+    if crate::search_path::is_temp_schema(&schema.schema_name)
+        || schema.partitioning.is_some()
+        || schema.partition_of.is_some()
+        || schema.oracle_partitioning.is_some()
+        || !schema.indexes.is_empty()
+        || !primary_key_columns_for_schema(&schema).is_empty()
+        || schema.constraints.iter().any(|constraint| {
+            matches!(
+                constraint,
+                ConstraintSchema::Unique { .. }
+                    | ConstraintSchema::UniqueWithNullPolicy { .. }
+                    | ConstraintSchema::Exclusion { .. }
+            )
+        })
+    {
+        return Ok(false);
+    }
+    // Native indexes can exist without a SQL schema descriptor.
+    Ok(!index_definitions_shared(db)
+        .iter()
+        .any(|index| index.collection == relation)
+        && !db
+            .memory_indexes()
+            .iter()
+            .any(|index| index.collection == relation)
+        && !db.has_vector_index(relation)
+        && db.vector_index_size_bytes(relation)? == 0)
+}
+
 pub(crate) fn pg_snapshot_argument(value: &SqlValue, function: &str) -> Result<Option<PgSnapshot>> {
     if matches!(value, SqlValue::Null) {
         return Ok(None);
@@ -2407,14 +2615,21 @@ pub(crate) fn eval_catalog_function_value(name: &str, args: &[SqlValue]) -> Opti
         "pg_is_other_temp_schema" | "pg_catalog.pg_is_other_temp_schema" => {
             Some(SqlValue::Bool(false))
         }
-        // Projected by psql meta-commands over the catalog tables.
-        "pg_encoding_to_char" | "pg_catalog.pg_encoding_to_char" => {
-            Some(SqlValue::String(match args.first() {
-                Some(SqlValue::Int(0)) => "SQL_ASCII".to_string(),
-                _ => "UTF8".to_string(),
-            }))
-        }
-        "pg_char_to_encoding" | "pg_catalog.pg_char_to_encoding" => Some(SqlValue::Int(6)),
+        "pg_encoding_to_char" | "pg_catalog.pg_encoding_to_char" => match args {
+            [SqlValue::Null] => Some(SqlValue::Null),
+            [value] => sql_value_i64(value).map(|id| {
+                SqlValue::String(crate::pg_encoding::postgres_encoding_name(id).to_string())
+            }),
+            _ => None,
+        },
+        "pg_char_to_encoding" | "pg_catalog.pg_char_to_encoding" => match args {
+            [SqlValue::Null] => Some(SqlValue::Null),
+            [value] => {
+                let name = clip_postgres_name(value.to_cell());
+                Some(SqlValue::Int(crate::pg_encoding::postgres_encoding_id(&name)))
+            }
+            _ => None,
+        },
         "obj_description"
         | "pg_catalog.obj_description"
         | "shobj_description"
@@ -2423,23 +2638,6 @@ pub(crate) fn eval_catalog_function_value(name: &str, args: &[SqlValue]) -> Opti
         | "pg_catalog.col_description" => Some(SqlValue::Null),
         "pg_tablespace_location" | "pg_catalog.pg_tablespace_location" => {
             Some(SqlValue::String(String::new()))
-        }
-        "pg_size_pretty" | "pg_catalog.pg_size_pretty" => {
-            let bytes = match args.first() {
-                Some(SqlValue::Int(value)) => *value,
-                Some(SqlValue::Float(value)) => *value as i64,
-                _ => 0,
-            };
-            let scaled = bytes as f64;
-            Some(SqlValue::String(if scaled >= 1024.0 * 1024.0 * 1024.0 {
-                format!("{:.0} GB", scaled / (1024.0 * 1024.0 * 1024.0))
-            } else if scaled >= 1024.0 * 1024.0 {
-                format!("{:.0} MB", scaled / (1024.0 * 1024.0))
-            } else if scaled >= 1024.0 {
-                format!("{:.0} kB", scaled / 1024.0)
-            } else {
-                format!("{bytes} bytes")
-            }))
         }
         "num_nonnulls" | "pg_catalog.num_nonnulls" => Some(SqlValue::Int(
             args.iter()
@@ -2685,6 +2883,11 @@ pub(crate) fn eval_session_function_value(
                 ));
             };
             let key = setting.to_ascii_lowercase();
+            if crate::timeout_guc::is_timeout(&key) {
+                return Ok(Some(SqlValue::String(crate::timeout_guc::display_setting(
+                    session_gucs.get(&key).map(String::as_str),
+                ))));
+            }
             if let Some(value) = session_gucs.get(&key) {
                 return Ok(Some(SqlValue::String(value.clone())));
             }
@@ -3338,6 +3541,7 @@ pub(crate) fn default_session_guc(name: &str) -> Option<&'static str> {
         "escape_string_warning" => Some("on"),
         "extra_float_digits" => Some("1"),
         "default_text_search_config" => Some("pg_catalog.english"),
+        name if crate::timeout_guc::is_timeout(name) => Some("0"),
         _ => crate::session::planner_gucs::planner_guc_default(name),
     }
 }
@@ -3887,6 +4091,10 @@ pub(crate) fn eval_compatibility_function_value_with_db(
     if matches!(name, "pg_input_is_valid" | "pg_catalog.pg_input_is_valid") {
         return eval_pg_input_is_valid(Some(db), args).map(Some);
     }
+    if matches!(name, "pg_size_pretty" | "pg_catalog.pg_size_pretty") {
+        return crate::pg_float_text_functions::pg_size_pretty(Some(db), name, args, arg_types)
+            .map(Some);
+    }
     if matches!(name, "format" | "pg_catalog.format") {
         let mut rendered = args.to_vec();
         if let Some(types) = arg_types {
@@ -3967,6 +4175,64 @@ fn eval_substring_call(
     substr_value(args)
 }
 
+pub(crate) fn invalid_function_overload(
+    name: &str,
+    types: &[Option<String>],
+    ambiguous: bool,
+) -> SqlError {
+    let inputs = types
+        .iter()
+        .map(|ty| crate::common_type_display(ty.as_deref().unwrap_or("unknown")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (state, suffix, hint) = if ambiguous {
+        ("42725", "is not unique", "Could not choose a best candidate function. You might need to add explicit type casts.")
+    } else {
+        ("42883", "does not exist", "No function matches the given name and argument types. You might need to add explicit type casts.")
+    };
+    SqlError::coded(
+        state,
+        format!("function {name}({inputs}) {suffix}"),
+        None,
+        Some(hint.into()),
+    )
+}
+
+fn eval_encoded_length(
+    name: &str,
+    bytes: &SqlValue,
+    encoding: &SqlValue,
+    arg_types: Option<&[Option<String>]>,
+) -> Result<SqlValue> {
+    let source_type = scalar_argument_type(arg_types, 0).unwrap_or("unknown");
+    let encoding_type = scalar_argument_type(arg_types, 1).unwrap_or("unknown");
+    let accepts = |source, target| {
+        source == "unknown" || pg_cast_allows(source, target, PgCastContext::Implicit)
+    };
+    // Resolve the signature before checking NULLs, as PostgreSQL does.
+    if !accepts(source_type, "bytea") || !accepts(encoding_type, "name") {
+        let types = [
+            Some(source_type.to_string()),
+            Some(encoding_type.to_string()),
+        ];
+        return Err(invalid_function_overload(name, &types, false));
+    }
+    if matches!(bytes, SqlValue::Null) || matches!(encoding, SqlValue::Null) {
+        return Ok(SqlValue::Null);
+    }
+    let bytes = bytea_argument(bytes)?.expect("NULL bytea handled above");
+    let encoding = encoding.to_cell();
+    let encoding = if encoding_type == "bpchar" {
+        encoding.trim_end_matches(' ')
+    } else {
+        &encoding
+    };
+    // PostgreSQL's name input clips the encoding argument at 63 bytes.
+    let encoding = &encoding[..encoding.floor_char_boundary(63)];
+    let length = crate::pg_encoding::postgres_encoded_length(&bytes, encoding)?;
+    Ok(SqlValue::Int(length as i64))
+}
+
 pub(crate) fn eval_compatibility_function_value(
     name: &str,
     args: &[SqlValue],
@@ -3995,24 +4261,33 @@ pub(crate) fn eval_compatibility_function_value(
                     .join(&separator.to_cell()),
             )));
         }
+        "pg_size_pretty" | "pg_catalog.pg_size_pretty" => {
+            return crate::pg_float_text_functions::pg_size_pretty(None, name, args, arg_types)
+                .map(Some);
+        }
         _ => {}
     }
     // The session and bound evaluators also call this shared dispatcher.
     // Resolve typed length overloads before entering the string fallback.
-    if matches!(name, "length" | "pg_catalog.length")
-        && args.len() == 1
-        && !oracle::simple_case::enabled()
-    {
-        if let Some(arg_types) = arg_types {
-            match arg_types {
-                [Some(pg_type)] if pg_type == "tsvector" => {
-                    return eval_fts_function_value(name, args, Some(arg_types));
-                }
-                [Some(pg_type)] if matches!(pg_type.as_str(), "lseg" | "path") => {
-                    return eval_geometric_function_value(name, args, arg_types);
-                }
-                _ => {}
+    if matches!(name, "length" | "pg_catalog.length") && !oracle::simple_case::enabled() {
+        match args {
+            [bytes, encoding] => {
+                return eval_encoded_length(name, bytes, encoding, arg_types).map(Some)
             }
+            [_] => {
+                if let Some(arg_types) = arg_types {
+                    match arg_types {
+                        [Some(pg_type)] if pg_type == "tsvector" => {
+                            return eval_fts_function_value(name, args, Some(arg_types));
+                        }
+                        [Some(pg_type)] if matches!(pg_type.as_str(), "lseg" | "path") => {
+                            return eval_geometric_function_value(name, args, arg_types);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
     }
     if arg_types.is_some_and(|arg_types| geometric_function_pg_type(name, arg_types).is_some()) {

@@ -1645,7 +1645,10 @@ fn pg_relation_storage_size(
         if function == "pg_indexes_size" {
             return Ok(SqlValue::Int(0));
         }
-        if db.is_server_paged() {
+        if db.is_server_paged()
+            && (function == "pg_table_size"
+                || db.paged_collection_has_concurrent_index_reservation(&relation))
+        {
             return Err(unsupported());
         }
         // Attachments share a content-addressed store across collections.
@@ -1655,6 +1658,17 @@ fn pg_relation_storage_size(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(BicDbError::from(error).into()),
         }
+    }
+    if db.is_server_paged() {
+        if postgres_profile
+            && !is_internal_sql_collection(&relation)
+            && db.paged_collection_has_no_row_heads(&relation)?
+        {
+            // The relation owns no row storage. The shared page allocator and
+            // its WAL are not physical forks of the relation.
+            return Ok(SqlValue::Int(0));
+        }
+        return Err(unsupported());
     }
     let bytes = db
         .embedded_collection_size_bytes(&relation)?

@@ -1608,6 +1608,20 @@ impl BicDb {
         Some(PagedApplyCtx { xid, post, pre })
     }
 
+    /// Prove that a ServerPaged collection's resolved storage prefix has
+    /// no row heads. Shared allocator pages and WAL have no per-collection
+    /// owner. This does not measure a nonempty prefix or count its live rows.
+    pub fn paged_collection_has_no_row_heads(&self, collection: &str) -> Result<bool> {
+        self.check_recovery_state()?;
+        let Some(paged) = self.paged_records.as_ref() else {
+            return Ok(false);
+        };
+        if !self.collections.contains_key(collection) || paged.raw_row_capability_issued() {
+            return Ok(false);
+        }
+        Ok(!paged.collection_has_row_heads(collection)?)
+    }
+
     /// Physical length of the collection's embedded append segment. Paged
     /// stores share their heap across collections and have no such segment.
     pub fn embedded_collection_size_bytes(&self, collection: &str) -> Result<Option<u64>> {

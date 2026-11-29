@@ -1508,41 +1508,59 @@ pub(crate) enum InsertTargetPart {
     Index(sqlparser::ast::Expr),
 }
 
-/// Decode a target spelling using identifier tokens, including a dot or
-/// bracket inside a quoted name.
-pub(crate) fn parse_insert_target(
-    name: &str,
-) -> crate::Result<Option<(String, Vec<InsertTargetPart>)>> {
+fn invalid_insert_target() -> crate::SqlError {
+    crate::SqlError::InvalidSql("invalid INSERT indirection target".into())
+}
+
+fn insert_target_ident(sql: &str, token: &Token) -> crate::Result<String> {
+    let name = text(sql, token);
+    match token.kind {
+        Kind::Word => Ok(name.to_ascii_lowercase()),
+        Kind::QuotedIdent => Ok(name[1..name.len() - 1].replace("\"\"", "\"")),
+        _ => Err(invalid_insert_target()),
+    }
+}
+
+/// Keep the original suffix when an automatically updatable view remaps the base
+/// column to a differently named column. Quoted identifiers may contain dots
+/// and brackets that belong to the base name itself.
+pub(crate) fn split_insert_target(name: &str) -> crate::Result<Option<(String, &str)>> {
     let Some(target) = name.strip_prefix(INSERT_TARGET_PREFIX) else {
         return Ok(None);
     };
-    let invalid = || crate::SqlError::InvalidSql("invalid INSERT indirection target".into());
+    let tokens = tokenize(target).ok_or_else(invalid_insert_target)?;
+    let base = tokens
+        .iter()
+        .find(|token| token.kind != Kind::Space)
+        .ok_or_else(invalid_insert_target)?;
+    Ok(Some((
+        insert_target_ident(target, base)?,
+        &target[base.end..],
+    )))
+}
+
+/// Decode the path of an INSERT target after resolving the base identifier.
+pub(crate) fn parse_insert_target(
+    name: &str,
+) -> crate::Result<Option<(String, Vec<InsertTargetPart>)>> {
+    let Some((base, target)) = split_insert_target(name)? else {
+        return Ok(None);
+    };
+    let invalid = invalid_insert_target;
     let tokens = tokenize(target).ok_or_else(invalid)?;
     let order = significant(&tokens);
-    let quoted_name = |token: &Token| -> crate::Result<String> {
-        let name = text(target, token);
-        match token.kind {
-            Kind::Word => Ok(name.to_ascii_lowercase()),
-            Kind::QuotedIdent => Ok(name[1..name.len() - 1].replace("\"\"", "\"")),
-            _ => Err(invalid()),
-        }
-    };
-    let base = quoted_name(&tokens[*order.first().ok_or_else(invalid)?])?;
     let mut parts = Vec::new();
-    let mut i = 1;
+    let mut i = 0;
     while i < order.len() {
         match text(target, &tokens[order[i]]) {
             "." => {
                 let field = tokens[*order.get(i + 1).ok_or_else(invalid)?];
-                parts.push(InsertTargetPart::Field(quoted_name(&field)?));
+                parts.push(InsertTargetPart::Field(insert_target_ident(
+                    target, &field,
+                )?));
                 i += 2;
             }
             "[" => {
-                if matches!(parts.last(), Some(InsertTargetPart::Index(_))) {
-                    return Err(crate::SqlError::Unsupported(
-                        "multidimensional INSERT subscripts are unsupported".into(),
-                    ));
-                }
                 let start = tokens[order[i]].end;
                 let mut depth = 1;
                 i += 1;

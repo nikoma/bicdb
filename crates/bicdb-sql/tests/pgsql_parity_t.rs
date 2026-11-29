@@ -1843,3 +1843,118 @@ fn insert_indirection_validates_root_and_nested_domains_at_their_boundaries() {
         assert_eq!(sqlstate(&mut session, sql), "23514", "{sql}");
     }
 }
+
+#[test]
+fn insert_indirection_keeps_jsonb_string_key_assignments() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = open(root.path());
+    let mut session = SqlSession::new(&mut db);
+    exec(
+        &mut session,
+        r#"CREATE TABLE target_docs (id int, body jsonb);
+           INSERT INTO target_docs (id, body['title'], body['settings']['enabled'])
+           VALUES (1, '"draft"'::jsonb, 'true'::jsonb);
+           INSERT INTO target_docs (id, body['title'], body['settings']['enabled'])
+           SELECT 2, '"posted"'::jsonb, 'false'::jsonb;"#,
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT id, body->>'title', body #>> '{settings,enabled}' FROM target_docs ORDER BY id"
+        ),
+        ["1|draft|true", "2|posted|false"],
+    );
+    assert_eq!(
+        sqlstate(
+            &mut session,
+            "INSERT INTO target_docs (body['items'], body['items']['1048576']) \
+             VALUES ('[]'::jsonb, '1'::jsonb)"
+        ),
+        "54000"
+    );
+}
+
+#[test]
+fn insert_indirection_respects_writable_view_projection_and_checks() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = open(root.path());
+    let mut session = SqlSession::new(&mut db);
+    exec(
+        &mut session,
+        r#"CREATE TABLE base_targets (id int, "base.items" int[]);
+           CREATE VIEW filtered_targets AS
+               SELECT id, "base.items" AS "view.items", "base.items"[1] AS derived
+               FROM base_targets WHERE "base.items"[1] > 0 WITH LOCAL CHECK OPTION;
+           CREATE VIEW outer_targets AS
+               SELECT id, "view.items" AS items, derived FROM filtered_targets;
+           CREATE ROLE target_writer;
+           CREATE ROLE target_no_writer;
+           GRANT INSERT, SELECT ON outer_targets TO target_writer;
+           SET ROLE target_writer;
+           INSERT INTO outer_targets (id, items[1], items[3]) VALUES (1, 4, 8);"#,
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "INSERT INTO outer_targets (id, items[1]) SELECT 2, 5 RETURNING id, items[1]"
+        ),
+        ["2|5"]
+    );
+    assert_eq!(
+        sqlstate(
+            &mut session,
+            "INSERT INTO outer_targets (id, items[1]) VALUES (3, -1)"
+        ),
+        "44000"
+    );
+    assert_eq!(
+        sqlstate(
+            &mut session,
+            "INSERT INTO outer_targets (derived[1]) VALUES (8)"
+        ),
+        "0A000"
+    );
+    exec(&mut session, "RESET ROLE; SET ROLE target_no_writer");
+    assert_eq!(
+        sqlstate(
+            &mut session,
+            "INSERT INTO outer_targets (id, items[1]) VALUES (4, 9)"
+        ),
+        "42501"
+    );
+    exec(
+        &mut session,
+        "RESET ROLE;
+         CREATE RULE swallow_insert AS ON INSERT TO base_targets DO INSTEAD NOTHING;",
+    );
+    assert_eq!(
+        sqlstate(
+            &mut session,
+            "INSERT INTO outer_targets (id, items[1]) VALUES (5, 9)"
+        ),
+        "0A000"
+    );
+    assert_eq!(
+        sqlstate(
+            &mut session,
+            r#"INSERT INTO base_targets (id, "base.items"[1]) VALUES (6, 9)"#
+        ),
+        "0A000"
+    );
+    assert_eq!(
+        sqlstate(
+            &mut session,
+            r#"WITH src(id, n) AS (VALUES (7, 9))
+               INSERT INTO base_targets (id, "base.items"[1]) SELECT * FROM src"#
+        ),
+        "0A000"
+    );
+    exec(&mut session, "INSERT INTO base_targets (id) VALUES (8)");
+    assert_eq!(
+        rows(
+            &mut session,
+            r#"SELECT id, "base.items"::text FROM base_targets ORDER BY id"#,
+        ),
+        ["1|{4,NULL,8}", "2|{5}"],
+    );
+}

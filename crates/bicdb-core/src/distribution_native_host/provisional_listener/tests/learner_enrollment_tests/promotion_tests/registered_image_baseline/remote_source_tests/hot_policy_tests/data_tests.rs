@@ -266,7 +266,7 @@ pub(super) fn exercise(
         acknowledged,
         output,
         &mut |control| {
-            let process = crate::CancellationToken::new();
+            let process = crate::CancellationToken::uncancelable();
             control.retain_data_process(&process).unwrap();
             let before_owner = control.test_registered_first_policy_evidence().unwrap();
             let mut phase_ledger = Vec::new();

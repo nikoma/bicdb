@@ -1601,6 +1601,28 @@ impl BicDb {
         Some(PagedApplyCtx { xid, post, pre })
     }
 
+    /// Physical length of the collection's embedded append segment. Paged
+    /// stores share their heap across collections and have no such segment.
+    pub fn embedded_collection_size_bytes(&self, collection: &str) -> Result<Option<u64>> {
+        self.check_recovery_state()?;
+        let Some(state) = self.collections.get(collection) else {
+            return Ok(None);
+        };
+        if self.paged_records.is_some() {
+            return Ok(None);
+        }
+        match fs::metadata(self.segment_path(collection)) {
+            Ok(metadata) => Ok(Some(metadata.len())),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && state.read().record_count() == 0 =>
+            {
+                Ok(Some(0))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn stats(&self) -> Result<DbStats> {
         self.check_recovery_state()?;
         let mut collections = self

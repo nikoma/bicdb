@@ -1,4 +1,6 @@
-use crate::{pg_numeric_from_sql_value, PgNumeric, Result, SqlError, SqlValue};
+use crate::{
+    invalid_function_overload, pg_numeric_from_sql_value, PgNumeric, Result, SqlError, SqlValue,
+};
 use num_bigint::{BigInt, BigUint, Sign};
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
@@ -134,25 +136,6 @@ pub(crate) fn range_pg_type(types: &[Option<String>]) -> Option<&'static str> {
         .find(|candidate| types.contains(&Some(candidate)))
 }
 
-fn invalid_overload(name: &str, types: &[Option<String>], ambiguous: bool) -> SqlError {
-    let inputs = types
-        .iter()
-        .map(|ty| crate::common_type_display(ty.as_deref().unwrap_or("unknown")))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let (state, suffix, hint) = if ambiguous {
-        ("42725", "is not unique", "Could not choose a best candidate function. You might need to add explicit type casts.")
-    } else {
-        ("42883", "does not exist", "No function matches the given name and argument types. You might need to add explicit type casts.")
-    };
-    SqlError::coded(
-        state,
-        format!("function {name}({inputs}) {suffix}"),
-        None,
-        Some(hint.into()),
-    )
-}
-
 fn invalid_bounds() -> SqlError {
     SqlError::invalid_parameter_value("lower bound must be less than or equal to upper bound")
 }
@@ -277,7 +260,7 @@ pub(crate) fn evaluate(
                 let ambiguous = types
                     .iter()
                     .all(|ty| matches!(ty.as_deref(), None | Some("unknown" | "int2")));
-                invalid_overload(name, types, ambiguous)
+                invalid_function_overload(name, types, ambiguous)
             })?;
             if null {
                 SqlValue::Null
@@ -327,7 +310,7 @@ pub(crate) fn evaluate(
                 SqlValue::String(String::new())
             }
         }
-        _ => return Err(invalid_overload(name, types, false)),
+        _ => return Err(invalid_function_overload(name, types, false)),
     };
     Ok(Some(value))
 }
@@ -346,7 +329,7 @@ fn validate_float_types(name: &str, types: &[Option<String>]) -> Result<()> {
     }) {
         Ok(())
     } else {
-        Err(invalid_overload(name, types, false))
+        Err(invalid_function_overload(name, types, false))
     }
 }
 

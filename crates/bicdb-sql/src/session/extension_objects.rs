@@ -6,6 +6,102 @@ use crate::pg_operators::{
 };
 
 impl<'db> SqlSession<'db> {
+    pub(super) fn create_citext_extension(
+        &mut self,
+        mut extension: ExtensionSchema,
+        if_not_exists: bool,
+    ) -> Result<SqlResult> {
+        if load_extension(self.db_ref(), crate::citext::NAME)?.is_some() {
+            return Err(SqlError::Unsupported(
+                "an executable extension already uses the name citext".into(),
+            ));
+        }
+        let previous = load_extension_schema(self.db_ref(), crate::citext::NAME)?;
+        if let Some(existing) = &previous {
+            if !if_not_exists {
+                return Err(SqlError::data_exception_public(
+                    "42710",
+                    r#"extension "citext" already exists"#,
+                    None,
+                ));
+            }
+            if existing.citext_type.is_some() {
+                crate::statement_context::report_notice(
+                    None,
+                    "42710",
+                    r#"extension "citext" already exists, skipping"#,
+                );
+                return Ok(SqlResult::command("CREATE EXTENSION"));
+            }
+            // Older BicDB releases could persist an inert installed marker.
+            // Use its namespace and version, never an unrelated type there.
+            extension = existing.clone();
+        }
+        self.require_database_create_privilege()?;
+        if extension.schema.is_empty() {
+            return Err(SqlError::data_exception_public(
+                "3F000",
+                "no schema has been selected to create in",
+                None,
+            ));
+        }
+        if load_namespace(self.db_ref(), &extension.schema)?.is_none() {
+            return Err(SqlError::data_exception_public(
+                "3F000",
+                format!(r#"schema "{}" does not exist"#, extension.schema),
+                None,
+            ));
+        }
+        self.require_schema_create_privilege(&extension.schema)?;
+        if extension
+            .version
+            .as_deref()
+            .is_some_and(|version| version != crate::citext::VERSION)
+        {
+            return Err(SqlError::Unsupported(format!(
+                "only citext extension version {} is supported",
+                crate::citext::VERSION
+            )));
+        }
+        for name in [crate::citext::NAME, "_citext"] {
+            if load_user_type(self.db_ref(), &extension.schema, name)?.is_some()
+                || relation_row_schema_by_type_name(self.db_ref(), &extension.schema, name)?
+                    .is_some()
+            {
+                return Err(SqlError::data_exception_public(
+                    "42710",
+                    format!(r#"type "{name}" already exists"#),
+                    None,
+                ));
+            }
+        }
+
+        let oids = allocate_user_type_oids(self.db_mut()?, 2)?;
+        extension.version = Some(crate::citext::VERSION.into());
+        extension.citext_type = Some(crate::citext::member(
+            extension.schema.clone(),
+            current_user_from_gucs(&self.session_gucs),
+            oids[0],
+            oids[1],
+        ));
+        // The extension and its owned type become visible with one catalog
+        // record. An allocation or write failure cannot publish a bare type.
+        ensure_extension_collection(self.db_mut()?)?;
+        self.db_mut()?.insert(
+            EXTENSION_COLLECTION,
+            Record::new(crate::citext::NAME).with_metadata(serde_json::to_value(extension)?),
+        )?;
+        if self.tx.is_some() {
+            self.ddl_undo.push(match previous {
+                Some(extension) => DdlUndo::RestoreLegacyExtension { extension },
+                None => DdlUndo::DeleteLegacyExtension {
+                    name: crate::citext::NAME.into(),
+                },
+            });
+        }
+        Ok(SqlResult::command("CREATE EXTENSION"))
+    }
+
     /// Creates the objects of a newly created extension.
     pub(crate) fn install_extension_objects(&mut self, name: &str, schema: &str) -> Result<()> {
         if name.eq_ignore_ascii_case("hstore") {

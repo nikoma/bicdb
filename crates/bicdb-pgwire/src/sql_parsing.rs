@@ -293,30 +293,8 @@ pub(crate) fn nested_begin_modes(normalized: &str) -> Option<&str> {
 pub(crate) fn session_statement_timeout(
     gucs: &std::collections::HashMap<String, String>,
 ) -> Option<Duration> {
-    parse_timeout_setting(gucs.get("statement_timeout")?)
-}
-
-pub(crate) fn parse_timeout_setting(value: &str) -> Option<Duration> {
-    let value = value.trim().trim_matches('\'').trim();
-    let split = value
-        .find(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
-        .unwrap_or(value.len());
-    let (number, unit) = value.split_at(split);
-    let number = number.parse::<f64>().ok()?;
-    let millis_per_unit = match unit.trim().to_ascii_lowercase().as_str() {
-        "" | "ms" => 1.0,
-        "us" => 0.001,
-        "s" => 1_000.0,
-        "min" => 60_000.0,
-        "h" => 3_600_000.0,
-        "d" => 86_400_000.0,
-        _ => return None,
-    };
-    let millis = number * millis_per_unit;
-    if !millis.is_finite() || millis <= 0.0 {
-        return None;
-    }
-    Some(Duration::from_secs_f64(millis / 1_000.0))
+    let millis = bicdb_sql::postgres_timeout_milliseconds(gucs.get("statement_timeout")?)?;
+    (millis != 0).then(|| Duration::from_millis(u64::from(millis)))
 }
 
 pub(crate) fn parse_pg_sleep(sql: &str) -> Option<Duration> {
@@ -346,12 +324,13 @@ pub(crate) fn drain_deferred_trigger_hooks(
     state: &mut ConnectionState,
     cancellation: &CancellationToken,
     tx: Transaction,
+    notifications: &mut Vec<(String, String)>,
 ) -> Result<Transaction> {
     if !tx.has_deferred_hooks() {
         return Ok(tx);
     }
     let catalog_cache = std::mem::take(&mut state.catalog_cache);
-    let (result, pending, catalog_cache) = {
+    let (result, pending, catalog_cache, emitted) = {
         let db = server.read_db_for_transaction_progress()?;
         let mut session =
             with_connection_guc_state(sql_session_shared_for_server(server, &db), server, state)
@@ -360,13 +339,15 @@ pub(crate) fn drain_deferred_trigger_hooks(
                 .with_pending_transaction(tx);
         let result = session.fire_deferred_row_triggers_reporting();
         let pending = session.take_pending_transaction();
+        let emitted = session.take_pending_notifications();
         let catalog_cache = session.into_catalog_cache();
-        (result, pending, catalog_cache)
+        (result, pending, catalog_cache, emitted)
     };
     state.catalog_cache = catalog_cache;
     match (result, pending) {
         (Ok(mut notices), Some(tx)) => {
             state.pending_notices.append(&mut notices);
+            notifications.extend(emitted);
             Ok(tx)
         }
         (Ok(_), None) => Err(PgWireError::Server(
@@ -402,6 +383,7 @@ pub(crate) fn apply_temp_on_commit_hooks(
     state: &mut ConnectionState,
     cancellation: &CancellationToken,
     tx: Transaction,
+    notifications: &mut Vec<(String, String)>,
 ) -> Result<Transaction> {
     let temp =
         bicdb_sql::temp_schema_for_backend(i32::try_from(state.connection_id).unwrap_or(i32::MAX));
@@ -410,7 +392,7 @@ pub(crate) fn apply_temp_on_commit_hooks(
     }
     let catalog_cache = std::mem::take(&mut state.catalog_cache);
     let ddl_undo = std::mem::take(&mut state.tx_ddl_undo);
-    let (result, pending, ddl_undo, catalog_cache) = {
+    let (result, pending, ddl_undo, catalog_cache, emitted) = {
         let admission = server.try_admit_write()?;
         let mut db = server.write_db_with_admission(&admission)?;
         let mut session =
@@ -423,13 +405,17 @@ pub(crate) fn apply_temp_on_commit_hooks(
         let result = session.run_temp_on_commit_actions();
         let pending = session.take_pending_transaction();
         let ddl_undo = session.take_ddl_undo_log();
+        let emitted = session.take_pending_notifications();
         let catalog_cache = session.into_catalog_cache();
-        (result, pending, ddl_undo, catalog_cache)
+        (result, pending, ddl_undo, catalog_cache, emitted)
     };
     state.catalog_cache = catalog_cache;
     state.tx_ddl_undo = ddl_undo;
     match (result, pending) {
-        (Ok(()), Some(tx)) => Ok(tx),
+        (Ok(()), Some(tx)) => {
+            notifications.extend(emitted);
+            Ok(tx)
+        }
         (Ok(()), None) => Err(PgWireError::Server(
             "temporary table commit actions lost the open transaction".to_string(),
         )),
@@ -466,9 +452,17 @@ pub(crate) fn commit_buffered_transaction(
         // Deferred constraint triggers fire first, with the transaction still
         // open; a failure here fails the COMMIT and ends the transaction
         // block, exactly as a failed statement-time check would.
-        let mut tx = match drain_deferred_trigger_hooks(server, state, cancellation, tx)
-            .and_then(|tx| apply_temp_on_commit_hooks(server, state, cancellation, tx))
-        {
+        let mut commit_notifications = Vec::new();
+        let mut tx = match drain_deferred_trigger_hooks(
+            server,
+            state,
+            cancellation,
+            tx,
+            &mut commit_notifications,
+        )
+        .and_then(|tx| {
+            apply_temp_on_commit_hooks(server, state, cancellation, tx, &mut commit_notifications)
+        }) {
             Ok(tx) => tx,
             Err(error) => {
                 let _ = rollback_transaction_ddl_to_len(server, state, 0, Some(cancellation));
@@ -505,8 +499,8 @@ pub(crate) fn commit_buffered_transaction(
                 server.record_write_execution(duration_nanos_u64(started.elapsed()));
                 state.committed_shared_role_ddl = std::mem::take(&mut state.tx_shared_role_ddl);
                 if durability.is_ok() {
-                    let notifications = std::mem::take(&mut state.tx_notifications);
-                    crate::deliver_notifications(server, state.connection_id, notifications);
+                    state.tx_notifications.extend(commit_notifications);
+                    publish_committed_notifications(server, state);
                 }
                 let committed_ddl = !state.tx_ddl_undo.is_empty();
                 let committed_catalog_scopes = std::mem::take(&mut state.tx_ddl_undo);
@@ -605,6 +599,12 @@ pub(crate) fn commit_buffered_transaction(
         }
     }
     let result = session.execute("COMMIT");
+    if result.is_ok() {
+        state
+            .tx_notifications
+            .extend(session.take_pending_notifications());
+        publish_committed_notifications(server, state);
+    }
     capture_connection_guc_state(state, &session);
     state.catalog_cache = session.into_catalog_cache();
     server.record_write_execution(duration_nanos_u64(started.elapsed()));
@@ -656,8 +656,8 @@ pub(crate) fn clear_open_transaction_state(server: &PgWireServer, state: &mut Co
     state.tx_ddl_undo = SqlSessionDdlUndoLog::default();
     state.tx_collection_generations.clear();
     state.tx_write_tables.clear();
-    state.tx_notifications.clear();
-    state.tx_listen_changed = false;
+    state.tx_notifications = Vec::new();
+    state.tx_subscription_changes = Vec::new();
     state.savepoints.clear();
 }
 
@@ -1381,6 +1381,8 @@ pub(crate) fn should_buffer_in_transaction(normalized: &str) -> bool {
         || normalized.starts_with("create ")
         || normalized.starts_with("drop ")
         || normalized.starts_with("alter ")
+        || normalized.starts_with("reindex ")
+        || normalized.starts_with("reindex(")
 }
 
 pub(crate) fn buffer_transaction_sql(
@@ -1560,6 +1562,8 @@ pub(crate) fn execute_savepoint_command(
                 ddl_undo_len: state.tx_ddl_undo.len(),
                 fresh_relations_len: state.tx_ddl_undo.fresh_relation_count(),
                 shared_role_ddl_len: state.tx_shared_role_ddl.len(),
+                notifications_len: state.tx_notifications.len(),
+                subscription_changes_len: state.tx_subscription_changes.len(),
                 large_objects: state.catalog_cache.large_object_savepoint()?,
                 session_state: state.session_state.clone(),
             });
@@ -1608,6 +1612,12 @@ pub(crate) fn execute_savepoint_command(
                 .tx_ddl_undo
                 .truncate_fresh_relations(fresh_relations_len);
             state.tx_shared_role_ddl.truncate(shared_role_ddl_len);
+            state
+                .tx_notifications
+                .truncate(state.savepoints[position].notifications_len);
+            state
+                .tx_subscription_changes
+                .truncate(state.savepoints[position].subscription_changes_len);
             state.session_state.restore_savepoint(&session_state);
             state.tx_write_tables = write_tables_for_buffered_statements(&state.tx_statements);
             state.savepoints.truncate(position + 1);
@@ -2522,33 +2532,11 @@ pub(crate) fn finish_transactional_copy_in(
         where_clause: copy.spec.where_clause.clone(),
     };
     let skipped = std::cell::Cell::new(copy.skipped_rows);
-    let mut copied_rows = 0;
-    copied_rows += replay_spilled_copy_rows(
-        copy,
-        COPY_IN_TRANSACTION_BATCH_ROWS,
-        |rows, lines, marks| {
-            append_copy_insert_statements(
-                server,
-                state,
-                relation,
-                columns,
-                rows,
-                Some(CopyRowsContext {
-                    lines,
-                    marks,
-                    rules: &rules,
-                    skipped: &skipped,
-                }),
-                cancellation,
-            )
-        },
-        cancellation,
-    )?;
-    if !copy.rows.is_empty() {
-        let rows = std::mem::take(&mut copy.rows);
-        let lines = std::mem::take(&mut copy.row_lines);
-        let marks = std::mem::take(&mut copy.row_marks);
-        copied_rows += append_copy_insert_statements(
+    // Keep earlier replay batches private until the whole COPY succeeds.
+    let mut notifications = Vec::new();
+    let mut notification_memory = 0_usize;
+    let mut insert_batch = |rows, lines: Vec<u64>, marks: Vec<Vec<usize>>| {
+        let (count, emitted) = append_copy_insert_statements(
             server,
             state,
             relation,
@@ -2562,11 +2550,40 @@ pub(crate) fn finish_transactional_copy_in(
             }),
             cancellation,
         )?;
+        if !emitted.is_empty() {
+            notification_memory =
+                notification_memory.saturating_add(notification_memory_estimate(&emitted));
+            // COPY may replay many spilled batches. Count each event once
+            // and abort this COPY before an unbounded journal can accumulate.
+            enforce_connection_memory_estimate(
+                state
+                    .memory_estimate()
+                    .saturating_sub(state.active_request_bytes)
+                    .saturating_add(notification_memory),
+                &server.config,
+            )?;
+            notifications.extend(emitted);
+        }
+        Ok(count)
+    };
+    let mut copied_rows = replay_spilled_copy_rows(
+        copy,
+        COPY_IN_TRANSACTION_BATCH_ROWS,
+        &mut insert_batch,
+        cancellation,
+    )?;
+    if !copy.rows.is_empty() {
+        copied_rows += insert_batch(
+            std::mem::take(&mut copy.rows),
+            std::mem::take(&mut copy.row_lines),
+            std::mem::take(&mut copy.row_marks),
+        )?;
     }
     copy.skipped_rows = skipped.get();
     if let Some(error) = copy.deferred_error.take() {
         return Err(error);
     }
+    state.tx_notifications.extend(notifications);
     Ok(copied_rows)
 }
 
@@ -2629,7 +2646,7 @@ pub(crate) fn append_copy_insert_statements(
     rows: Vec<Vec<Option<String>>>,
     context: Option<CopyRowsContext<'_>>,
     cancellation: &CancellationToken,
-) -> Result<usize> {
+) -> Result<(usize, Vec<(String, String)>)> {
     for (idx, row) in rows.iter().enumerate() {
         if idx % 1024 == 0 {
             cancellation
@@ -2695,12 +2712,13 @@ pub(crate) fn append_copy_insert_statements(
     capture_connection_guc_state(state, &session);
     state.tx = session.take_pending_transaction();
     state.tx_ddl_undo = session.take_ddl_undo_log();
+    let emitted = session.take_pending_notifications();
     state.catalog_cache = session.into_catalog_cache();
     server.record_write_execution(duration_nanos_u64(started.elapsed()));
     state
         .pending_notices
         .append(&mut result.map_err(PgWireError::from)?);
-    Ok(count)
+    Ok((count, emitted))
 }
 
 fn copy_in_line(copy: &mut CopyInState, line: &str, terminated: bool) -> Result<()> {
@@ -3193,6 +3211,8 @@ pub(crate) fn prepared_catalog_result_oids(
     db: &BicDb,
     sql: &str,
     parameter_oids: &[i32],
+    session_state: &SqlSessionGucState,
+    temp_schema: Option<&str>,
 ) -> Option<Vec<i32>> {
     let null_params = parameter_oids
         .iter()
@@ -3210,9 +3230,13 @@ pub(crate) fn prepared_catalog_result_oids(
         };
         describe_dml_as_select(statement)
     });
-    let columns =
-        infer_query_result_columns_for_describe(db, projection.as_deref().unwrap_or(&sql))
-            .ok()??;
+    let columns = infer_query_result_columns_for_describe_with_session(
+        db,
+        projection.as_deref().unwrap_or(&sql),
+        session_state.session_gucs(),
+        temp_schema,
+    )
+    .ok()??;
     Some(
         columns
             .iter()
@@ -3349,7 +3373,13 @@ fn parse_message_inner(
         PreparedStatementCatalogEntry::new(
             source_sql,
             param_type_oids.clone(),
-            prepared_catalog_result_oids(db, &sql, &param_type_oids),
+            prepared_catalog_result_oids(
+                db,
+                &sql,
+                &param_type_oids,
+                session_state,
+                Some(temp_schema),
+            ),
             false,
         )
     });
@@ -3412,7 +3442,7 @@ pub(crate) fn bind_message(
             params.push(if postgres_xml {
                 "CAST(NULL AS xml)".into()
             } else {
-                temporal_parameter_literal(oid, "NULL".to_string())
+                typed_parameter_literal(oid, "NULL".to_string())
             });
             continue;
         }
@@ -3489,6 +3519,8 @@ pub(crate) fn describe_message(
 ) -> Result<()> {
     let _prepared_catalog = PreparedStatementCatalogScope::enter(&state.prepared_catalog);
     let mut catalog_owner = connection_catalog_read_access(server, state)?;
+    let temp_schema =
+        bicdb_sql::temp_schema_for_backend(i32::try_from(state.connection_id).unwrap_or(i32::MAX));
     let mut idx = 0;
     let target = *payload
         .get(idx)
@@ -3537,12 +3569,13 @@ pub(crate) fn describe_message(
                     Some(&mut state.catalog_cache),
                 )?;
             } else if is_describable_query(&statement.sql) && !statement.sql.contains('$') {
-                let result = execute_server_sql_for_describe_with_session(
+                let result = execute_server_sql_for_describe_with_temp(
                     server,
                     &statement.sql,
                     &state.session_state,
                     state.security_context.as_ref(),
                     &mut state.catalog_cache,
+                    Some(&temp_schema),
                 )?;
                 describe_result(
                     stream,
@@ -3566,12 +3599,13 @@ pub(crate) fn describe_message(
                 // describe the read-only equivalent; the DML never runs here.
                 let null_params = vec!["NULL".to_string(); statement.param_type_oids.len()];
                 let describe_sql = substitute_parameters(&describe_sql, &null_params)?;
-                let result = execute_server_sql_for_describe_with_session(
+                let result = execute_server_sql_for_describe_with_temp(
                     server,
                     &describe_sql,
                     &state.session_state,
                     state.security_context.as_ref(),
                     &mut state.catalog_cache,
+                    Some(&temp_schema),
                 )?;
                 describe_result(
                     stream,
@@ -3584,12 +3618,13 @@ pub(crate) fn describe_message(
             } else if is_describable_query(&statement.sql) {
                 let null_params = vec!["NULL".to_string(); statement.param_type_oids.len()];
                 let describe_sql = substitute_parameters(&statement.sql, &null_params)?;
-                let result = execute_server_sql_for_describe_with_session(
+                let result = execute_server_sql_for_describe_with_temp(
                     server,
                     &describe_sql,
                     &state.session_state,
                     state.security_context.as_ref(),
                     &mut state.catalog_cache,
+                    Some(&temp_schema),
                 )?;
                 describe_result(
                     stream,
@@ -3658,12 +3693,13 @@ pub(crate) fn describe_message(
                     Some(&mut state.catalog_cache),
                 )?;
             } else if let Some(describe_sql) = mutating_with_describe_sql(&portal_sql) {
-                let result = execute_server_sql_for_describe_with_session(
+                let result = execute_server_sql_for_describe_with_temp(
                     server,
                     &describe_sql,
                     &state.session_state,
                     state.security_context.as_ref(),
                     &mut state.catalog_cache,
+                    Some(&temp_schema),
                 )?;
                 describe_result(
                     stream,
@@ -3674,12 +3710,13 @@ pub(crate) fn describe_message(
                     Some(&mut state.catalog_cache),
                 )?;
             } else if is_describable_query(&portal_sql) {
-                let result = execute_server_sql_for_describe_with_session(
+                let result = execute_server_sql_for_describe_with_temp(
                     server,
                     &portal_sql,
                     &state.session_state,
                     state.security_context.as_ref(),
                     &mut state.catalog_cache,
+                    Some(&temp_schema),
                 )?;
                 describe_result(
                     stream,
@@ -4512,15 +4549,17 @@ pub(crate) fn decode_parameter_with_db(
             "unsupported parameter format code {other}"
         ))),
     }?;
-    Ok(temporal_parameter_literal(oid, literal))
+    Ok(typed_parameter_literal(oid, literal))
 }
 
-/// A wire encoding is not the SQL type. Preserve resolved temporal/JSON identity
-/// after decoding, including NULLs and arrays, without putting SQL casts into
-/// nested array/range/composite value text.
-pub(crate) fn temporal_parameter_literal(oid: i32, literal: String) -> String {
+/// Preserve the resolved SQL type of decoded parameters whose literals
+/// would otherwise select a different overload. Cast only the complete
+/// parameter, including NULL, outside nested array/range/composite text.
+fn typed_parameter_literal(oid: i32, literal: String) -> String {
     let scalar = array_element_oid(oid).unwrap_or(oid);
-    if matches!(scalar, 114 | 3802 | 1082 | 1083 | 1114 | 1184 | 1186 | 1266) {
+    if matches!(oid, 17 | 19 | 601 | 602 | 3614)
+        || matches!(scalar, 114 | 3802 | 1082 | 1083 | 1114 | 1184 | 1186 | 1266)
+    {
         if let Some(name) = bicdb_sql::pg_type_name_by_oid(oid) {
             return format!("CAST({literal} AS {name})");
         }

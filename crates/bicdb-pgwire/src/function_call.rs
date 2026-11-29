@@ -124,7 +124,7 @@ pub(super) fn handle(
         }
     }
     write_session_parameter_status(stream, state)?;
-    flush_notifications(stream, server, state.connection_id)?;
+    flush_notifications(stream, server, state)?;
     ready_for_query_status(stream, state.transaction_status())?;
     Ok(true)
 }

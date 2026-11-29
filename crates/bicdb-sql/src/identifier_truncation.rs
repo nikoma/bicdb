@@ -4,7 +4,7 @@
 //! parsed. String literals, comments and dollar-quoted bodies are left alone.
 
 /// The longest identifier PostgreSQL keeps (NAMEDATALEN - 1 bytes).
-const MAX_IDENTIFIER_BYTES: usize = 63;
+pub(crate) const MAX_IDENTIFIER_BYTES: usize = 63;
 
 /// One identifier the text named in full and the name it becomes.
 pub(crate) struct Truncation {
@@ -104,7 +104,7 @@ pub(crate) fn truncate_long_identifiers(sql: &str) -> Option<(String, Vec<Trunca
     Some((rewritten, truncations))
 }
 
-fn clip(identifier: &str) -> &str {
+pub(crate) fn clip(identifier: &str) -> &str {
     let mut end = MAX_IDENTIFIER_BYTES.min(identifier.len());
     while !identifier.is_char_boundary(end) {
         end -= 1;

@@ -2582,6 +2582,21 @@ pub(crate) fn pg_class_namespace_summary_join_rows(
             pg_namespace_summary_row(schema_name),
         ));
     }
+    if pg_stat_activity_matches_catalog_filters(relnames, relkinds, schema_names)
+        && crate::stat_activity::catalog_identity_available(db)?
+    {
+        rows.push(pg_class_namespace_join_row(
+            class_alias,
+            namespace_alias,
+            pg_class_summary_row(
+                crate::stat_activity::RELATION_OID,
+                crate::stat_activity::NAME,
+                "pg_catalog",
+                "v",
+            ),
+            pg_namespace_summary_row("pg_catalog"),
+        ));
+    }
     for sequence in list_sequences(db)? {
         if !catalog_name_matches(relnames, &sequence.name) {
             continue;
@@ -2648,9 +2663,35 @@ pub(crate) fn catalog_relation_name_rows(
         if !catalog_relkind_matches(relkinds, relkind) {
             continue;
         }
-        rows.push(vec![SqlValue::String(relation)]);
+        let name = if relation == crate::stat_activity::QUALIFIED_NAME {
+            crate::stat_activity::NAME.into()
+        } else {
+            relation
+        };
+        rows.push(vec![SqlValue::String(name)]);
+    }
+    if pg_stat_activity_matches_catalog_filters(relnames, relkinds, schema_names)
+        && crate::stat_activity::catalog_identity_available(db)?
+    {
+        let position = rows.partition_point(|row| {
+            matches!(&row[0], SqlValue::String(name) if name.as_str() < crate::stat_activity::NAME)
+        });
+        rows.insert(
+            position,
+            vec![SqlValue::String(crate::stat_activity::NAME.into())],
+        );
     }
     Ok(rows)
+}
+
+fn pg_stat_activity_matches_catalog_filters(
+    relnames: Option<&BTreeSet<String>>,
+    relkinds: Option<&BTreeSet<String>>,
+    schema_names: Option<&BTreeSet<String>>,
+) -> bool {
+    catalog_name_matches(relnames, crate::stat_activity::NAME)
+        && catalog_name_matches(schema_names, "pg_catalog")
+        && catalog_relkind_matches(relkinds, "v")
 }
 
 pub(crate) fn pg_class_summary_row(
@@ -2661,7 +2702,14 @@ pub(crate) fn pg_class_summary_row(
 ) -> BTreeMap<String, SqlValue> {
     virtual_row([
         ("oid", SqlValue::Int(oid)),
-        ("relname", SqlValue::String(relation.to_string())),
+        (
+            "relname",
+            SqlValue::String(if relation == crate::stat_activity::QUALIFIED_NAME {
+                crate::stat_activity::NAME.into()
+            } else {
+                relation.to_string()
+            }),
+        ),
         ("relnamespace", SqlValue::Int(namespace_oid(schema_name))),
         ("relkind", SqlValue::String(relkind.to_string())),
     ])
@@ -2846,7 +2894,7 @@ pub(crate) fn pg_attribute_catalog_row_for_attnum(
 pub(crate) fn pg_namespace_catalog_rows_by_oid(
     db: &BicDb,
 ) -> Result<BTreeMap<i64, BTreeMap<String, SqlValue>>> {
-    Ok(virtual_rows(db, "pg_namespace")?
+    Ok(virtual_rows(db, None, "pg_namespace")?
         .into_iter()
         .filter_map(|row| sql_value_i64(&virtual_cell(&row, "oid")).map(|oid| (oid, row)))
         .collect())

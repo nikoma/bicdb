@@ -121,6 +121,9 @@ fn parse_inference_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
             .ok_or_else(|| SqlError::InvalidSql(error.to_string()))?,
     };
     reject_deep_expressions(&statements)?;
+    if sql_for_parse.contains(crate::xml::XMLTABLE_DUPLICATE_NAMESPACE) {
+        crate::xml::validate_xmltable_namespaces(&statements)?;
+    }
     oracle::lock_waits::validate(db, &statements)?;
     Ok(statements)
 }
@@ -227,7 +230,7 @@ pub fn infer_query_result_columns_without_from(
     db: &BicDb,
     sql: &str,
 ) -> Result<Option<Vec<(String, Option<String>)>>> {
-    infer_describe_columns(db, sql, false)
+    infer_describe_columns(db, sql, false, None)
 }
 
 /// Describe fully typed projections without running their FROM or
@@ -237,7 +240,17 @@ pub fn infer_query_result_columns_for_describe(
     db: &BicDb,
     sql: &str,
 ) -> Result<Option<Vec<(String, Option<String>)>>> {
-    infer_describe_columns(db, sql, true)
+    infer_describe_columns(db, sql, true, None)
+}
+
+/// Describe using the connection's schema path for extension-owned scalar types.
+pub fn infer_query_result_columns_for_describe_with_session(
+    db: &BicDb,
+    sql: &str,
+    gucs: &HashMap<String, String>,
+    temp_schema: Option<&str>,
+) -> Result<Option<Vec<(String, Option<String>)>>> {
+    infer_describe_columns(db, sql, true, Some((gucs, temp_schema)))
 }
 
 /// Resolve direct-column origins without executing the query. Names and types
@@ -271,6 +284,7 @@ fn infer_describe_columns(
     db: &BicDb,
     sql: &str,
     explicit_from: bool,
+    session: Option<(&HashMap<String, String>, Option<&str>)>,
 ) -> Result<Option<Vec<(String, Option<String>)>>> {
     validate_catalog_reads(db, || {
         let _schemas = SqlSchemaCacheScope::new();
@@ -292,7 +306,7 @@ fn infer_describe_columns(
             return Ok(None);
         }
         let engine = SqlEngine::new(db);
-        let columns = if explicit_from
+        let mut columns = if explicit_from
             && select.projection.iter().any(|item| {
                 matches!(
                     item,
@@ -309,6 +323,9 @@ fn infer_describe_columns(
                 .is_some_and(|columns| columns.iter().any(|(_, kind)| kind.is_none()))
         {
             return Ok(None);
+        }
+        if let Some(columns) = columns.as_mut() {
+            crate::citext::describe_projection_types(db, &query, session, columns)?;
         }
         Ok(columns)
     })
@@ -1347,6 +1364,12 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
             .or_else(|| expected.map(str::to_string));
         let bare_name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
         if self.polymorphic_array_function(bare_name, &args, env, expected) {
+            return;
+        }
+        if bare_name == "pg_terminate_backend" {
+            for (index, arg) in args.iter().enumerate() {
+                self.expr(arg, env, Some(if index == 0 { "int4" } else { "int8" }));
+            }
             return;
         }
         if bare_name == "split_part" {
@@ -3204,15 +3227,15 @@ pub(crate) fn array_projection_set_returning_calls(
         let arguments = function_args(function);
         let kind = match kind {
             ArrayProjectionSetReturningFunction::GenerateSeries(_) => {
-                if !(2..=3).contains(&arguments.len()) {
+                if !(2..=4).contains(&arguments.len()) {
                     return Err(SqlError::InvalidSql(format!(
-                        "generate_series expects 2 or 3 arguments, got {}",
+                        "generate_series expects between 2 and 4 arguments, got {}",
                         arguments.len()
                     )));
                 }
                 ArrayProjectionSetReturningFunction::GenerateSeries(generate_series_declared_kind(
                     &arguments,
-                ))
+                )?)
             }
             other => other,
         };
@@ -3259,15 +3282,16 @@ pub(crate) fn array_projection_set_returning_calls(
 }
 
 /// The `generate_series` form its argument types settle, if they do.
-fn generate_series_declared_kind(arguments: &[Expr]) -> Option<GenerateSeriesKind> {
+fn generate_series_declared_kind(arguments: &[Expr]) -> Result<Option<GenerateSeriesKind>> {
     let types = arguments
         .iter()
         .map(|argument| projected_expr_pg_type(argument, None))
         .collect::<Vec<_>>();
-    if types.iter().all(Option::is_none) {
-        return None;
+    validate_zoned_generate_series_types(&types)?;
+    if types.len() != 4 && types.iter().all(Option::is_none) {
+        return Ok(None);
     }
-    Some(GenerateSeriesKind::resolve(&types, &SqlValue::Null))
+    Ok(Some(GenerateSeriesKind::resolve(&types, &SqlValue::Null)))
 }
 
 fn generate_series_column_names(
@@ -5105,6 +5129,16 @@ impl<'db> SqlEngine<'db> {
             None
         };
         let _catalog_scope = crate::search_path::CatalogScope::enter(&self.session_gucs);
+        let bound = if crate::search_path::mentions_activity(sql) {
+            crate::search_path::bind_statement_sql(
+                self.db_ref(),
+                sql,
+                crate::search_path::active_path().as_deref(),
+            )?
+        } else {
+            None
+        };
+        let sql = bound.as_deref().unwrap_or(sql);
         let mut profile = SqlProfileScope::new(sql);
         let _schema_cache = SqlSchemaCacheScope::new();
         let result = self.execute_inner(sql);
@@ -5375,58 +5409,17 @@ impl<'db> SqlEngine<'db> {
                     vec![vec![SqlValue::String(crate::max_stack_depth::display(kb))]],
                 )))
             }
-            "show statement_timeout" => {
-                let value = self
-                    .session_gucs
-                    .get("statement_timeout")
-                    .cloned()
-                    .unwrap_or_else(|| "0".to_string());
+            command
+                if command
+                    .strip_prefix("show ")
+                    .is_some_and(crate::timeout_guc::is_timeout) =>
+            {
+                let name = &command["show ".len()..];
+                let value = crate::timeout_guc::display_setting(
+                    self.session_gucs.get(name).map(String::as_str),
+                );
                 Ok(Some(SqlResult::new(
-                    vec!["statement_timeout".to_string()],
-                    vec![vec![SqlValue::String(value)]],
-                )))
-            }
-            "show lock_timeout" => {
-                let value = self
-                    .session_gucs
-                    .get("lock_timeout")
-                    .cloned()
-                    .unwrap_or_else(|| "0".to_string());
-                Ok(Some(SqlResult::new(
-                    vec!["lock_timeout".to_string()],
-                    vec![vec![SqlValue::String(value)]],
-                )))
-            }
-            "show idle_in_transaction_session_timeout" => {
-                let value = self
-                    .session_gucs
-                    .get("idle_in_transaction_session_timeout")
-                    .cloned()
-                    .unwrap_or_else(|| "0".to_string());
-                Ok(Some(SqlResult::new(
-                    vec!["idle_in_transaction_session_timeout".to_string()],
-                    vec![vec![SqlValue::String(value)]],
-                )))
-            }
-            "show idle_session_timeout" => {
-                let value = self
-                    .session_gucs
-                    .get("idle_session_timeout")
-                    .cloned()
-                    .unwrap_or_else(|| "0".to_string());
-                Ok(Some(SqlResult::new(
-                    vec!["idle_session_timeout".to_string()],
-                    vec![vec![SqlValue::String(value)]],
-                )))
-            }
-            "show transaction_timeout" => {
-                let value = self
-                    .session_gucs
-                    .get("transaction_timeout")
-                    .cloned()
-                    .unwrap_or_else(|| "0".to_string());
-                Ok(Some(SqlResult::new(
-                    vec!["transaction_timeout".to_string()],
+                    vec![name.to_owned()],
                     vec![vec![SqlValue::String(value)]],
                 )))
             }
@@ -5463,7 +5456,7 @@ impl<'db> SqlEngine<'db> {
                     .session_gucs
                     .get("search_path")
                     .cloned()
-                    .unwrap_or_else(|| "\"$user\", public".to_string());
+                    .unwrap_or_else(|| crate::search_path::DEFAULT_SEARCH_PATH.to_string());
                 Ok(Some(SqlResult::new(
                     vec!["search_path".to_string()],
                     vec![vec![SqlValue::String(value)]],
@@ -5609,6 +5602,11 @@ impl<'db> SqlEngine<'db> {
         crate::session::recycle_bin::ensure_replica_catalog_ready(self.db_ref())?;
         let _column_allowances = crate::column_privileges::AllowanceScope::enter();
         self.require_from_relations_readable(query)?;
+        let citext_bound = crate::citext::bind_heap_query(self.db_ref(), query)?;
+        let _citext_temporary_types = citext_bound
+            .as_ref()
+            .map(|_| crate::eval::suspend_expr_type_scope());
+        let query = citext_bound.as_deref().unwrap_or(query);
         validate_comparison_signatures(self, ComparisonStatement::Query(query))?;
         let bound_units = self.bind_exact_units_scales(query)?;
         let query = bound_units.as_ref().unwrap_or(query);

@@ -227,12 +227,22 @@ const OBSERVE_IN_FLIGHT: [&str; 2] = [
     "OLD source operation still active",
 ];
 
-/// A member's refusal because another request of the same member holds the
-/// state it reads without waiting. It asks for a repetition and says nothing
-/// about the step. There is no typed "busy" answer; every such refusal of a
-/// member carries this word.
+/// A refusal from local latch contention or an already-running bridge
+/// attempt. Keep the original phase deadline while the active request settles.
 fn member_busy(error: &BicDbError) -> bool {
-    !matches!(error, BicDbError::QueryTimedOut) && error.to_string().contains("busy")
+    if matches!(error, BicDbError::QueryTimedOut) {
+        return false;
+    }
+    let message = error.to_string();
+    message.contains("busy")
+        || [
+            "joint bridge publish member attempt already running",
+            "joint bridge open member attempt already running",
+            "joint bridge release member attempt already running",
+            "joint bridge writer policy member attempt already running",
+        ]
+        .into_iter()
+        .any(|reason| message.ends_with(reason))
 }
 /// The pause before repetition number `repeated` (from 1) of a member request.
 fn repeat_pause(repeated: u32) -> Duration {

@@ -2061,6 +2061,29 @@ fn postgres_function_column_name(function: &Function) -> String {
     let Ok(name) = object_name(&function.name) else {
         return "?column?".into();
     };
+    // XMLFOREST syntax lowers to an unquoted helper with a literal label and
+    // parenthesized expression for each argument. Keep ordinary helper calls
+    // and schema-qualified or quoted function names on the regular path.
+    if name == "bicdb_xmlforest"
+        && matches!(function.name.0.as_slice(), [part] if part.as_ident().is_some_and(|ident| ident.quote_style.is_none()))
+    {
+        if let FunctionArguments::List(list) = &function.args {
+            let mut pairs = list.args.chunks_exact(2);
+            if !list.args.is_empty()
+                && pairs.remainder().is_empty()
+                && pairs.all(|pair| {
+                    matches!(
+                        pair,
+                        [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(label))),
+                         FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Nested(_)))]
+                            if matches!(label.value, Value::SingleQuotedString(_))
+                    )
+                })
+            {
+                return "xmlforest".into();
+            }
+        }
+    }
     // The VARIADIC compatibility rewrite stores the original function name as
     // the wrapper's first argument.
     if name == "bicdb_variadic_call" {

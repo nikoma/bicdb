@@ -1,5 +1,5 @@
 use bicdb_core::BicDb;
-use bicdb_sql::{SqlSession, SqlValue};
+use bicdb_sql::{infer_query_result_columns_for_describe, SqlSession, SqlValue};
 use serde_json::json;
 
 fn session_db() -> (tempfile::TempDir, BicDb) {
@@ -1259,6 +1259,64 @@ fn xml_constructors_infer_names_from_column_references() {
         assert_eq!(
             error.to_string(),
             format!("unnamed XML {kind} value must be a column reference")
+        );
+    }
+}
+
+#[test]
+fn xmlforest_uses_its_public_name_in_execution_and_describe() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute(
+            "CREATE SCHEMA testxmlschema;
+             CREATE DOMAIN testboolxmldomain AS boolean;
+             CREATE DOMAIN testdatexmldomain AS date;
+             CREATE TABLE testxmlschema.test3 AS SELECT true AS c1,
+                 true::testboolxmldomain AS c2, '2013-02-21'::date AS c3,
+                 '2013-02-21'::testdatexmldomain AS c4",
+        )
+        .unwrap();
+    let cases = [
+        (
+            "SELECT xmlforest(c1, c2, c3, c4) FROM testxmlschema.test3",
+            "xmlforest",
+            "<c1>true</c1><c2>true</c2><c3>2013-02-21</c3><c4>2013-02-21</c4>",
+        ),
+        ("SELECT xmlforest(1 AS item)", "xmlforest", "<item>1</item>"),
+        (
+            r#"SELECT xmlforest(1 AS item) AS "Forest Label""#,
+            "Forest Label",
+            "<item>1</item>",
+        ),
+        (
+            "SELECT bicdb_xmlforest('item', 1)",
+            "bicdb_xmlforest",
+            "<item>1</item>",
+        ),
+        (
+            "SELECT pg_catalog.bicdb_xmlforest('item', (1))",
+            "bicdb_xmlforest",
+            "<item>1</item>",
+        ),
+        (
+            r#"SELECT "bicdb_xmlforest"('item', (1))"#,
+            "bicdb_xmlforest",
+            "<item>1</item>",
+        ),
+    ];
+    for (query, name, xml) in cases {
+        let result = session.execute(query).unwrap();
+        assert_eq!(result.columns, [name], "{query}");
+        assert_eq!(result.rows[0][0].to_cell(), xml, "{query}");
+    }
+    drop(session);
+
+    for (query, name, _) in cases {
+        assert_eq!(
+            infer_query_result_columns_for_describe(&db, query).unwrap(),
+            Some(vec![(name.to_owned(), Some("xml".to_owned()))]),
+            "{query}"
         );
     }
 }

@@ -210,6 +210,14 @@ pub use db::FullTextBuildStep;
 pub use db::FullTextStoredTextPage;
 pub use db::ReadCommittedRowReservation;
 pub use db::RecordReadSnapshot;
+#[doc(hidden)]
+pub use db::{
+    PagedConcurrentIndexBaseline, PagedConcurrentIndexBaselineBatch, PagedConcurrentIndexBuildWait,
+    PagedConcurrentIndexCatalogState, PagedConcurrentIndexDrop, PagedConcurrentIndexPublication,
+    PagedConcurrentIndexReservation, PagedConcurrentIndexValidation,
+    PagedConcurrentIndexValidationBatch, PagedConcurrentSqlIndex, PagedConcurrentSqlIndexIdentity,
+};
+
 pub use db::ReplicationWriterAuthority;
 pub use db::UniqueIndexRangeCursor;
 pub use db::{

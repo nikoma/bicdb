@@ -1639,13 +1639,29 @@ impl PagedRecords {
         max_entries: usize,
         max_bytes: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>, IndexEntryRef)>> {
+        self.scan_physical_index_batch_after_raw(
+            snapshot,
+            &self.resolve_index_name(index),
+            after_raw,
+            max_entries,
+            max_bytes,
+        )
+    }
+
+    pub(crate) fn scan_physical_index_batch_after_raw(
+        &self,
+        snapshot: &Snapshot,
+        index: &str,
+        after_raw: Option<&[u8]>,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>, IndexEntryRef)>> {
         if max_entries == 0 || max_bytes == 0 {
             return Err(BicDbError::PagedStorage(
                 "paged index batch limits must be non-zero".to_string(),
             ));
         }
-        let index = self.resolve_index_name(index);
-        let prefix = index_prefix(&index);
+        let prefix = index_prefix(index);
         let mut resume = match after_raw {
             Some(raw) => {
                 let mut key = raw.to_vec();
@@ -1679,7 +1695,7 @@ impl PagedRecords {
                 break;
             }
             bytes = bytes.saturating_add(charge);
-            let (encoded, entry_ref) = decode_index_entry_key_any(&index, &key)?;
+            let (encoded, entry_ref) = decode_index_entry_key_any(index, &key)?;
             entries.push((key, encoded, entry_ref));
         }
         Ok(entries)
@@ -3815,6 +3831,33 @@ impl PagedRecords {
             None => Ok(false),
         }
     }
+
+    /// Probe every index-key family of this exact physical generation.
+    /// Deleted versions remain readable through older pinned snapshots.
+    pub(crate) fn has_visible_physical_index_keys(
+        &self,
+        snapshot: &Snapshot,
+        physical: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<bool> {
+        for prefix in index_purge_prefixes(physical) {
+            let mut cursor = self
+                .store
+                .scan_visible_key_prefixes_from(snapshot, &prefix, 0)
+                .map_err(page_error)?;
+            while let Some(candidate) = cursor.next_candidate() {
+                cancellation.check()?;
+                let (key, value) = candidate.map_err(page_error)?;
+                if !key.starts_with(&prefix) {
+                    break;
+                }
+                if value.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
 fn decode_record_values_parallel(rows: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<Record>> {
@@ -4433,6 +4476,18 @@ impl PagedRecords {
             )
             .map_err(page_error)?;
         Ok(next)
+    }
+
+    /// Whether this physical namespace still owns an entry-format record.
+    pub(crate) fn has_physical_index_entry_format(
+        &self,
+        snapshot: &Snapshot,
+        physical_index: &str,
+    ) -> Result<bool> {
+        self.store
+            .get_as_of(snapshot, &entry_format_key(physical_index))
+            .map(|record| record.is_some())
+            .map_err(page_error)
     }
 
     /// The durable entry format of `index` plus the collection its intern ids

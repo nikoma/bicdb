@@ -4176,6 +4176,11 @@ pub(crate) fn row_columns_expr_pg_type<'a>(
     if let Expr::Function(function) = expr {
         let name = object_name(&function.name).ok()?.to_ascii_lowercase();
         let bare_name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+        if bare_name == "date_bin" {
+            return crate::pg_scalar_extra::infer_date_bin_type(function, |arg| {
+                row_columns_expr_pg_type(db, arg, columns.iter().copied())
+            });
+        }
         if matches!(bare_name, "sum" | "avg") {
             if let [arg] = function_args(function).as_slice() {
                 let input_type = row_columns_expr_pg_type(db, arg, columns.iter().copied());

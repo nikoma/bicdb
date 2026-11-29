@@ -669,14 +669,133 @@ fn age(a: i64, b: i64) -> Result<PgInterval> {
     })
 }
 
-fn render_like_source(micros: i64, with_zone: bool) -> String {
-    if with_zone {
-        render_timestamptz(PgTimestamp::Finite(micros))
-    } else {
-        PgTimestamp::Finite(micros)
-            .to_iso_text(false)
-            .replace('T', " ")
+fn date_bin_result_type(stride: &str, source: &str, origin: &str) -> Option<&'static str> {
+    let timestamp_input = |name| matches!(name, "timestamp" | "timestamptz" | "date" | "unknown");
+    if !matches!(stride, "interval" | "unknown")
+        || !timestamp_input(source)
+        || !timestamp_input(origin)
+    {
+        return None;
     }
+    // An exact timestamp match beats an alternative implicit cast, except
+    // that timestamptz does not cast implicitly back to timestamp. Otherwise
+    // the preferred datetime type (timestamptz) resolves the ambiguity.
+    match (source, origin) {
+        ("timestamptz", _) | (_, "timestamptz") => Some("timestamptz"),
+        ("timestamp", _) | (_, "timestamp") => Some("timestamp"),
+        _ => Some("timestamptz"),
+    }
+}
+
+pub(crate) fn infer_date_bin_type(
+    function: &Function,
+    mut infer: impl FnMut(&Expr) -> Option<String>,
+) -> Option<String> {
+    fn is_unknown_literal(expr: &Expr) -> bool {
+        match expr {
+            Expr::Nested(inner) => is_unknown_literal(inner),
+            Expr::Value(value) => matches!(
+                value.value,
+                Value::SingleQuotedString(_) | Value::DollarQuotedString(_) | Value::Null
+            ),
+            _ => false,
+        }
+    }
+    let args = function_arg_list(function);
+    if args.len() != 3 {
+        return None;
+    }
+    let mut argument = |index| {
+        let expr = args.get(index)?;
+        infer(expr).or_else(|| is_unknown_literal(expr).then(|| "unknown".to_owned()))
+    };
+    date_bin_result_type(&argument(0)?, &argument(1)?, &argument(2)?).map(str::to_owned)
+}
+
+fn eval_date_bin(args: &[SqlValue], arg_types: Option<&[Option<String>]>) -> Result<SqlValue> {
+    arity("date_bin", args, 3..=3)?;
+    let type_at = |index: usize| {
+        arg_types
+            .and_then(|types| types.get(index))
+            .and_then(Option::as_deref)
+            .unwrap_or("unknown")
+    };
+    let result_type =
+        date_bin_result_type(type_at(0), type_at(1), type_at(2)).ok_or_else(|| {
+            SqlError::undefined_function(format!(
+                "function date_bin({}, {}, {}) does not exist",
+                common_type_display(type_at(0)),
+                common_type_display(type_at(1)),
+                common_type_display(type_at(2)),
+            ))
+        })?;
+    if any_null(args) {
+        return Ok(SqlValue::Null);
+    }
+    let stride_text = args[0].to_cell();
+    let stride = PgInterval::from_postgres_text(&stride_text)
+        .map_err(|error| postgres_interval_input_error(&stride_text, error))?;
+    let with_zone = result_type == "timestamptz";
+    let parse = |value: &SqlValue| {
+        let text = value.to_cell();
+        if with_zone {
+            parse_timestamptz(&text).map_err(|error| postgres_timestamptz_input_error(&text, error))
+        } else {
+            PgTimestamp::from_postgres_text(&text, false)
+                .map_err(|error| postgres_timestamp_input_error(&text, error))
+        }
+    };
+    let source = parse(&args[1])?;
+    let origin = parse(&args[2])?;
+    let render = |value: PgTimestamp| {
+        SqlValue::String(if with_zone {
+            render_timestamptz(value)
+        } else {
+            value.to_iso_text(false).replace('T', " ")
+        })
+    };
+    let Some(source) = source.finite_micros() else {
+        return Ok(render(source));
+    };
+    let temporal_range_error = |message| SqlError::data_exception_public("22008", message, None);
+    let origin = origin
+        .finite_micros()
+        .ok_or_else(|| temporal_range_error("origin out of range"))?;
+    if !stride.is_finite() {
+        return Err(temporal_range_error(
+            "timestamps cannot be binned into infinite intervals",
+        ));
+    }
+    if stride.months != 0 {
+        return Err(SqlError::data_exception_public(
+            "0A000",
+            "timestamps cannot be binned into intervals containing months or years",
+            None,
+        ));
+    }
+    let interval_out_of_range = || temporal_range_error("interval out of range");
+    let stride = i64::from(stride.days)
+        .checked_mul(MICROS_PER_DAY)
+        .and_then(|micros| micros.checked_add(stride.micros))
+        .ok_or_else(interval_out_of_range)?;
+    if stride <= 0 {
+        return Err(temporal_range_error("stride must be greater than zero"));
+    }
+    let difference = source
+        .checked_sub(origin)
+        .ok_or_else(interval_out_of_range)?;
+    let modulo = difference % stride;
+    let mut binned = origin
+        .checked_add(difference - modulo)
+        .ok_or_else(interval_out_of_range)?;
+    if modulo < 0 {
+        // Round toward -infinity; this can leave the timestamp range.
+        binned = binned
+            .checked_sub(stride)
+            .filter(|micros| *micros >= -211_813_488_000_000_000)
+            .ok_or_else(|| temporal_range_error("timestamp out of range"))?;
+    }
+    Ok(render(PgTimestamp::Finite(binned)))
 }
 
 /// pg_trgm's trigrams: lower-cased alphanumeric words, each padded with two spaces before and one
@@ -697,6 +816,17 @@ fn trigram_set(text: &str) -> Result<std::collections::BTreeSet<String>> {
 }
 
 pub(crate) fn eval_pg_scalar_extra(name: &str, args: &[SqlValue]) -> Result<Option<SqlValue>> {
+    eval_pg_scalar_extra_with_types(name, args, None)
+}
+
+pub(crate) fn eval_pg_scalar_extra_with_types(
+    name: &str,
+    args: &[SqlValue],
+    arg_types: Option<&[Option<String>]>,
+) -> Result<Option<SqlValue>> {
+    if matches!(name, "date_bin" | "pg_catalog.date_bin") {
+        return eval_date_bin(args, arg_types).map(Some);
+    }
     if let Some(value) =
         oracle::lobs::scalar(name.strip_prefix("pg_catalog.").unwrap_or(name), args)?
     {
@@ -811,7 +941,6 @@ pub(crate) fn eval_pg_scalar_extra(name: &str, args: &[SqlValue]) -> Result<Opti
             | "isfinite"
             | "timestamptz"
             | "timestamp"
-            | "date_bin"
             | "to_date"
             | "date"
             | "bicdb_oracle_to_date"
@@ -1098,66 +1227,6 @@ pub(crate) fn eval_pg_scalar_extra(name: &str, args: &[SqlValue]) -> Result<Opti
         "make_date" | "make_time" | "make_timestamp" | "make_timestamptz" | "isfinite"
         | "make_interval" => eval_datetime_constructor(name, args)?,
         "timestamptz" | "timestamp" if args.len() == 2 => eval_datetime_constructor(name, args)?,
-        "date_bin" => {
-            arity(name, args, 3..=3)?;
-            let stride = PgInterval::from_postgres_text(&text(0))
-                .map_err(|_| SqlError::invalid_parameter_value("date_bin: invalid stride"))?;
-            // PostgreSQL's timestamp_bin: an infinite source bins to itself.
-            let source_text = text(1);
-            if matches!(
-                source_text.trim().to_ascii_lowercase().as_str(),
-                "infinity" | "+infinity" | "-infinity"
-            ) {
-                return Ok(Some(args[1].clone()));
-            }
-            if matches!(
-                text(2).trim().to_ascii_lowercase().as_str(),
-                "infinity" | "+infinity" | "-infinity"
-            ) {
-                return Err(SqlError::data_exception_public(
-                    "0A000",
-                    "origin out of range",
-                    None,
-                ));
-            }
-            if stride.months != 0 {
-                return Err(SqlError::data_exception_public(
-                    "0A000",
-                    "timestamps cannot be binned into intervals containing months or years",
-                    None,
-                ));
-            }
-            let interval_out_of_range =
-                || SqlError::data_exception_public("22008", "interval out of range", None);
-            let stride = i64::from(stride.days)
-                .checked_mul(MICROS_PER_DAY)
-                .and_then(|micros| micros.checked_add(stride.micros))
-                .ok_or_else(interval_out_of_range)?;
-            if stride <= 0 {
-                return Err(SqlError::invalid_parameter_value(
-                    "stride must be greater than zero",
-                ));
-            }
-            let (source, origin) = (timestamp_micros(&args[1])?, timestamp_micros(&args[2])?);
-            let difference = source
-                .checked_sub(origin)
-                .ok_or_else(interval_out_of_range)?;
-            let modulo = difference % stride;
-            // Checked: overflow is PostgreSQL's range error, never a panic.
-            let mut binned = origin
-                .checked_add(difference - modulo)
-                .ok_or_else(interval_out_of_range)?;
-            if modulo < 0 {
-                // Round toward -infinity; this can leave the timestamp range.
-                binned = binned
-                    .checked_sub(stride)
-                    .filter(|micros| *micros >= -211_813_488_000_000_000)
-                    .ok_or_else(|| {
-                        SqlError::data_exception_public("22008", "timestamp out of range", None)
-                    })?;
-            }
-            SqlValue::String(render_like_source(binned, has_offset(&source_text)))
-        }
         // Oracle DATE includes whole-second time, unlike PostgreSQL date.
         // The explicit Oracle front end selects this separate function, also
         // inside stored procedure bodies. PostgreSQL to_date stays unchanged.

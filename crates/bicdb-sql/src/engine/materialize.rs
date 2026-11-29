@@ -4048,6 +4048,11 @@ impl<'db> SqlEngine<'db> {
                 Some("timestamptz".to_string())
             }
             "date_part" | "pg_catalog.date_part" => Some("float8".to_string()),
+            "date_bin" | "pg_catalog.date_bin" => {
+                crate::pg_scalar_extra::infer_date_bin_type(function, |arg| {
+                    self.infer_env_expr_type(arg, env)
+                })
+            }
             "date_trunc" | "pg_catalog.date_trunc" => Some(date_trunc_result_type(
                 self.infer_env_expr_type(args.get(1)?, env).as_deref(),
             )),

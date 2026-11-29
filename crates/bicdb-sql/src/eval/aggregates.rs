@@ -2237,6 +2237,11 @@ fn projected_expr_pg_type_uncached(expr: &Expr, schema: Option<&TableSchema>) ->
         if unqualified_name == "date_part" {
             return Some("float8".to_string());
         }
+        if unqualified_name == "date_bin" {
+            return crate::pg_scalar_extra::infer_date_bin_type(function, |arg| {
+                projected_expr_pg_type(arg, schema)
+            });
+        }
         if unqualified_name == "date_trunc" {
             return Some(date_trunc_result_type(
                 projected_expr_pg_type(argument_nodes.get(1)?, schema).as_deref(),

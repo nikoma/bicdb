@@ -530,7 +530,7 @@ impl BicDb {
         self.check_recovery_state()
     }
 
-    fn paged_btree_reindex_path(&self, name: &str) -> PathBuf {
+    pub(super) fn paged_btree_reindex_path(&self, name: &str) -> PathBuf {
         self.paged_btree_build_path(name)
             .with_extension("reindex.json")
     }

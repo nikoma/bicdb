@@ -687,5 +687,20 @@ fn script_schedules_fire_as_the_schedule_identity_and_write_declared_sql() {
         "{:?}",
         rows[0]
     );
-    runtime.disable("notes").unwrap();
+    // The row can be visible before the scheduler persists completion and
+    // releases its catalog lease. Wait for the same quiescence disable needs.
+    let disable_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match runtime.disable("notes") {
+            Ok(()) => break,
+            Err(AppRuntimeError::NotReady(reason))
+                if reason.starts_with("catalog change requires quiescent ")
+                    && std::time::Instant::now() < disable_deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            other => panic!("disabling the scheduled application failed: {other:?}"),
+        }
+    }
+    assert!(runtime.schedules().is_empty());
 }

@@ -66,6 +66,33 @@ bench set-config -g redis_cache "$REDIS_URL/0" >/dev/null
 bench set-config -g redis_queue "$REDIS_URL/1" >/dev/null
 bench set-config -g redis_socketio "$REDIS_URL/2" >/dev/null
 
+website_assets_ready() {
+	"$PYTHON" - <<'PY'
+import json
+from pathlib import Path
+
+try:
+    assets = json.loads(Path("sites/assets/assets.json").read_text())
+    stylesheet = assets.get("website.bundle.css") if isinstance(assets, dict) else None
+    ready = (isinstance(stylesheet, str) and stylesheet.startswith("/assets/")
+             and Path("sites", stylesheet.lstrip("/")).is_file())
+except (OSError, ValueError):
+    ready = False
+raise SystemExit(0 if ready else 1)
+PY
+}
+
+# The document tests render a website permission page. Bench init skips
+# bundles for database-only slices, so build the actual Frappe assets here.
+for module in $TESTS; do
+	if [[ "$module" == frappe.tests.test_document ]] && ! website_assets_ready; then
+		log "building Frappe website assets for the document tests"
+		bench build --apps frappe >"$WORK/assets-build.log" 2>&1 \
+			|| { tail -80 "$WORK/assets-build.log"; exit 1; }
+		website_assets_ready || { log "Frappe build did not produce the website stylesheet"; exit 1; }
+	fi
+done
+
 log "bench new-site $SITE --db-type postgres"
 rm -rf "sites/$SITE"
 started=$SECONDS

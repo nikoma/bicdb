@@ -4566,16 +4566,24 @@ pub(crate) fn eval_compatibility_function_value(
             ));
         }
         let target = args[0].to_cell().to_ascii_lowercase();
-        if matches!(args.last(), Some(SqlValue::Null)) {
+        let argument = &args[args.len() - 1];
+        let argument_type = scalar_argument_type(arg_types, args.len() - 1);
+        if matches!(argument, SqlValue::Null) {
             return if matches!(target.as_str(), "format" | "pg_catalog.format") {
                 eval_pg_format(&args[1..args.len() - 1]).map(Some)
             } else {
                 Ok(Some(SqlValue::Null))
             };
         }
-        let (array, _) = array_json_parts(args.last().unwrap(), "VARIADIC")?.ok_or_else(|| {
-            SqlError::InvalidSql("VARIADIC argument must be an array".to_string())
-        })?;
+        let not_an_array =
+            || SqlError::data_exception("42804", "VARIADIC argument must be an array", None);
+        if matches!(argument_type, Some("json" | "jsonb"))
+            || !matches!(argument, SqlValue::Json(json)
+                if json.is_array() || json.get("$bicdb_array_input").is_some())
+        {
+            return Err(not_an_array());
+        }
+        let (array, _) = array_json_parts(argument, "VARIADIC")?.ok_or_else(not_an_array)?;
         let mut flattened = Vec::new();
         flatten_array_json(array, &mut flattened);
         let mut expanded = args[1..args.len() - 1].to_vec();
@@ -4584,8 +4592,7 @@ pub(crate) fn eval_compatibility_function_value(
             target.as_str(),
             "concat" | "pg_catalog.concat" | "concat_ws" | "pg_catalog.concat_ws"
         ) {
-            let element_type = scalar_argument_type(arg_types, args.len() - 1)
-                .and_then(|pg_type| pg_type.strip_suffix("[]"));
+            let element_type = argument_type.and_then(|pg_type| pg_type.strip_suffix("[]"));
             let mut expanded_types = (1..args.len() - 1)
                 .map(|index| scalar_argument_type(arg_types, index).map(str::to_owned))
                 .collect::<Vec<_>>();

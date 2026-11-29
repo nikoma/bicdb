@@ -452,6 +452,25 @@ fn variadic_parameters_collect_their_arguments() {
 }
 
 #[test]
+fn postgres_builtin_variadic_calls_require_an_array() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+    for sql in [
+        "SELECT concat_ws(',', VARIADIC 10)",
+        "SELECT concat(VARIADIC jsonb_build_array(1, 2))",
+        "SELECT format('%s', VARIADIC 10)",
+    ] {
+        let error = session.execute(sql).unwrap_err();
+        assert_eq!(error.sqlstate(), "42804", "{sql}: {error}");
+        assert_eq!(error.to_string(), "VARIADIC argument must be an array");
+    }
+    assert_eq!(
+        cells(&mut session, "SELECT concat_ws(',', VARIADIC ARRAY[1, 2])"),
+        ["1,2"]
+    );
+}
+
+#[test]
 fn postgres_encoded_length_counts_characters_for_each_encoding_family() {
     let (_dir, mut db) = session_db();
     let mut session = SqlSession::new(&mut db);

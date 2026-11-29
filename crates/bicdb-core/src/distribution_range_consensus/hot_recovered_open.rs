@@ -70,7 +70,7 @@ impl NativeHotRecoveredOpen {
                 "hot recovered-open fact changed actual DB/Store/range",
             ));
         }
-        store.require_actual_native_activated_open(range.id)?;
+        store.require_hot_open_for_scope(db, &self.scope)?;
         let saved = store
             .catalog
             .recovery_fences
@@ -99,6 +99,33 @@ impl NativeHotRecoveredOpen {
     }
 }
 impl RangeWriteStore {
+    pub(super) fn require_hot_open_for_scope(
+        &self,
+        db: &crate::BicDb,
+        scope: &RecoveryFenceScope,
+    ) -> Result<()> {
+        if matches!(
+            scope.purpose,
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            if self
+                .selected_current_joint_scope(scope.range_id)?
+                .is_none_or(|saved| !saved.same_session(scope))
+            {
+                return Err(range_write_error(
+                    "hot recovered-open changed selected joint operation",
+                ));
+            }
+            // The activation generation is created while still Frozen. An
+            // actual new read stamp proves the owner really released it.
+            let released = db
+                .range_mutation_gate()
+                .observe_native_read_stamp(scope.range_id)?;
+            self.require_actual_native_activated_open(scope.range_id)?;
+            return released.require_current();
+        }
+        self.require_actual_native_activated_open(scope.range_id)
+    }
     pub(crate) fn observe_hot_recovered_open(
         &self,
         db: &crate::BicDb,
@@ -156,16 +183,23 @@ impl RangeWriteStore {
         }
         fresh.require_live_request()?;
         scope.require_role(fresh)?;
-        if !matches!(fresh.purpose(), MetadataRecoveryRolePurpose::NormalRecovery)
-            || command.range_id != scope.range_id
+        if !matches!(
+            fresh.purpose(),
+            MetadataRecoveryRolePurpose::NormalRecovery
+                | MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) || command.range_id != scope.range_id
             || command.range_epoch != scope.range_epoch
             || command.leader_node_id != *fresh.local_node_id()
+            || (matches!(
+                fresh.purpose(),
+                MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+            ) && fresh.current_range().leader != command.leader_node_id)
         {
             return Err(range_write_error(
-                "hot repair only supports actual original same-epoch NormalRecovery leader",
+                "hot repair requires the actual original same-epoch recovery leader",
             ));
         }
-        self.require_actual_native_activated_open(scope.range_id)?;
+        self.require_hot_open_for_scope(db, scope)?;
         let native = db.native_recovery_admission(
             fresh.cluster_id(),
             fresh.bootstrap_id(),

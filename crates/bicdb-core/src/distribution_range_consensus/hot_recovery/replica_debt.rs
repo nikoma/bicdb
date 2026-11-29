@@ -10,6 +10,7 @@ pub(crate) struct NativeHotReplicaBinding {
     database_open: String,
     store_slot: crate::distribution_data::RangeWriteServiceSlotGuard,
     store_open: Uuid,
+    current_joint: Option<RecoveryFenceScope>,
 }
 pub(crate) struct NativeHotReplicaProgress {
     source_cut: u64,
@@ -57,6 +58,11 @@ impl RangeWriteCoordinator<TcpClusterRelocationTransport> {
             ));
         }
         self.require_hot_reservation(held, role)?;
+        if let Some(scope) = held.current_joint.as_ref() {
+            service.with_writer_data_domain_store(&db, |store| {
+                store.require_hot_open_for_scope(&db, scope)
+            })?;
+        }
         parent.check()?;
         Ok(NativeHotReplicaBinding {
             coordinator: Arc::downgrade(self),
@@ -64,6 +70,7 @@ impl RangeWriteCoordinator<TcpClusterRelocationTransport> {
             database_open: db.incarnation_id().to_owned(),
             store_slot: held.store_slot.clone(),
             store_open: held.store_open,
+            current_joint: held.current_joint.clone(),
         })
     }
     pub(crate) fn require_hot_replica_binding(
@@ -136,15 +143,18 @@ impl RangeWriteCoordinator<TcpClusterRelocationTransport> {
         parent.check()?;
         role.require_live_request()?;
         binding.store_slot.require_live()?;
+        if let Some(scope) = binding.current_joint.as_ref() {
+            scope.require_role(role)?;
+        } else if !matches!(role.purpose(), MetadataRecoveryRolePurpose::NormalRecovery) {
+            return Err(range_write_error(
+                "hot replica continuation changed original recovery purpose",
+            ));
+        }
         if !binding
             .coordinator
             .upgrade()
             .is_some_and(|actual| Arc::ptr_eq(&actual, self))
             || !self.native_image_mode
-            || !matches!(
-                role.purpose(),
-                crate::distribution_consensus::MetadataRecoveryRolePurpose::NormalRecovery
-            )
             || self.local_node_id != role.current_range().leader
             || role.local_node_id() != &self.local_node_id
             || crate::distribution_native_read::canonical_range(role.current_range())
@@ -186,7 +196,18 @@ impl RangeWriteCoordinator<TcpClusterRelocationTransport> {
             ));
         }
         drop(topology);
+        if let Some(scope) = binding.current_joint.as_ref() {
+            service.with_writer_data_domain_store(&db, |store| {
+                store.require_hot_open_for_scope(&db, scope)
+            })?;
+        }
         let result = use_actual(&mut service, &db)?;
+        if let Some(scope) = binding.current_joint.as_ref() {
+            service.with_writer_data_domain_store(&db, |store| {
+                store.require_hot_open_for_scope(&db, scope)
+            })?;
+            scope.require_role(role)?;
+        }
         // Every closure here is local bounded validation/persistence only.
         binding.store_slot.require_live()?;
         host.require_for_coordinator(&db, role.current_range(), self)?;

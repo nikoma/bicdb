@@ -1,7 +1,7 @@
 //! Bind the plain table wildcards of a recursive graph traversal before the
 //! ordinary SEARCH/CYCLE lowering adds positional columns.
 use super::*;
-use sqlparser::ast::{Visit, Visitor, WildcardAdditionalOptions};
+use sqlparser::ast::{TableAlias, Visit, Visitor, WildcardAdditionalOptions};
 
 fn unsupported() -> SqlError {
     SqlError::Unsupported("SEARCH or CYCLE requires explicit recursive projections".into())
@@ -52,10 +52,69 @@ pub(super) fn restore(
     if let Some(path) = path.as_deref() {
         crate::search_path::bind_node(db, query, path);
     }
-    let cte = &mut query.with.as_mut().expect("recursive WITH").cte_tables[0];
+    let cte = &query.with.as_ref().expect("recursive WITH").cte_tables[0];
+    let outer_alias = direct_outer_alias(query, cte)?;
     let columns = bind_arms(db, cte, path.as_deref())?;
+    if let Some(alias) = outer_alias {
+        let names = columns.iter().map(ident_value).collect::<Vec<_>>();
+        crate::select_exec::table_alias_columns(
+            &ident_value(&cte.alias.name),
+            &ident_value(&alias.name),
+            &alias.columns,
+            &names,
+        )?;
+    }
+    let cte = &mut query.with.as_mut().expect("recursive WITH").cte_tables[0];
     expand(cte, clauses, true, Some(columns))?;
     Ok(true)
+}
+
+fn direct_outer_alias<'a>(query: &'a Query, cte: &Cte) -> Result<Option<&'a TableAlias>> {
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Err(unsupported());
+    };
+    let [TableWithJoins { relation, joins }] = select.from.as_slice() else {
+        return Err(unsupported());
+    };
+    let (name, alias) = ordinary_relation(relation)?;
+    if !joins.is_empty() || object_name_parts(name).as_slice() != [ident_value(&cte.alias.name)] {
+        return Err(unsupported());
+    }
+
+    // PostgreSQL excludes generated SEARCH/CYCLE fields from wildcard
+    // expansion in nested references to this CTE. The transformed ordinary
+    // CTE exposes them to all its readers, so only admit the direct reference.
+    struct NestedQuery<'q> {
+        allowed: [&'q Query; 2],
+    }
+
+    impl Visitor for NestedQuery<'_> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            if self
+                .allowed
+                .iter()
+                .any(|allowed| std::ptr::eq(*allowed, query))
+            {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        }
+    }
+
+    if Visit::visit(
+        query,
+        &mut NestedQuery {
+            allowed: [query, cte.query.as_ref()],
+        },
+    )
+    .is_break()
+    {
+        return Err(unsupported());
+    }
+    Ok(alias)
 }
 
 fn bind_arms(db: &BicDb, cte: &Cte, path: Option<&[String]>) -> Result<Vec<Ident>> {
@@ -81,19 +140,7 @@ fn bind_arms(db: &BicDb, cte: &Cte, path: Option<&[String]>) -> Result<Vec<Ident
     if !joins.is_empty() || !plain_wildcard(recursive_options) || cte.query.with.is_some() {
         return Err(unsupported());
     }
-    struct NestedQuery;
-    impl Visitor for NestedQuery {
-        type Break = ();
-
-        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-            ControlFlow::Break(())
-        }
-    }
-    if anchor.into.is_some()
-        || recursive.into.is_some()
-        || Visit::visit(anchor.as_ref(), &mut NestedQuery).is_break()
-        || Visit::visit(recursive.as_ref(), &mut NestedQuery).is_break()
-    {
+    if anchor.into.is_some() || recursive.into.is_some() {
         return Err(unsupported());
     }
 
@@ -215,6 +262,18 @@ fn require_qualifier(
 }
 
 fn plain_relation(factor: &TableFactor) -> Result<(&ObjectName, String)> {
+    let (name, alias) = ordinary_relation(factor)?;
+    if alias.is_some_and(|alias| !alias.columns.is_empty()) {
+        return Err(unsupported());
+    }
+    let alias = alias
+        .map(|alias| ident_value(&alias.name))
+        .or_else(|| object_name_parts(name).pop())
+        .ok_or_else(unsupported)?;
+    Ok((name, alias))
+}
+
+fn ordinary_relation(factor: &TableFactor) -> Result<(&ObjectName, Option<&TableAlias>)> {
     let TableFactor::Table {
         name,
         alias,
@@ -233,18 +292,11 @@ fn plain_relation(factor: &TableFactor) -> Result<(&ObjectName, String)> {
     if !with_hints.is_empty()
         || !partitions.is_empty()
         || !index_hints.is_empty()
-        || alias
-            .as_ref()
-            .is_some_and(|alias| !alias.columns.is_empty() || alias.at.is_some())
+        || alias.as_ref().is_some_and(|alias| alias.at.is_some())
     {
         return Err(unsupported());
     }
-    let alias = alias
-        .as_ref()
-        .map(|alias| ident_value(&alias.name))
-        .or_else(|| object_name_parts(name).pop())
-        .ok_or_else(unsupported)?;
-    Ok((name, alias))
+    Ok((name, alias.as_ref()))
 }
 
 fn base_schema(db: &BicDb, name: &ObjectName, path: Option<&[String]>) -> Result<Arc<TableSchema>> {

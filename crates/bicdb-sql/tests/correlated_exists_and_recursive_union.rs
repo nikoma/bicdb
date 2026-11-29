@@ -160,6 +160,76 @@ fn recursive_wildcard_checks_width_aliases_and_read_privileges() {
 }
 
 #[test]
+fn recursive_wildcard_binds_only_direct_outer_references_with_original_alias_width() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute(
+            "CREATE TABLE graph0(f int, t int, label text);
+             INSERT INTO graph0 VALUES (9, 10, 'public table');
+             CREATE TEMP TABLE graph0(f int, t int, label text);
+             INSERT INTO graph0 VALUES (1, 2, 'arc 1 -> 2'), (1, 3, 'arc 1 -> 3'),
+                 (2, 3, 'arc 2 -> 3'), (1, 4, 'arc 1 -> 4'), (4, 5, 'arc 4 -> 5');",
+        )
+        .unwrap();
+
+    // The original with.sql graph reads the temporary table in both arms.
+    let result = session.execute(RECURSIVE_GRAPH).unwrap();
+    assert_eq!(result.columns, ["f", "t", "label", "seq"]);
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row[3].to_cell())
+            .collect::<Vec<_>>(),
+        [
+            r#"{"(1,2)"}"#,
+            r#"{"(1,2)","(2,3)"}"#,
+            r#"{"(1,3)"}"#,
+            r#"{"(1,4)"}"#,
+            r#"{"(1,4)","(4,5)"}"#,
+            r#"{"(2,3)"}"#,
+            r#"{"(4,5)"}"#,
+        ]
+    );
+
+    let with_outer =
+        |outer: &str| RECURSIVE_GRAPH.replace("SELECT * FROM search_graph ORDER BY seq", outer);
+    let aliased = session
+        .execute(&with_outer(
+            "SELECT s.* FROM search_graph AS s (source) ORDER BY s.seq",
+        ))
+        .unwrap();
+    assert_eq!(aliased.columns, ["source", "t", "label", "seq"]);
+    assert_eq!(aliased.rows, result.rows);
+
+    let error = session
+        .execute(&with_outer(
+            "SELECT s.* FROM search_graph AS s (source, destination, name, renamed_seq)",
+        ))
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "42P10", "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains(r#"table "s" has 3 columns available but 4 columns specified"#),
+        "{error}"
+    );
+    for outer in [
+        "SELECT * FROM (SELECT s.* FROM search_graph s) AS nested",
+        "SELECT s.*, (SELECT s.f) FROM search_graph s",
+        "SELECT s.* FROM search_graph s WHERE EXISTS (SELECT 1)",
+        "SELECT s.* FROM search_graph s ORDER BY (SELECT s.f)",
+        "SELECT s.* FROM search_graph s LIMIT (SELECT 1)",
+        "SELECT s.* FROM search_graph s CROSS JOIN search_graph second",
+    ] {
+        let error = session.execute(&with_outer(outer)).unwrap_err();
+        assert_eq!(error.sqlstate(), "0A000", "{outer}: {error}");
+    }
+}
+
+#[test]
 fn correlated_exists_over_a_table_without_primary_key_is_not_quadratic() {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

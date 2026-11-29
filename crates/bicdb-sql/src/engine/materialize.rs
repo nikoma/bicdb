@@ -4642,7 +4642,7 @@ impl<'db> SqlEngine<'db> {
             }
         }
 
-        let (relation, joins) = self.plan_row_join_order(from, selection)?;
+        let (relation, mut joins) = self.plan_row_join_order(from, selection)?;
         let can_push_join_selection = joins.iter().all(is_reorderable_inner_join);
         let base_pushdown_selection = if can_push_join_selection {
             selection_with_join_transitive_predicates(selection, &relation, &joins)?
@@ -4680,6 +4680,7 @@ impl<'db> SqlEngine<'db> {
         let mut cumulative_inner_selection = can_push_join_selection
             .then(|| selection.cloned())
             .flatten();
+        self.constrain_catalog_index_description_join(&relation, &mut joins, selection);
         for join in &joins {
             self.check_cancellation()?;
             row_set = self.apply_row_join(

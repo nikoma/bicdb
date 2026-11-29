@@ -1270,23 +1270,33 @@ impl SqlSession<'_> {
             insert.returning.is_some() || conflict_reads,
             updates_conflict,
         )?;
-        if insert.on.is_some() {
+        let has_indirection = super::insert_targets::has_insert_indirection(insert);
+        if has_indirection {
+            crate::query_rules::check_insert_indirection_rules(
+                self.db_ref(),
+                levels.iter().map(|(level, _)| level.base.as_str()),
+            )?;
+        }
+        if has_indirection || insert.on.is_some() {
             for (level, _) in levels.iter().take(levels.len() - 1) {
                 if !self.instead_of_triggers(&level.base, "insert")?.is_empty() {
-                    return Err(unsupported(
-                        "ON CONFLICT through nested INSTEAD OF triggers is not supported",
-                    ));
+                    let message = if has_indirection {
+                        "INSERT indirection through INSTEAD OF triggers is unsupported"
+                    } else {
+                        "ON CONFLICT through nested INSTEAD OF triggers is not supported"
+                    };
+                    return Err(unsupported(message));
                 }
             }
-            if updates_conflict
-                && levels
-                    .iter()
-                    .any(|(level, _)| level.qualifier == "excluded")
-            {
-                return Err(unsupported(
-                    "ON CONFLICT on a view over a relation named excluded is not supported",
-                ));
-            }
+        }
+        if updates_conflict
+            && levels
+                .iter()
+                .any(|(level, _)| level.qualifier == "excluded")
+        {
+            return Err(unsupported(
+                "ON CONFLICT on a view over a relation named excluded is not supported",
+            ));
         }
         let mut statement = insert.clone();
         let mut target = match &insert.table_alias {
@@ -1294,11 +1304,18 @@ impl SqlSession<'_> {
             None => levels[0].0.short.clone(),
         };
         statement.table_alias = None;
-        let mut columns: Vec<String> = insert
+        let mut columns = insert
             .columns
             .iter()
-            .map(|name| object_name_parts(name).last().cloned().unwrap_or_default())
-            .collect();
+            .map(|name| {
+                let name = object_name_parts(name).pop().unwrap_or_default();
+                let target = crate::parse_compat_postfix::split_insert_target(&name)?;
+                Ok(match target {
+                    Some((base, suffix)) => (base, Some(suffix.to_string())),
+                    None => (name, None),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         if columns.is_empty() && insert.source.is_some() {
             let count = insert
                 .source
@@ -1310,7 +1327,7 @@ impl SqlSession<'_> {
                 .columns
                 .iter()
                 .take(count)
-                .map(|column| column.name.clone())
+                .map(|column| (column.name.clone(), None))
                 .collect();
         }
         let mut chain = Chain {
@@ -1336,12 +1353,12 @@ impl SqlSession<'_> {
                     view_visibility.push((level.short.clone(), selection.clone()));
                 }
             }
-            let mut mapped = Vec::with_capacity(columns.len());
-            for column in &columns {
+            let mut whole_columns = BTreeSet::new();
+            for (column, suffix) in &mut columns {
                 let Some(found) = level
                     .columns
                     .iter()
-                    .find(|candidate| &candidate.name == column)
+                    .find(|candidate| candidate.name == *column)
                 else {
                     return Err(SqlError::UndefinedColumn {
                         table: level.short.clone(),
@@ -1351,14 +1368,13 @@ impl SqlSession<'_> {
                 let Some(base_column) = &found.base_column else {
                     return Err(column_not_updatable(ViewDml::Insert, column, &level.short));
                 };
-                if mapped.contains(base_column) {
+                if suffix.is_none() && !whole_columns.insert(base_column) {
                     return Err(SqlError::InvalidSql(format!(
                         "multiple assignments to same column \"{base_column}\""
                     )));
                 }
-                mapped.push(base_column.clone());
+                *column = base_column.clone();
             }
-            columns = mapped;
             if let Some(items) = &returning {
                 returning =
                     Some(self.substitute_returning(level, &target, items, returning_expression)?);
@@ -1381,8 +1397,18 @@ impl SqlSession<'_> {
             });
         }
         statement.columns = columns
-            .iter()
-            .map(|column| ObjectName::from(vec![Ident::with_quote('"', column.clone())]))
+            .into_iter()
+            .map(|(column, suffix)| {
+                let column = match suffix {
+                    Some(suffix) => {
+                        let base = Ident::with_quote('"', column);
+                        let prefix = crate::parse_compat_postfix::INSERT_TARGET_PREFIX;
+                        format!("{prefix}{base}{suffix}")
+                    }
+                    None => column,
+                };
+                ObjectName::from(vec![Ident::with_quote('"', column)])
+            })
             .collect();
         let user_columns = returning.as_ref().map(Vec::len);
         let mut items = returning.unwrap_or_default();

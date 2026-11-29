@@ -105,6 +105,8 @@ pub(crate) const PAGED_CONCURRENT_SQL_INDEX_IDENTITY_V1: &str =
 pub(crate) const PAGED_CONCURRENT_SQL_INDEX_PUBLISHED_V1: &str =
     "paged_concurrent_sql_index_published_v1";
 pub(crate) const PAGED_CONCURRENT_SQL_INDEX_DROP_V1: &str = "paged_concurrent_sql_index_drop_v1";
+pub(crate) const PAGED_ORDINARY_INDEX_CONCURRENT_DROP_V1: &str =
+    "paged_ordinary_index_concurrent_drop_v1";
 pub(crate) const PAGED_MANAGED_INDEX_REINDEX_V1: &str = "paged_managed_index_reindex_v1";
 
 pub(crate) fn enable_paged_btree_build_writer_fence(
@@ -203,6 +205,18 @@ pub(crate) fn enable_paged_concurrent_sql_index_drop(
     )
 }
 
+pub(crate) fn enable_paged_ordinary_index_concurrent_drop(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_ORDINARY_INDEX_CONCURRENT_DROP_V1,
+        "paged_ordinary_index_concurrent_drop.format_fence",
+    )
+}
+
 pub(crate) fn enable_paged_managed_index_reindex(
     root: &Path,
     health: &bicdb_page::DurabilityHealth,
@@ -256,6 +270,7 @@ const KNOWN_FEATURE_FLAGS: &[&str] = &[
     PAGED_CONCURRENT_SQL_INDEX_IDENTITY_V1,
     PAGED_CONCURRENT_SQL_INDEX_PUBLISHED_V1,
     PAGED_CONCURRENT_SQL_INDEX_DROP_V1,
+    PAGED_ORDINARY_INDEX_CONCURRENT_DROP_V1,
     PAGED_MANAGED_INDEX_REINDEX_V1,
     SQL_CITEXT_HEAP_V1_FEATURE_FLAG,
     SQL_CITEXT_BTREE_V1_FEATURE_FLAG,

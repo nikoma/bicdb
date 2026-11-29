@@ -3866,6 +3866,7 @@ pub(crate) fn is_virtual_table(table: &str) -> bool {
             | "pg_catalog.pg_database"
             | "pg_catalog.pg_default_acl"
             | "pg_catalog.pg_extension"
+            | "pg_catalog.pg_available_extensions"
             | "pg_catalog.pg_namespace"
             | "pg_catalog.pg_class"
             | "pg_catalog.pg_attribute"
@@ -3889,6 +3890,7 @@ pub(crate) fn is_virtual_table(table: &str) -> bool {
             | "pg_catalog.pg_shseclabel"
             | "pg_catalog.pg_seclabels"
             | "pg_catalog.pg_cursors"
+            | "pg_catalog.pg_prepared_statements"
             | "pg_catalog.pg_aggregate"
             | "pg_catalog.pg_attrdef"
             | "pg_catalog.pg_rewrite"
@@ -3942,6 +3944,7 @@ pub(crate) fn is_virtual_table(table: &str) -> bool {
             | "pg_database"
             | "pg_default_acl"
             | "pg_extension"
+            | "pg_available_extensions"
             | "pg_namespace"
             | "pg_class"
             | "pg_attribute"
@@ -3966,6 +3969,7 @@ pub(crate) fn is_virtual_table(table: &str) -> bool {
             | "pg_shseclabel"
             | "pg_seclabels"
             | "pg_cursors"
+            | "pg_prepared_statements"
             | "pg_aggregate"
             | "pg_attrdef"
             | "pg_rewrite"
@@ -4122,6 +4126,7 @@ pub(crate) fn virtual_rows(db: &BicDb, table: &str) -> Result<Vec<BTreeMap<Strin
             Ok(rows)
         }
         "pg_extension" => pg_extension_rows(db),
+        "pg_available_extensions" => pg_available_extension_rows(db),
         "pg_class" => pg_class_rows(db),
         "pg_attribute" => pg_attribute_rows(db),
         "pg_type" => pg_type_rows_for_db(db),
@@ -4212,6 +4217,7 @@ pub(crate) fn virtual_rows(db: &BicDb, table: &str) -> Result<Vec<BTreeMap<Strin
         "pg_publication" | "pg_publication_rel" | "pg_publication_namespace" => Ok(Vec::new()),
         "pg_timezone_names" => Ok(pg_timezone_names_rows()),
         "pg_cursors" => Ok(crate::session::pg_cursors_rows()),
+        "pg_prepared_statements" => Ok(crate::prepared_statement_catalog::rows()),
         "pg_aggregate" => crate::user_aggregates::pg_aggregate_rows(db),
         "pg_statistic_ext" => crate::stats_ext::pg_statistic_ext_rows(db),
         "pg_settings" => Ok(pg_settings_rows()),
@@ -5247,6 +5253,18 @@ pub(crate) fn virtual_table_columns(table: &str) -> Option<Vec<String>> {
                 .map(|(name, _)| name.to_string())
                 .collect(),
         ),
+        "pg_prepared_statements" => Some(
+            crate::prepared_statement_catalog::COLUMNS
+                .iter()
+                .map(|(name, _)| name.to_string())
+                .collect(),
+        ),
+        "pg_available_extensions" => Some(
+            PG_AVAILABLE_EXTENSION_COLUMNS
+                .iter()
+                .map(|(name, _)| name.to_string())
+                .collect(),
+        ),
         "pg_cursors" => Some(
             crate::session::PG_CURSORS_COLUMNS
                 .iter()
@@ -5932,6 +5950,8 @@ pub(crate) fn virtual_table_column_types(table: &str) -> Option<Vec<(String, Opt
             ("relpartbound", "pg_node_tree"),
         ],
         "pg_cursors" => &crate::session::PG_CURSORS_COLUMNS,
+        "pg_prepared_statements" => &crate::prepared_statement_catalog::COLUMNS,
+        "pg_available_extensions" => &PG_AVAILABLE_EXTENSION_COLUMNS,
         "pg_aggregate" => &crate::user_aggregates::PG_AGGREGATE_COLUMNS,
         "pg_statistic_ext" => &crate::stats_ext::PG_STATISTIC_EXT_COLUMNS,
         "pg_timezone_names" => &[

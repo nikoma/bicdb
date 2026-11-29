@@ -338,6 +338,10 @@ pub(crate) use virtual_tables::*;
 mod broker_fns;
 mod eval;
 mod pg_hash;
+mod prepared_statement_catalog;
+pub use prepared_statement_catalog::{
+    PreparedStatementCatalog, PreparedStatementCatalogEntry, PreparedStatementCatalogScope,
+};
 mod routine_outcome;
 pub(crate) use broker_fns::{broker_function_pg_type, eval_broker_function_value};
 pub(crate) use eval::*;

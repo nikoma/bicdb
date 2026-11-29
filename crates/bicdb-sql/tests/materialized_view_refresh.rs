@@ -128,3 +128,87 @@ fn refresh_requires_ownership_and_rolls_back() {
     let error = session.execute("REFRESH MATERIALIZED VIEW mv").unwrap_err();
     assert_eq!(error.sqlstate(), "42501");
 }
+
+#[test]
+fn drop_materialized_view_matches_kind_dependencies_and_rollback() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute(
+            "CREATE TABLE src(a int);
+             INSERT INTO src VALUES (42);
+             CREATE MATERIALIZED VIEW stored_rows AS SELECT a FROM src;
+             CREATE VIEW projected AS SELECT a FROM stored_rows",
+        )
+        .unwrap();
+    for statement in [
+        "DROP VIEW stored_rows",
+        "DROP MATERIALIZED VIEW projected",
+        "DROP MATERIALIZED VIEW src",
+    ] {
+        assert_eq!(
+            session.execute(statement).unwrap_err().sqlstate(),
+            "42809",
+            "{statement}"
+        );
+    }
+    assert_eq!(
+        session
+            .execute("DROP MATERIALIZED VIEW stored_rows")
+            .unwrap_err()
+            .sqlstate(),
+        "2BP01"
+    );
+    assert_eq!(
+        session.execute("DROP TABLE src").unwrap_err().sqlstate(),
+        "2BP01"
+    );
+
+    session.execute("BEGIN").unwrap();
+    assert_eq!(
+        session
+            .execute("DROP MATERIALIZED VIEW stored_rows CASCADE")
+            .unwrap()
+            .command_tag
+            .as_deref(),
+        Some("DROP MATERIALIZED VIEW")
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT to_regclass('stored_rows') IS NULL, to_regclass('projected') IS NULL"
+        ),
+        [[SqlValue::Bool(true), SqlValue::Bool(true)]]
+    );
+    session.execute("ROLLBACK").unwrap();
+    assert_eq!(rows(&mut session, "SELECT a FROM projected"), [[int(42)]]);
+
+    session.execute("DROP TABLE src CASCADE").unwrap();
+    let skipped = session
+        .execute("DROP MATERIALIZED VIEW IF EXISTS stored_rows")
+        .unwrap();
+    assert_eq!(
+        skipped.command_tag.as_deref(),
+        Some("DROP MATERIALIZED VIEW")
+    );
+    assert!(skipped.notices.iter().any(|notice| notice
+        .message
+        .contains("materialized view \"stored_rows\" does not exist")));
+}
+
+#[test]
+fn schema_cascade_reports_materialized_view_kind() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute("CREATE SCHEMA mat_scope; CREATE MATERIALIZED VIEW mat_scope.m AS SELECT 1 AS n")
+        .unwrap();
+
+    let result = session.execute("DROP SCHEMA mat_scope CASCADE").unwrap();
+    assert!(result
+        .notices
+        .iter()
+        .any(|notice| { notice.message == "drop cascades to materialized view mat_scope.m" }));
+}

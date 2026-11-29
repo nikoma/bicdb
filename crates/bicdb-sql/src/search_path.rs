@@ -247,10 +247,13 @@ pub(crate) fn binding_path_with_temp(
         {
             continue;
         }
-        if schema == "public" && public_exists {
-            schemas.push(schema);
-        } else if load_namespace(db, &schema)?.is_some() {
-            other = true;
+        let exists = if schema == "public" {
+            public_exists
+        } else {
+            load_namespace(db, &schema)?.is_some()
+        };
+        if exists && role_can_use_schema(db, &user, &schema)? {
+            other |= schema != "public";
             schemas.push(schema);
         }
     }
@@ -272,6 +275,86 @@ fn ident_name(ident: &Ident) -> String {
         ident.value.clone()
     } else {
         ident.value.to_ascii_lowercase()
+    }
+}
+
+/// Qualified names also require USAGE when a statement binds its own
+/// relations. A stored view's definition already bound its sources at CREATE
+/// time, so checking the caller's statement does not revisit those sources.
+pub(crate) fn require_relation_namespace_usage(
+    db: &BicDb,
+    gucs: &HashMap<String, String>,
+    statement: &Statement,
+) -> Result<()> {
+    if let Some(role) = namespace_usage_role(gucs) {
+        require_relation_namespace_usage_as(db, &role, statement)?;
+    }
+    Ok(())
+}
+
+fn namespace_usage_role(gucs: &HashMap<String, String>) -> Option<String> {
+    if gucs
+        .get("bicdb.sql_profile")
+        .is_some_and(|profile| profile != oracle::POSTGRES_PROFILE)
+    {
+        return None;
+    }
+    let role = current_user_from_gucs(gucs);
+    (role != BOOTSTRAP_ROLE_NAME).then_some(role)
+}
+
+fn require_relation_namespace_usage_as(
+    db: &BicDb,
+    role: &str,
+    statement: &Statement,
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    let mut check = |name: &ObjectName| {
+        let Some(schema) = name.0.iter().rev().nth(1).and_then(|part| part.as_ident()) else {
+            return ControlFlow::Continue(());
+        };
+        let schema = ident_name(schema);
+        if !seen.insert(schema.clone()) {
+            return ControlFlow::Continue(());
+        }
+        let result = (|| {
+            if (matches!(schema.as_str(), "pg_catalog" | "information_schema")
+                || load_namespace(db, &schema)?.is_some())
+                && !role_can_use_schema(db, role, &schema)?
+            {
+                return Err(SqlError::BicDb(BicDbError::Authorization(format!(
+                    "permission denied for schema {schema}"
+                ))));
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(error) => ControlFlow::Break(error),
+        }
+    };
+    let result = match statement {
+        Statement::Query(_)
+        | Statement::Insert(_)
+        | Statement::Update(_)
+        | Statement::Delete(_)
+        | Statement::Merge(_) => sqlparser::ast::visit_relations(statement, &mut check),
+        Statement::CreateView(view) => sqlparser::ast::visit_relations(&view.query, &mut check),
+        Statement::CreateTable(table) => {
+            if let Some(query) = &table.query {
+                sqlparser::ast::visit_relations(query, &mut check)
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+        Statement::Explain { statement, .. } | Statement::Prepare { statement, .. } => {
+            return require_relation_namespace_usage_as(db, role, statement);
+        }
+        _ => ControlFlow::Continue(()),
+    };
+    match result {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(error) => Err(error),
     }
 }
 
@@ -623,7 +706,16 @@ fn insert_at_positions(
 /// when nothing changed (or the text is not ordinary SQL, which then runs as
 /// before).
 pub(crate) fn bind_sql_text(db: &BicDb, sql: &str, path: &[String]) -> Result<Option<String>> {
-    bind_sql_text_with(db, sql, path, |text, _| Ok(text))
+    bind_sql_text_with_role(db, sql, path, None)
+}
+
+fn bind_sql_text_with_role(
+    db: &BicDb,
+    sql: &str,
+    path: &[String],
+    role: Option<&str>,
+) -> Result<Option<String>> {
+    bind_sql_text_with(db, sql, path, role, |text, _| Ok(text))
 }
 
 /// Rebind a CREATE TABLE that became parseable after a compatibility
@@ -633,7 +725,7 @@ pub(crate) fn bind_create_table_text(
     sql: &str,
     path: &[String],
 ) -> Result<Option<(String, String)>> {
-    bind_sql_text_with(db, sql, path, |text, statements| {
+    bind_sql_text_with(db, sql, path, None, |text, statements| {
         let [Statement::CreateTable(create)] = statements else {
             return Err(SqlError::InvalidSql(
                 "expected CREATE TABLE after rewrite".into(),
@@ -647,6 +739,7 @@ fn bind_sql_text_with<T>(
     db: &BicDb,
     sql: &str,
     path: &[String],
+    role: Option<&str>,
     output: impl FnOnce(String, &[Statement]) -> Result<T>,
 ) -> Result<Option<T>> {
     // Lock strengths sqlparser lacks become the stronger ones it parses, as
@@ -670,6 +763,11 @@ fn bind_sql_text_with<T>(
             statements
         }
     };
+    if let Some(role) = role {
+        for statement in &statements {
+            require_relation_namespace_usage_as(db, role, statement)?;
+        }
+    }
     // Routine bodies bind when they execute, with the caller's path; DDL
     // that defines them is left verbatim.
     if statements.iter().any(|statement| {
@@ -978,10 +1076,7 @@ pub fn bind_session_sql(
     sql: &str,
     gucs: &HashMap<String, String>,
 ) -> Result<Option<String>> {
-    match binding_path(db, gucs)? {
-        Some(path) => bind_sql_text(db, sql, &path),
-        None => Ok(None),
-    }
+    bind_session_sql_with_temp(db, sql, gucs, None)
 }
 
 /// [`bind_session_sql`] for a connection with temporary schema `temp`.
@@ -992,10 +1087,15 @@ pub fn bind_session_sql_with_temp(
     temp: Option<&str>,
 ) -> Result<Option<String>> {
     let _temp_scope = TempSchemaScope::enter(temp);
-    match binding_path_with_temp(db, gucs, temp)? {
-        Some(path) => bind_sql_text(db, sql, &path),
-        None => Ok(None),
+    let path = binding_path_with_temp(db, gucs, temp)?;
+    let role = sql
+        .contains('.')
+        .then(|| namespace_usage_role(gucs))
+        .flatten();
+    if path.is_none() && role.is_none() {
+        return Ok(None);
     }
+    bind_sql_text_with_role(db, sql, path.as_deref().unwrap_or(&[]), role.as_deref())
 }
 
 /// `current_schema`: the first existing schema, or NULL for an empty path.

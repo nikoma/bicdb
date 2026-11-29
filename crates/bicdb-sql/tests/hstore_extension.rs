@@ -56,3 +56,48 @@ fn hstore_type_operators_and_lifecycle() {
         .unwrap();
     assert!(sql.execute("SELECT 'a=>1'::hstore").is_err());
 }
+
+#[test]
+fn available_extensions_reports_native_defaults_and_installation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let mut sql = SqlSession::new(&mut db);
+    let query = "SELECT name, default_version, installed_version
+                 FROM pg_catalog.pg_available_extensions
+                 WHERE name IN ('hstore','plpgsql') ORDER BY name";
+    let initial = sql.execute(query).unwrap();
+    assert_eq!(
+        initial.column_types,
+        [
+            Some("name".into()),
+            Some("text".into()),
+            Some("text".into())
+        ]
+    );
+    assert_eq!(
+        initial.rows,
+        [
+            [
+                SqlValue::String("hstore".into()),
+                SqlValue::String("1.8".into()),
+                SqlValue::Null
+            ],
+            [
+                SqlValue::String("plpgsql".into()),
+                SqlValue::String("1.0".into()),
+                SqlValue::String("1.0".into())
+            ],
+        ]
+    );
+    sql.execute("CREATE EXTENSION hstore").unwrap();
+    let installed = sql.execute(query).unwrap();
+    assert_eq!(installed.rows[0][2], SqlValue::String("1.8".into()));
+    assert_eq!(
+        sql.execute("SELECT extversion FROM pg_extension WHERE extname='hstore'")
+            .unwrap()
+            .rows,
+        [[SqlValue::String("1.8".into())]]
+    );
+    sql.execute("DROP EXTENSION hstore").unwrap();
+    assert_eq!(sql.execute(query).unwrap().rows, initial.rows);
+}

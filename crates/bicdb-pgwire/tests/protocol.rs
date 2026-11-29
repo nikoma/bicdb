@@ -2024,6 +2024,80 @@ fn simple_query_sql_prepare_execute_and_deallocate_are_supported() {
 }
 
 #[test]
+fn prepared_statements_catalog_tracks_sql_and_wire_statement_lifetimes() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let path = dir.path().to_path_buf();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        bicdb_pgwire::handle_client(stream, path).unwrap();
+    });
+
+    let mut client = TcpStream::connect(address).unwrap();
+    startup(&mut client);
+    read_until_ready(&mut client);
+    let listing = "SELECT name, parameter_types, result_types, from_sql,
+                          generic_plans, custom_plans
+                   FROM pg_catalog.pg_prepared_statements ORDER BY name";
+    send_query(&mut client, listing);
+    assert!(read_query_rows(&mut client).is_empty());
+
+    let prepare_sql = "PREPARE catalog_sql(oid) AS SELECT $1, 'value'::text;";
+    send_query(&mut client, prepare_sql);
+    assert!(read_query_rows(&mut client).is_empty());
+    send_parse(&mut client, "catalog_wire", "SELECT 7::bigint", &[]);
+    send_parse(&mut client, "", "SELECT 1", &[]);
+    send_sync(&mut client);
+    let (events, _) = read_tags_until_ready(&mut client);
+    assert_eq!(events.iter().filter(|event| **event == b'1').count(), 2);
+
+    send_query(&mut client, listing);
+    let (before, oids) = read_query_rows_and_oids(&mut client);
+    assert_eq!(oids, [25, 2211, 2211, 16, 20, 20]);
+    assert_eq!(
+        before,
+        [
+            ["catalog_sql", "{oid}", "{oid,text}", "t", "0", "0"],
+            ["catalog_wire", "{}", "{bigint}", "f", "0", "0"],
+        ]
+    );
+    send_query(
+        &mut client,
+        "SELECT statement, prepare_time IS NOT NULL
+         FROM pg_prepared_statements WHERE name = 'catalog_sql'",
+    );
+    assert_eq!(read_query_rows(&mut client), [[prepare_sql, "t"]]);
+
+    send_query(&mut client, "EXECUTE catalog_sql(42);");
+    assert_eq!(read_query_rows(&mut client), [["42", "value"]]);
+    send_bind(&mut client, "", "catalog_wire", &[]);
+    send_execute(&mut client, "");
+    send_sync(&mut client);
+    assert_eq!(read_query_rows(&mut client), [["7"]]);
+
+    send_query(&mut client, listing);
+    assert_eq!(
+        read_query_rows(&mut client),
+        [
+            ["catalog_sql", "{oid}", "{oid,text}", "t", "0", "1"],
+            ["catalog_wire", "{}", "{bigint}", "f", "1", "0"],
+        ]
+    );
+    send_close(&mut client, b'S', "catalog_wire");
+    send_sync(&mut client);
+    let (events, _) = read_tags_until_ready(&mut client);
+    assert!(events.contains(&b'3'));
+    send_query(&mut client, "DEALLOCATE ALL");
+    assert!(read_query_rows(&mut client).is_empty());
+    send_query(&mut client, listing);
+    assert!(read_query_rows(&mut client).is_empty());
+
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn sql_prepare_keeps_quotes_in_literals() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

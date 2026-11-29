@@ -97,7 +97,8 @@ use bicdb_sql::{
     split_sql_statements, DatabaseDdl, PgBinaryCodec, PgBitString, PgCanonicalValue, PgDate,
     PgFloat8, PgGeometric, PgInterval, PgIpAddress, PgMacAddress, PgNetwork, PgNetworkKind,
     PgNumeric, PgPoint, PgRange, PgRangeBound, PgSnapshot, PgTime, PgTimeTz, PgTimestamp,
-    PgTsQuery, PgTsVector, SqlError, SqlErrorField, SqlResult, SqlRowStream, SqlSession,
+    PgTsQuery, PgTsVector, PreparedStatementCatalog, PreparedStatementCatalogEntry,
+    PreparedStatementCatalogScope, SqlError, SqlErrorField, SqlResult, SqlRowStream, SqlSession,
     SqlSessionCatalogCache, SqlSessionDdlUndoLog, SqlSessionGucState, SqlSessionRuntime, SqlValue,
     TransactionControl, POSTGRES_COMPATIBILITY_VERSION, POSTGRES_COMPATIBILITY_VERSION_NUM,
 };
@@ -2816,6 +2817,9 @@ fn handle_frontend_message(
         }
         b'P' => match parse_message(&payload, server, state) {
             Ok(parsed) => {
+                if let Some(entry) = parsed.catalog_entry {
+                    state.prepared_catalog.insert(parsed.name.clone(), entry);
+                }
                 state.prepared.insert(parsed.name, parsed.statement);
                 parse_complete(stream)?;
             }
@@ -2832,15 +2836,20 @@ fn handle_frontend_message(
             }
         },
         b'B' => match bind_message_for_connection(&payload, server, state).and_then(
-            |(portal_name, portal, has_parameters)| {
+            |(portal_name, portal, has_parameters, statement_name)| {
                 acquire_postgres_statement_snapshot(server, state, None, || {
                     has_parameters
                         || bicdb_sql::postgres_parse_requires_snapshot(&portal.source_sql)
                 })?;
-                Ok((portal_name, portal))
+                Ok((portal_name, portal, has_parameters, statement_name))
             },
         ) {
-            Ok((portal_name, portal)) => {
+            Ok((portal_name, portal, has_parameters, statement_name)) => {
+                if !statement_name.is_empty() {
+                    state
+                        .prepared_catalog
+                        .record_plan(&statement_name, !has_parameters);
+                }
                 state.portals.insert(portal_name, portal);
                 bind_complete(stream)?;
             }
@@ -3275,6 +3284,7 @@ struct ConnectionState {
     savepoints: Vec<SavepointMark>,
     active_request_bytes: usize,
     prepared: FxHashMap<String, PreparedStatement>,
+    prepared_catalog: PreparedStatementCatalog,
     portals: FxHashMap<String, Portal>,
     session_state: SqlSessionGucState,
     reported_interval_style: String,
@@ -3409,6 +3419,7 @@ impl ConnectionState {
             savepoints: Vec::new(),
             active_request_bytes: 0,
             prepared: FxHashMap::default(),
+            prepared_catalog: PreparedStatementCatalog::default(),
             portals: FxHashMap::default(),
             session_state: SqlSessionGucState::from_session_gucs(session_gucs),
             reported_interval_style: "postgres".into(),
@@ -3525,6 +3536,7 @@ impl ConnectionState {
             .map(CopyInState::memory_estimate)
             .unwrap_or_default();
         prepared
+            .saturating_add(self.prepared_catalog.memory_estimate())
             .saturating_add(portals)
             .saturating_add(buffered)
             .saturating_add(shared_role_ddl)
@@ -3543,6 +3555,7 @@ impl ConnectionState {
 struct ParsedStatementMessage {
     name: String,
     statement: PreparedStatement,
+    catalog_entry: Option<PreparedStatementCatalogEntry>,
 }
 
 enum QueryFlow {
@@ -4354,6 +4367,7 @@ fn execute_sql_prepared_statement_query(
                     name,
                     param_type_oids,
                     statement_sql,
+                    sql,
                 )?;
                 return Ok(Some(SqlPreparedStatementResult {
                     result: SqlResult::command("PREPARE"),
@@ -4404,6 +4418,7 @@ fn execute_sql_prepared_statement_query(
                 name,
                 param_type_oids,
                 source.unwrap_or_else(|| bicdb_sql::sql_text::sql_text(&*statement)),
+                sql,
             )?;
             Ok(Some(SqlPreparedStatementResult {
                 result: SqlResult::command("PREPARE"),
@@ -4458,6 +4473,7 @@ fn execute_sql_prepared_statement_query(
                 }
                 None => substitute_parameters(&prepared.sql, &params)?,
             };
+            state.prepared_catalog.record_plan(&name, params.is_empty());
             let result = match explain_prefix {
                 Some(prefix) => {
                     execute_server_sql_with_options(server, state, &format!("{prefix}{sql}"), true)?
@@ -4473,8 +4489,10 @@ fn execute_sql_prepared_statement_query(
             let name = sql_prepared_name_from_ident(name);
             if name.eq_ignore_ascii_case("all") {
                 state.prepared.clear();
+                state.prepared_catalog.clear();
             } else {
                 state.prepared.remove(&name);
+                state.prepared_catalog.remove(&name);
             }
             Ok(Some(SqlPreparedStatementResult {
                 result: SqlResult::command("DEALLOCATE"),
@@ -4491,6 +4509,7 @@ fn register_sql_prepared_statement(
     name: String,
     mut param_type_oids: Vec<i32>,
     sql: String,
+    source_sql: &str,
 ) -> Result<()> {
     if !bicdb_sql::oracle::is_oracle_profile(&server.config.sql_profile) {
         if state.prepared.contains_key(&name) {
@@ -4506,16 +4525,33 @@ fn register_sql_prepared_statement(
         let temp_schema = bicdb_sql::temp_schema_for_backend(
             i32::try_from(state.connection_id).unwrap_or(i32::MAX),
         );
-        let inferred = state.catalog_cache.with_schema_cache(&db, || {
-            let bound = bicdb_sql::search_path::bind_session_sql_with_temp(
-                &db,
-                &sql,
-                state.session_state.session_gucs(),
-                Some(&temp_schema),
-            )?;
-            infer_parameter_types(&db, bound.as_deref().unwrap_or(&sql))
-        })?;
-        param_type_oids = resolve_parameter_type_oids(&db, param_type_oids, inferred)?;
+        let result_oids = state
+            .catalog_cache
+            .with_schema_cache(&db, || -> Result<_> {
+                let bound = bicdb_sql::search_path::bind_session_sql_with_temp(
+                    &db,
+                    &sql,
+                    state.session_state.session_gucs(),
+                    Some(&temp_schema),
+                )?;
+                let bound = bound.as_deref().unwrap_or(&sql);
+                let inferred = infer_parameter_types(&db, bound)?;
+                param_type_oids = resolve_parameter_type_oids(
+                    &db,
+                    std::mem::take(&mut param_type_oids),
+                    inferred,
+                )?;
+                Ok(prepared_catalog_result_oids(&db, bound, &param_type_oids))
+            })?;
+        state.prepared_catalog.insert(
+            name.clone(),
+            PreparedStatementCatalogEntry::new(
+                source_sql.to_string(),
+                param_type_oids.clone(),
+                result_oids,
+                true,
+            ),
+        );
     }
     state.prepared.insert(
         name,
@@ -5566,6 +5602,7 @@ fn execute_server_sql_with_options_normalized(
     normalized: &str,
     enforce_max_result_rows: bool,
 ) -> Result<SqlResult> {
+    let _prepared_catalog = PreparedStatementCatalogScope::enter(&state.prepared_catalog);
     if [
         "create role ",
         "create user ",
@@ -5986,6 +6023,7 @@ fn execute_server_sql_with_options_normalized(
     let shared_role_ddl = shared_role_ddl_statements(sql);
     if normalized == "discard all" {
         state.prepared.clear();
+        state.prepared_catalog.clear();
         state.portals.clear();
         state.catalog_cache = SqlSessionCatalogCache::default();
     }

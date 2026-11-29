@@ -2,6 +2,34 @@
 //! unchanged — a separate `impl` block on the same type.
 use super::*;
 
+struct DependentView {
+    name: String,
+    materialized: bool,
+    source: String,
+}
+
+fn view_kind(materialized: bool) -> &'static str {
+    if materialized {
+        "materialized view"
+    } else {
+        "view"
+    }
+}
+
+impl DependentView {
+    fn description(&self) -> String {
+        format!(
+            "{} {}",
+            view_kind(self.materialized),
+            catalog_display_name(&self.name)
+        )
+    }
+
+    fn detail(&self) -> String {
+        format!("{} depends on {}", self.description(), self.source)
+    }
+}
+
 fn validate_index_columns(index: &CreateIndex, columns: &[ColumnSchema]) -> Result<()> {
     let check = |ident: &Ident| {
         let name = ident_value(ident);
@@ -849,8 +877,8 @@ impl<'db> SqlSession<'db> {
             self.drop_table_inbound_foreign_keys(schema, dropping, cascade, &views)?;
             if cascade {
                 // Dependents first: a view is dropped after the views on it.
-                for (view, _) in views.iter().rev() {
-                    self.delete_session_view(view)?;
+                for view in views.iter().rev() {
+                    self.delete_session_view(&view.name)?;
                 }
             }
             self.drop_table_row_type_dependents(schema, cascade)?;
@@ -1033,77 +1061,15 @@ impl<'db> SqlSession<'db> {
                 }
                 Ok(SqlResult::command("DROP TYPE"))
             }
-            ObjectType::View => {
-                let dropping = names
-                    .iter()
-                    .map(relation_name)
-                    .collect::<Result<Vec<_>>>()?;
-                for name in names {
-                    let view = relation_name(name)?;
-                    // Same hole the DROP TABLE gate above closed, left open on
-                    // the sibling branch: any authenticated role could destroy
-                    // any tenant's view.
-                    if let Some(loaded) = load_view(self.db_ref(), &view)? {
-                        let owner = loaded.owner.unwrap_or_else(current_role_name);
-                        self.require_object_ownership(&owner, &format!("view {view}"), "drop it")?;
-                    }
-                    if load_view(self.db_ref(), &view)?.is_some() {
-                        let dependents = self.views_depending_on_table(&view, "view", &dropping)?;
-                        if !dependents.is_empty() {
-                            let shown = catalog_display_name(&view);
-                            if !cascade {
-                                return Err(SqlError::coded(
-                                    "2BP01",
-                                    format!(
-                                        "cannot drop view {shown} because other objects depend on it"
-                                    ),
-                                    Some(
-                                        dependents
-                                            .iter()
-                                            .map(|(dependent, on)| {
-                                                format!(
-                                                    "view {} depends on {on}",
-                                                    catalog_display_name(dependent)
-                                                )
-                                            })
-                                            .collect::<Vec<_>>()
-                                            .join("\n"),
-                                    ),
-                                    Some(
-                                        "Use DROP ... CASCADE to drop the dependent objects too."
-                                            .to_string(),
-                                    ),
-                                ));
-                            }
-                            crate::statement_context::notice_drop_cascades(
-                                &dependents
-                                    .iter()
-                                    .map(|(dependent, _)| {
-                                        format!("view {}", catalog_display_name(dependent))
-                                    })
-                                    .collect::<Vec<_>>(),
-                            );
-                            for (dependent, _) in dependents.iter().rev() {
-                                self.delete_session_view(dependent)?;
-                            }
-                        }
-                    }
-                    let existed = self.delete_session_view(&view)?;
-                    if !existed && !if_exists {
-                        return Err(SqlError::InvalidCollection(view));
-                    }
-                    if !existed {
-                        crate::statement_context::notice_skipping_missing(
-                            "view",
-                            &relation_name_for_message(&view),
-                        );
-                    }
+            ObjectType::View => self.execute_drop_views(names, if_exists, cascade, Some(false)),
+            ObjectType::MaterializedView => {
+                if oracle::is_oracle_database(self.db_ref())? {
+                    return Err(SqlError::Unsupported(
+                        "MATERIALIZED VIEW is not supported".to_string(),
+                    ));
                 }
-                Ok(SqlResult::command("DROP VIEW"))
+                self.execute_drop_views(names, if_exists, cascade, Some(true))
             }
-            ObjectType::MaterializedView => Err(SqlError::Unsupported(
-                "MATERIALIZED VIEW is not supported".to_string(),
-            )),
             ObjectType::Role | ObjectType::User => {
                 self.require_role_management_privilege("drop roles")?;
                 let mut roles_to_drop = Vec::new();
@@ -1245,6 +1211,122 @@ impl<'db> SqlSession<'db> {
     /// its tables, views, sequences, routines and types with it. Every schema
     /// and contained object is checked before anything is dropped, so a
     /// refused statement leaves the catalog unchanged.
+    fn execute_drop_views(
+        &mut self,
+        names: &[ObjectName],
+        if_exists: bool,
+        cascade: bool,
+        expected_materialized: Option<bool>,
+    ) -> Result<SqlResult> {
+        let dropping = names
+            .iter()
+            .map(relation_name)
+            .collect::<Result<Vec<_>>>()?;
+        let expected_kind = view_kind(expected_materialized.unwrap_or(false));
+        let postgres = !oracle::is_oracle_database(self.db_ref())?;
+        let mut present = Vec::new();
+        for name in &dropping {
+            let Some(view) = load_view(self.db_ref(), name)? else {
+                if postgres && expected_materialized.is_some() {
+                    let other_kind = if load_schema(self.db_ref(), name)?.is_some() {
+                        Some("table")
+                    } else if load_sequence(self.db_ref(), name)?.is_some() {
+                        Some("sequence")
+                    } else {
+                        None
+                    };
+                    if let Some(other_kind) = other_kind {
+                        return Err(SqlError::coded(
+                            "42809",
+                            format!(
+                                "\"{}\" is not a {expected_kind}",
+                                relation_name_for_message(name)
+                            ),
+                            None,
+                            Some(format!(
+                                "Use DROP {} to remove a {other_kind}.",
+                                other_kind.to_ascii_uppercase(),
+                            )),
+                        ));
+                    }
+                }
+                if if_exists {
+                    crate::statement_context::notice_skipping_missing(
+                        expected_kind,
+                        &relation_name_for_message(name),
+                    );
+                    continue;
+                }
+                if expected_materialized == Some(true) {
+                    return Err(SqlError::data_exception_public(
+                        "42P01",
+                        format!(
+                            "materialized view \"{}\" does not exist",
+                            relation_name_for_message(name)
+                        ),
+                        None,
+                    ));
+                }
+                return Err(SqlError::InvalidCollection(name.clone()));
+            };
+            let kind = view_kind(view.materialized);
+            let shown = relation_name_for_message(name);
+            if postgres
+                && expected_materialized.is_some_and(|expected| expected != view.materialized)
+            {
+                return Err(SqlError::coded(
+                    "42809",
+                    format!("\"{shown}\" is not a {expected_kind}"),
+                    None,
+                    Some(format!(
+                        "Use DROP {} to remove a {kind}.",
+                        kind.to_ascii_uppercase()
+                    )),
+                ));
+            }
+            let owner = view.owner.unwrap_or_else(current_role_name);
+            self.require_object_ownership(&owner, &format!("{kind} {shown}"), "drop it")?;
+            if !cascade {
+                let dependents = self.views_depending_on_table(name, kind, &dropping)?;
+                if !dependents.is_empty() {
+                    return Err(SqlError::coded(
+                        "2BP01",
+                        format!("cannot drop {kind} {shown} because other objects depend on it"),
+                        Some(
+                            dependents
+                                .iter()
+                                .map(DependentView::detail)
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        ),
+                        Some("Use DROP ... CASCADE to drop the dependent objects too.".to_string()),
+                    ));
+                }
+            }
+            present.push((name, kind));
+        }
+        for (name, kind) in present {
+            if cascade {
+                let dependents = self.views_depending_on_table(name, kind, &dropping)?;
+                crate::statement_context::notice_drop_cascades(
+                    &dependents
+                        .iter()
+                        .map(DependentView::description)
+                        .collect::<Vec<_>>(),
+                );
+                for dependent in dependents.iter().rev() {
+                    self.delete_session_view(&dependent.name)?;
+                }
+            }
+            self.delete_session_view(name)?;
+        }
+        Ok(SqlResult::command(if expected_materialized == Some(true) {
+            "DROP MATERIALIZED VIEW"
+        } else {
+            "DROP VIEW"
+        }))
+    }
+
     pub(crate) fn execute_drop_schema(
         &mut self,
         if_exists: bool,
@@ -1293,7 +1375,7 @@ impl<'db> SqlSession<'db> {
         struct Contents {
             namespace: NamespaceSchema,
             tables: Vec<String>,
-            views: Vec<String>,
+            views: Vec<ViewSchema>,
             sequences: Vec<String>,
             routines: Vec<RoutineSchema>,
             types: Vec<UserTypeSchema>,
@@ -1345,11 +1427,10 @@ impl<'db> SqlSession<'db> {
             let views = list_views(self.db_ref())?
                 .into_iter()
                 .filter(|view| in_schema(&view.name))
-                .map(|view| view.name)
                 .collect::<Vec<_>>();
             let tables = user_collection_names(self.db_ref())
                 .into_iter()
-                .filter(|table| in_schema(table) && !views.contains(table))
+                .filter(|table| in_schema(table) && !views.iter().any(|view| &view.name == table))
                 .collect::<Vec<_>>();
             let sequences = list_sequences(self.db_ref())?
                 .into_iter()
@@ -1408,25 +1489,30 @@ impl<'db> SqlSession<'db> {
             });
             let quoted_schema = pg_quote_ident(schema);
             let mut objects = Vec::new();
-            for (kind, names) in [
-                ("table", &target.tables),
-                ("view", &target.views),
-                ("sequence", &target.sequences),
-            ] {
-                for name in names {
-                    let short = pg_quote_ident(&catalog_display_name(name));
-                    let qualified = format!("{quoted_schema}.{short}");
-                    let mut display = &qualified;
-                    if schema_visible {
-                        let target_oid = resolve_regclass_oid(self.db_ref(), &qualified)?;
-                        if target_oid.is_some()
-                            && resolve_regclass_oid(self.db_ref(), &short)? == target_oid
-                        {
-                            display = &short;
-                        }
+            let relations = target
+                .tables
+                .iter()
+                .map(|name| ("table", name))
+                .chain(
+                    target
+                        .views
+                        .iter()
+                        .map(|view| (view_kind(view.materialized), &view.name)),
+                )
+                .chain(target.sequences.iter().map(|name| ("sequence", name)));
+            for (kind, name) in relations {
+                let short = pg_quote_ident(&catalog_display_name(name));
+                let qualified = format!("{quoted_schema}.{short}");
+                let mut display = &qualified;
+                if schema_visible {
+                    let target_oid = resolve_regclass_oid(self.db_ref(), &qualified)?;
+                    if target_oid.is_some()
+                        && resolve_regclass_oid(self.db_ref(), &short)? == target_oid
+                    {
+                        display = &short;
                     }
-                    objects.push(format!("{kind} {display}"));
                 }
+                objects.push(format!("{kind} {display}"));
             }
             objects.extend(
                 target
@@ -1481,10 +1567,9 @@ impl<'db> SqlSession<'db> {
                 self.require_table_ownership(table, "drop it")?;
             }
             for view in &target.views {
-                if let Some(loaded) = load_view(self.db_ref(), view)? {
-                    let owner = loaded.owner.unwrap_or_else(current_role_name);
-                    self.require_object_ownership(&owner, &format!("view {view}"), "drop it")?;
-                }
+                let owner = view.owner.clone().unwrap_or_else(current_role_name);
+                let kind = view_kind(view.materialized);
+                self.require_object_ownership(&owner, &format!("{kind} {}", view.name), "drop it")?;
             }
             for sequence in &target.sequences {
                 if let Some(loaded) = load_sequence(self.db_ref(), sequence)? {
@@ -1545,7 +1630,7 @@ impl<'db> SqlSession<'db> {
             let relations = target
                 .tables
                 .iter()
-                .chain(&target.views)
+                .chain(target.views.iter().map(|view| &view.name))
                 .cloned()
                 .collect::<BTreeSet<_>>();
             for trigger in list_triggers(self.db_ref())? {
@@ -1556,10 +1641,10 @@ impl<'db> SqlSession<'db> {
             let views = target
                 .views
                 .iter()
-                .map(|view| qualified(view))
+                .map(|view| qualified(&view.name))
                 .collect::<Vec<_>>();
             if !views.is_empty() {
-                self.execute_drop(ObjectType::View, true, &views, true, true)?;
+                self.execute_drop_views(&views, true, true, None)?;
             }
             let tables = target
                 .tables
@@ -1639,48 +1724,47 @@ impl<'db> SqlSession<'db> {
     /// PostgreSQL reports them: each view followed by the views on it. Views
     /// over tables that the same statement drops are not dependents, and an
     /// Oracle-profile database keeps its views (they become invalid).
-    pub(crate) fn views_depending_on_table(
+    fn views_depending_on_table(
         &self,
         table: &str,
         kind: &str,
         dropping: &[String],
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<DependentView>> {
         if oracle::is_oracle_database(self.db_ref())? {
             return Ok(Vec::new());
         }
         let views = list_views(self.db_ref())?
             .into_iter()
-            .filter(|view| !view.materialized)
             .map(|view| {
                 let relations =
                     super::view_dependencies::relations(&view.query_sql).unwrap_or_default();
-                (view.name, relations)
+                (view.name, view.materialized, relations)
             })
             .collect::<Vec<_>>();
-        let mut found: Vec<(String, String)> = Vec::new();
+        let mut found: Vec<DependentView> = Vec::new();
         fn visit(
-            views: &[(String, BTreeSet<String>)],
+            views: &[(String, bool, BTreeSet<String>)],
             object: &str,
             description: String,
             dropping: &[String],
-            found: &mut Vec<(String, String)>,
+            found: &mut Vec<DependentView>,
         ) {
-            for (view, relations) in views {
+            for (view, materialized, relations) in views {
                 let depends = relations
                     .iter()
                     .any(|relation| relation.eq_ignore_ascii_case(object));
                 if depends
-                    && !found.iter().any(|(seen, _)| seen == view)
+                    && !found.iter().any(|seen| &seen.name == view)
                     && !dropping.iter().any(|name| name.eq_ignore_ascii_case(view))
                 {
-                    found.push((view.clone(), description.clone()));
-                    visit(
-                        views,
-                        view,
-                        format!("view {}", catalog_display_name(view)),
-                        dropping,
-                        found,
-                    );
+                    let dependent = DependentView {
+                        name: view.clone(),
+                        materialized: *materialized,
+                        source: description.clone(),
+                    };
+                    let description = dependent.description();
+                    found.push(dependent);
+                    visit(views, view, description, dropping, found);
                 }
             }
         }
@@ -1694,12 +1778,12 @@ impl<'db> SqlSession<'db> {
         Ok(found)
     }
 
-    pub(crate) fn drop_table_inbound_foreign_keys(
+    fn drop_table_inbound_foreign_keys(
         &mut self,
         target: &TableSchema,
         dropping: &[String],
         cascade: bool,
-        views: &[(String, String)],
+        views: &[DependentView],
     ) -> Result<()> {
         let references_target = |constraint: &ConstraintSchema| {
             matches!(constraint, ConstraintSchema::ForeignKey { foreign_table, .. }
@@ -1728,12 +1812,9 @@ impl<'db> SqlSession<'db> {
             .iter()
             .map(|dependent| format!("{dependent} depends on table {table}"))
             .collect::<Vec<_>>();
-        for (view, on) in views {
-            dependents.push(format!("view {}", catalog_display_name(view)));
-            depends.push(format!(
-                "view {} depends on {on}",
-                catalog_display_name(view)
-            ));
+        for view in views {
+            dependents.push(view.description());
+            depends.push(view.detail());
         }
         if !dependents.is_empty() && cascade {
             crate::statement_context::notice_drop_cascades(&dependents);

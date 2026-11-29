@@ -1509,7 +1509,9 @@ pub(crate) fn eval_db_catalog_function_value_with_engine(
         "pg_get_partkeydef" | "pg_catalog.pg_get_partkeydef" => {
             Ok(Some(pg_get_partkeydef(db, args)?))
         }
-        "pg_get_viewdef" | "pg_catalog.pg_get_viewdef" => Ok(Some(pg_get_viewdef(db, args)?)),
+        "pg_get_viewdef" | "pg_catalog.pg_get_viewdef" => {
+            Ok(Some(pg_get_viewdef(db, args, session_gucs)?))
+        }
         "pg_get_function_arguments" | "pg_catalog.pg_get_function_arguments" => {
             Ok(Some(pg_get_function_arguments(db, args, true)?))
         }
@@ -1903,34 +1905,165 @@ pub(crate) fn pg_get_partkeydef(db: &BicDb, args: &[SqlValue]) -> Result<SqlValu
     )))
 }
 
-pub(crate) fn pg_get_viewdef(db: &BicDb, args: &[SqlValue]) -> Result<SqlValue> {
+pub(crate) fn pg_get_viewdef(
+    db: &BicDb,
+    args: &[SqlValue],
+    session_gucs: Option<&HashMap<String, String>>,
+) -> Result<SqlValue> {
     if args.is_empty() || args.len() > 2 {
         return Err(SqlError::InvalidSql(format!(
             "pg_get_viewdef expects 1 or 2 arguments, got {}",
             args.len()
         )));
     }
-    let Some(oid) = args.first().and_then(sql_value_i64) else {
+    if args.iter().any(|arg| matches!(arg, SqlValue::Null)) {
         return Ok(SqlValue::Null);
+    }
+    let oid = match &args[0] {
+        SqlValue::String(name) => view_definition_relation_oid(db, name, session_gucs)?,
+        value => {
+            let Some(oid) = sql_value_i64(value) else {
+                return Ok(SqlValue::Null);
+            };
+            oid
+        }
     };
     let Some(relation) = catalog_relation_name_for_table_oid(db, oid)? else {
         return Ok(SqlValue::Null);
     };
+    let (wrap_column, parenthesize) = match args.get(1) {
+        Some(SqlValue::Int(width)) => (usize::try_from(*width).ok(), false),
+        Some(SqlValue::Bool(true)) => (Some(0), false),
+        _ => (Some(0), true),
+    };
     if let Some(view) = load_view(db, &relation)? {
-        return Ok(SqlValue::String(postgres_view_definition(&view.query_sql)));
+        return Ok(SqlValue::String(render_postgres_view_definition(
+            &view.query_sql,
+            wrap_column,
+            parenthesize,
+        )));
     }
     for table in graph_virtual_table_names() {
         if table.eq_ignore_ascii_case(&relation) {
-            return Ok(SqlValue::String(postgres_view_definition(
+            return Ok(SqlValue::String(render_postgres_view_definition(
                 &graph_virtual_view_definition(table),
+                wrap_column,
+                parenthesize,
             )));
         }
     }
     Ok(SqlValue::Null)
 }
 
+fn view_definition_relation_oid(
+    db: &BicDb,
+    name: &str,
+    session_gucs: Option<&HashMap<String, String>>,
+) -> Result<i64> {
+    let invalid_name = || SqlError::data_exception_public("42602", "invalid name syntax", None);
+    let mut parts = Vec::new();
+    let mut rest = name.trim_ascii_start();
+    loop {
+        if rest.is_empty() {
+            return Err(invalid_name());
+        }
+        let (mut part, tail) = if rest.starts_with('"') {
+            parse_leading_sql_identifier(rest).map_err(|_| invalid_name())?
+        } else {
+            let end = rest
+                .find(|ch: char| ch == '.' || ch.is_ascii_whitespace())
+                .unwrap_or(rest.len());
+            if end == 0 {
+                return Err(invalid_name());
+            }
+            (rest[..end].to_ascii_lowercase(), &rest[end..])
+        };
+        let mut end = part.len().min(63);
+        while !part.is_char_boundary(end) {
+            end -= 1;
+        }
+        part.truncate(end);
+        parts.push(part);
+        let tail = tail.trim_ascii_start();
+        if tail.is_empty() {
+            break;
+        }
+        rest = tail
+            .strip_prefix('.')
+            .ok_or_else(invalid_name)?
+            .trim_ascii_start();
+    }
+    let target = match parts.as_slice() {
+        [database, _, _] => {
+            let current = crate::search_path::current_catalog_name();
+            if database != &current {
+                return Err(SqlError::data_exception_public(
+                    "0A000",
+                    format!(
+                        "cross-database references are not implemented: \"{}\"",
+                        parts.join(".")
+                    ),
+                    None,
+                ));
+            }
+            &parts[1..]
+        }
+        [_] | [_, _] => parts.as_slice(),
+        _ => {
+            return Err(SqlError::data_exception_public(
+                "42601",
+                format!("improper relation name (too many dotted names): {name}"),
+                None,
+            ))
+        }
+    };
+    if let [schema, _] = target {
+        let temp;
+        let namespace = if schema == "pg_temp" {
+            temp = crate::search_path::active_temp_schema();
+            temp.as_deref().unwrap_or(schema)
+        } else {
+            schema
+        };
+        if !matches!(namespace, "pg_catalog" | "information_schema" | "pg_toast")
+            && load_namespace(db, namespace)?.is_none()
+        {
+            return Err(SqlError::data_exception_public(
+                "3F000",
+                format!("schema \"{schema}\" does not exist"),
+                None,
+            ));
+        }
+        if let Some(gucs) = session_gucs {
+            let role = current_user_from_gucs(gucs);
+            if !role_can_use_schema(db, &role, namespace)? {
+                return Err(SqlError::data_exception_public(
+                    "42501",
+                    format!("permission denied for schema {schema}"),
+                    None,
+                ));
+            }
+        }
+    }
+    let qualified = target
+        .iter()
+        .map(|part| pg_quote_ident(part))
+        .collect::<Vec<_>>()
+        .join(".");
+    resolve_regclass_oid(db, &qualified)?
+        .ok_or_else(|| SqlError::InvalidCollection(target.join(".")))
+}
+
 pub(crate) fn postgres_view_definition(definition: &str) -> String {
-    if let Some(pretty) = pretty_simple_view_definition(definition) {
+    render_postgres_view_definition(definition, Some(0), true)
+}
+
+fn render_postgres_view_definition(
+    definition: &str,
+    wrap_column: Option<usize>,
+    parenthesize: bool,
+) -> String {
+    if let Some(pretty) = pretty_simple_view_definition(definition, wrap_column, parenthesize) {
         return pretty;
     }
     let definition = definition.trim_end();
@@ -1963,10 +2096,88 @@ fn balanced_parentheses(text: &str) -> bool {
     depth == 0 && quote.is_none()
 }
 
+// Apply the non-pretty operator layout to simple expression trees. Leave
+// expressions with unsupported nodes in their stored form.
+fn parenthesized_view_expression(expression: &Expr) -> Option<String> {
+    let render = parenthesized_view_expression;
+    match expression {
+        Expr::Identifier(ident) => Some(pg_partition_key_identifier(&ident_value(ident))),
+        Expr::Value(value) => match &value.value {
+            Value::Number(_, _) => Some(value.to_string()),
+            Value::Boolean(value) => Some(value.to_string()),
+            _ => None,
+        },
+        Expr::Nested(inner) => render(inner),
+        Expr::BinaryOp { left, op, right } => match op {
+            BinaryOperator::And | BinaryOperator::Or => {
+                let mut operands = vec![right.as_ref()];
+                let mut leading = unwrap_nested_expr(left);
+                while let Expr::BinaryOp {
+                    left,
+                    op: leading_op,
+                    right,
+                } = leading
+                {
+                    if leading_op != op {
+                        break;
+                    }
+                    operands.push(right.as_ref());
+                    leading = unwrap_nested_expr(left);
+                }
+                operands.push(leading);
+                let separator = format!(" {op} ");
+                let pretty = operands
+                    .into_iter()
+                    .rev()
+                    .map(render)
+                    .collect::<Option<Vec<_>>>()?;
+                Some(format!("({})", pretty.join(&separator)))
+            }
+            BinaryOperator::Plus
+            | BinaryOperator::Minus
+            | BinaryOperator::Multiply
+            | BinaryOperator::Divide
+            | BinaryOperator::Modulo
+            | BinaryOperator::Gt
+            | BinaryOperator::Lt
+            | BinaryOperator::GtEq
+            | BinaryOperator::LtEq
+            | BinaryOperator::Eq
+            | BinaryOperator::NotEq => Some(format!("({} {op} {})", render(left)?, render(right)?)),
+            _ => None,
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => Some(format!("(NOT {})", render(expr)?)),
+        Expr::IsNull(inner) => Some(format!("({} IS NULL)", render(inner)?)),
+        Expr::IsNotNull(inner) => Some(format!("({} IS NOT NULL)", render(inner)?)),
+        Expr::IsTrue(inner) => Some(format!("({} IS TRUE)", render(inner)?)),
+        Expr::IsFalse(inner) => Some(format!("({} IS FALSE)", render(inner)?)),
+        Expr::IsNotTrue(inner) => Some(format!("({} IS NOT TRUE)", render(inner)?)),
+        Expr::IsNotFalse(inner) => Some(format!("({} IS NOT FALSE)", render(inner)?)),
+        Expr::IsDistinctFrom(left, right) => Some(format!(
+            "({} IS DISTINCT FROM {})",
+            render(left)?,
+            render(right)?
+        )),
+        Expr::IsNotDistinctFrom(left, right) => Some(format!(
+            "({} IS NOT DISTINCT FROM {})",
+            render(left)?,
+            render(right)?
+        )),
+        _ => None,
+    }
+}
+
 /// PostgreSQL's layout of a view definition (`pg_get_viewdef`) for a plain
 /// single-table SELECT: ` SELECT a,\n    b\n   FROM t\n  WHERE ...;`. Other
 /// shapes keep their stored text.
-fn pretty_simple_view_definition(definition: &str) -> Option<String> {
+fn pretty_simple_view_definition(
+    definition: &str,
+    wrap_column: Option<usize>,
+    parenthesize: bool,
+) -> Option<String> {
     use sqlparser::ast::Spanned;
     let statements = Parser::parse_sql(&PostgreSqlDialect {}, definition).ok()?;
     // Each part keeps the text it was written with (`x::text`, not the
@@ -2015,21 +2226,60 @@ fn pretty_simple_view_definition(definition: &str) -> Option<String> {
         return None;
     }
     let mut text = String::from(" SELECT ");
-    text.push_str(
-        &select
-            .projection
-            .iter()
-            .map(|item| source(item.span()))
-            .collect::<Option<Vec<_>>>()?
-            .join(",\n    "),
-    );
+    let mut line_length = text.len();
+    let mut prior_target_multiline = false;
+    let projection = |item: &SelectItem| -> Option<String> {
+        if parenthesize {
+            let calculation = match item {
+                SelectItem::UnnamedExpr(expression) => parenthesized_view_expression(expression),
+                SelectItem::ExprWithAlias { expr, alias } => parenthesized_view_expression(expr)
+                    .map(|expression| {
+                        format!(
+                            "{expression} AS {}",
+                            pg_partition_key_identifier(&ident_value(alias))
+                        )
+                    }),
+                _ => None,
+            };
+            if calculation.is_some() {
+                return calculation;
+            }
+        }
+        source(item.span())
+    };
+    for (index, item) in select.projection.iter().enumerate() {
+        let target = projection(item)?;
+        if index > 0 {
+            if wrap_column.is_some_and(|width| {
+                prior_target_multiline || line_length + ", ".len() + target.len() > width
+            }) {
+                text.push_str(",\n    ");
+                line_length = 4;
+            } else {
+                text.push_str(", ");
+                line_length += ", ".len();
+            }
+        }
+        text.push_str(&target);
+        if let Some((_, last_line)) = target.rsplit_once('\n') {
+            line_length = last_line.len();
+            prior_target_multiline = true;
+        } else {
+            line_length += target.len();
+            prior_target_multiline = false;
+        }
+    }
     if let Some(from) = select.from.first() {
         text.push_str("\n   FROM ");
         text.push_str(&source(from.relation.span())?);
     }
     if let Some(selection) = &select.selection {
         text.push_str("\n  WHERE ");
-        text.push_str(&source(selection.span())?);
+        let condition = parenthesize
+            .then(|| parenthesized_view_expression(selection))
+            .flatten()
+            .or_else(|| source(selection.span()))?;
+        text.push_str(&condition);
     }
     match &select.group_by {
         GroupByExpr::Expressions(exprs, modifiers) if !exprs.is_empty() && modifiers.is_empty() => {

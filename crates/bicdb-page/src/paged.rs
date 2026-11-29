@@ -3697,6 +3697,18 @@ impl PagedStore {
         Ok(())
     }
 
+    /// Whether the durable tree has a key under this prefix. This sees
+    /// retained version heads even when no snapshot can read a live row.
+    pub fn has_key_with_prefix(&self, prefix: &[u8]) -> Result<bool> {
+        let _structure = self.structure.read();
+        Ok(self
+            .index
+            .range(prefix)?
+            .next()
+            .transpose()?
+            .is_some_and(|(key, _)| key.starts_with(prefix)))
+    }
+
     /// A bounded cursor over visible rows, ascending by key, from `start`.
     ///
     /// This is the scan Phase 5 requires and the one an import or integrity

@@ -132,7 +132,7 @@ fn pg_relation_size_measures_the_embedded_table_and_respects_catalog_visibility(
 }
 
 #[test]
-fn pg_relation_size_reports_unavailable_paged_attribution() {
+fn pg_relation_size_can_prove_absence_of_paged_relation_storage() {
     let root = tempfile::tempdir().unwrap();
     let mut db = BicDb::open_with_config(
         root.path(),
@@ -141,14 +141,39 @@ fn pg_relation_size_reports_unavailable_paged_attribution() {
     .unwrap();
     let mut session = SqlSession::new(&mut db);
     session
-        .execute("CREATE TABLE paged_relation (id integer)")
+        .execute(
+            "CREATE TABLE sz2 (a integer);
+             CREATE TABLE other_heap (a integer);
+             INSERT INTO other_heap VALUES (9);",
+        )
         .unwrap();
     assert_eq!(
         session
-            .execute("SELECT pg_relation_size('paged_relation')")
+            .execute("SELECT pg_relation_size('sz2')")
+            .unwrap()
+            .rows,
+        [[SqlValue::Int(0)]],
+    );
+    session.execute("INSERT INTO sz2 VALUES (31)").unwrap();
+    assert_eq!(
+        session
+            .execute("SELECT pg_relation_size('sz2')")
             .unwrap_err()
             .sqlstate(),
-        "0A000"
+        "0A000",
+    );
+    session.execute("DELETE FROM sz2 WHERE a = 31").unwrap();
+    assert_eq!(
+        session.execute("SELECT count(*) FROM sz2").unwrap().rows,
+        [[SqlValue::Int(0)]],
+    );
+    assert_eq!(
+        session
+            .execute("SELECT pg_relation_size('sz2')")
+            .unwrap_err()
+            .sqlstate(),
+        "0A000",
+        "the retained row head still represents allocated shared storage",
     );
 }
 
@@ -452,7 +477,7 @@ fn pg_total_relation_size_refuses_unattributed_attachment_bytes() {
 }
 
 #[test]
-fn pg_total_relation_size_refuses_shared_paged_storage() {
+fn pg_total_relation_size_requires_proven_empty_unindexed_paged_storage() {
     let root = tempfile::tempdir().unwrap();
     let mut db = BicDb::open_with_config(
         root.path(),
@@ -460,29 +485,53 @@ fn pg_total_relation_size_refuses_shared_paged_storage() {
     )
     .unwrap();
     let mut session = SqlSession::new(&mut db);
-    session
-        .execute("CREATE TABLE paged_size_rows (value integer)")
-        .unwrap();
+    session.execute("CREATE TABLE sz (a integer)").unwrap();
     assert_eq!(
         session
-            .execute("SELECT pg_total_relation_size('paged_size_rows')")
+            .execute(
+                "SELECT pg_total_relation_size('sz'),
+                        pg_database_size(current_database()) > 0,
+                        pg_size_pretty(1024::bigint)",
+            )
+            .unwrap()
+            .rows,
+        [[
+            SqlValue::Int(0),
+            SqlValue::Bool(true),
+            SqlValue::String("1024 bytes".into())
+        ]],
+    );
+    session.execute("INSERT INTO sz VALUES (31)").unwrap();
+    assert_eq!(
+        session
+            .execute("SELECT pg_total_relation_size('sz')")
             .unwrap_err()
             .sqlstate(),
         "0A000"
     );
     assert_eq!(
         session
-            .execute("SELECT pg_indexes_size('paged_size_rows')")
+            .execute("SELECT pg_indexes_size('sz')")
             .unwrap()
             .rows,
         [[SqlValue::Int(0)]]
     );
     session
-        .execute("CREATE INDEX paged_size_rows_value_idx ON paged_size_rows (value)")
+        .execute(
+            "CREATE TABLE indexed_empty (a integer);
+             CREATE INDEX indexed_empty_a_idx ON indexed_empty (a);",
+        )
         .unwrap();
     assert_eq!(
         session
-            .execute("SELECT pg_indexes_size('paged_size_rows')")
+            .execute("SELECT pg_total_relation_size('indexed_empty')")
+            .unwrap_err()
+            .sqlstate(),
+        "0A000",
+    );
+    assert_eq!(
+        session
+            .execute("SELECT pg_indexes_size('indexed_empty')")
             .unwrap_err()
             .sqlstate(),
         "0A000"

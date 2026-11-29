@@ -655,6 +655,13 @@ impl BicDb {
             .transpose()
     }
 
+    /// Concurrent builders may own bytes before their indexes are published.
+    pub fn paged_collection_has_concurrent_index_reservation(&self, collection: &str) -> bool {
+        self.paged_concurrent_index_reservations
+            .values()
+            .any(|reservation| reservation.definition.collection == collection)
+    }
+
     #[doc(hidden)]
     pub fn paged_concurrent_sql_indexes<'a>(
         &self,

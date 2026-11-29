@@ -73,7 +73,7 @@ impl NativeCurrentJointRecoveryDomain {
         db: &BicDb,
         claim: Option<&crate::distribution_range_handoff::RangeHandoffPromise>,
     ) -> Result<()> {
-        let actual = self.native.require_current_lineage(db)?;
+        let (actual, _) = self.native.require_current_lineage(db)?;
         db.require_current_joint_local_promise(&self.native.native, self.data(), &actual, claim)?;
         Ok(())
     }
@@ -175,7 +175,7 @@ impl NativeCurrentJointRecoveryDomain {
             crate::distribution_range_handoff::NativeJointPhaseTrace::refresh_detail(
                 "refresh-joint-fact-native-bridge-point-and-archive",
             );
-        let actual = self.native.require_current_lineage(db)?;
+        let (actual, _) = self.native.require_current_lineage(db)?;
         #[cfg(test)]
         crate::distribution_range_handoff::NativeJointPhaseTrace::finish_detail(lineage_trace);
         self.require_current_from_actual_lineage(db, store, &actual)

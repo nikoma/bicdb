@@ -134,6 +134,19 @@ pub(crate) fn reject_comparison_for_db(
     }
     let left = crate::type_codec::comparison_base_type_for_db(db, left)?;
     let right = crate::type_codec::comparison_base_type_for_db(db, right)?;
+    if left != right
+        && (matches!(left.as_str(), "money" | "money[]")
+            || matches!(right.as_str(), "money" | "money[]"))
+        && left != "unknown"
+        && right != "unknown"
+        && !crate::oracle::is_oracle_database(db)?
+    {
+        return Err(SqlError::undefined_function(format!(
+            "operator does not exist: {} {op} {}",
+            common_type_display(&left),
+            common_type_display(&right),
+        )));
+    }
     let numeric = |kind: &str| is_numeric_pg_type(kind) || matches!(kind, "float4" | "float8");
     let text = |kind: &str| matches!(kind, "text" | "varchar" | "bpchar" | "name");
     if ((numeric(&left) && text(&right)) || (text(&left) && numeric(&right)))
@@ -4307,6 +4320,16 @@ pub(crate) fn compare_values_by_pg_types(
     op: &BinaryOperator,
     right: &SqlValue,
 ) -> Result<Option<Option<bool>>> {
+    if left_type == Some("money") && right_type == Some("money") && !oracle::simple_case::enabled()
+    {
+        if matches!(left, SqlValue::Null) || matches!(right, SqlValue::Null) {
+            return Ok(Some(None));
+        }
+        return Ok(Some(Some(comparison_from_ordering(
+            op,
+            money_cents(left)?.cmp(&money_cents(right)?),
+        ))));
+    }
     if left_type == Some("regtype") && right_type == Some("regtype") {
         return Ok(compare_builtin_regtype_values(left, op, right));
     }

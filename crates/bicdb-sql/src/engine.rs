@@ -416,9 +416,31 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
                     | BinaryOperator::Gt
                     | BinaryOperator::GtEq
             )
-            || crate::planner::is_unknown_literal(left)
-            || crate::planner::is_unknown_literal(right)
         {
+            return;
+        }
+        let left_money_literal = money_comparison_literal(left);
+        let right_money_literal = money_comparison_literal(right);
+        if let (Some(literal), None) | (None, Some(literal)) =
+            (left_money_literal, right_money_literal)
+        {
+            // Type input errors occur even when the query has no rows.
+            let peer = if left_money_literal.is_some() {
+                right
+            } else {
+                left
+            };
+            if !oracle::simple_case::enabled()
+                && !matches!(literal.value, Value::Null)
+                && self.expr_type(peer, env).as_deref() == Some("money")
+            {
+                self.signature_error = literal_to_value(literal)
+                    .and_then(|value| money_cents(&value))
+                    .err();
+                return;
+            }
+        }
+        if crate::planner::is_unknown_literal(left) || crate::planner::is_unknown_literal(right) {
             return;
         }
         let left = self.expr_type(left, env);

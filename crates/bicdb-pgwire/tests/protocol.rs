@@ -4273,6 +4273,33 @@ fn money_text_and_binary_protocol_preserve_exact_cents() {
     assert_eq!(formats, vec![1]);
     assert_eq!(rows, vec![vec![123_455_i64.to_be_bytes().to_vec()]]);
 
+    send_query(&mut client, "CREATE TABLE money_protocol_comparison(id int PRIMARY KEY, m money); INSERT INTO money_protocol_comparison VALUES (1,'$123.00'),(2,'$124.00')");
+    assert!(read_query_rows(&mut client).is_empty());
+    send_parse(
+        &mut client,
+        "money_comparison",
+        "SELECT id, '$123.00' = m FROM money_protocol_comparison WHERE m = $1",
+        &[],
+    );
+    assert_eq!(read_message(&mut client).0, b'1');
+    send_describe_statement(&mut client, "money_comparison");
+    send_sync(&mut client);
+    assert_eq!(read_parameter_description(&mut client), vec![790]);
+    read_until_ready(&mut client);
+    send_bind_binary(
+        &mut client,
+        "",
+        "money_comparison",
+        &[(1, 12_300_i64.to_be_bytes().to_vec())],
+        &[],
+    );
+    send_describe_portal(&mut client, "");
+    send_execute(&mut client, "");
+    send_sync(&mut client);
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert_eq!(oids, vec![23, 16]);
+    assert_eq!(rows, vec![vec!["1".to_string(), "t".to_string()]]);
+
     client.write_all(b"X\0\0\0\x04").unwrap();
     server.join().unwrap();
 }

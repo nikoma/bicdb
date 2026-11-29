@@ -42,6 +42,14 @@ pub(crate) struct NativeCurrentJointRecoveryDomain {
     database_incarnation: String,
     store_open_id: Uuid,
     writer: Arc<crate::db::NativeWriterHostState>,
+    pending_fence: Option<CurrentJointPendingFence>,
+}
+
+#[derive(PartialEq, Eq)]
+struct CurrentJointPendingFence {
+    owner: Uuid,
+    index: u64,
+    command_sha256: String,
 }
 
 #[derive(Clone, Copy)]
@@ -222,6 +230,38 @@ impl NativeCurrentJointRecoveryDomain {
     ) -> Result<()> {
         self.require_current_inner(db, store, Some(FencedCurrentJointRead { scope, frozen }))
     }
+    pub(crate) fn require_current_for_fence(
+        &self,
+        db: &BicDb,
+        store: &RangeWriteStore,
+        role: &RecoveryRoleAdmission,
+        scope: &RecoveryFenceScope,
+        frozen: &FrozenRangeMutationPermit,
+        parent: &CancellationToken,
+    ) -> Result<()> {
+        parent.check()?;
+        scope.require_role(role)?;
+        self.require_role(role)?;
+        if self.pending_fence.is_none() {
+            self.require_current_fenced(db, store, scope, frozen)?;
+            parent.check()?;
+            return role.require_live_request();
+        }
+        let actual =
+            db.observe_current_joint_recovery_domain_for_fence(store, role, scope, frozen, parent)?;
+        if self.pending_fence != actual.pending_fence
+            || self.database_incarnation != actual.database_incarnation
+            || self.store_open_id != actual.store_open_id
+            || !Arc::ptr_eq(&self.writer, &actual.writer)
+            || self.binding != actual.binding
+        {
+            return Err(invalid(
+                "current joint Fence lost its original pending predecessor",
+            ));
+        }
+        parent.check()?;
+        role.require_live_request()
+    }
     fn require_current_inner(
         &self,
         db: &BicDb,
@@ -350,6 +390,32 @@ enum CurrentJointBorrowedReadScope<'borrow, 'scope> {
     Completion(&'borrow crate::db::NativeCompletionReadScope<'scope>),
     Observer(&'borrow crate::db::NativeReadyObserverReadScope<'scope>),
     Activation(&'borrow crate::db::NativeActivationReadScope<'scope>),
+    FencePending {
+        lineage: &'borrow SourceRangeImageLineage,
+        journal: &'borrow crate::db::range_image_native::NativeImageJournalGuard<'scope>,
+        command: &'borrow crate::RangeWriteCommand,
+    },
+}
+
+impl NativeJointServingBridgeReceipt {
+    fn read_scope_for_fence_pending<'a>(
+        &'a self,
+        database: &'a BicDb,
+        lineage: &'a SourceRangeImageLineage,
+        journal: &'a crate::db::range_image_native::NativeImageJournalGuard<'a>,
+    ) -> Result<NativeJointBridgeReadScope<'a>> {
+        journal.require_database(database)?;
+        self.record.validate()?;
+        self.record
+            .require_actual_point_from_lineage(database, &self.native, lineage)?;
+        self.require_pointer_archive(database)?;
+        Ok(NativeJointBridgeReadScope {
+            database,
+            native: self,
+            journal: NativeJointScopeJournal::Borrowed(journal),
+            lineage: NativeJointScopeLineage::Borrowed(lineage),
+        })
+    }
 }
 impl BicDb {
     /// Actual protected LOCAL original-promise proof, independent of a plan's
@@ -487,6 +553,42 @@ impl BicDb {
             self.observe_current_joint_recovery_domain_with_frozen(store, scope, frozen, parent)?;
         fact.require_role(role)?;
         Ok(fact)
+    }
+    /// Only a local-leader Fence can borrow the immutable predecessor of its
+    /// already committed command. Other frozen operations require clean lineage.
+    pub(crate) fn observe_current_joint_recovery_domain_for_fence(
+        &self,
+        store: &RangeWriteStore,
+        role: &RecoveryRoleAdmission,
+        scope: &RecoveryFenceScope,
+        frozen: &FrozenRangeMutationPermit,
+        parent: &CancellationToken,
+    ) -> Result<NativeCurrentJointRecoveryDomain> {
+        parent.check()?;
+        scope.require_role(role)?;
+        if role.local_node_id() == &role.current_range().leader {
+            let journal = self.try_native_image_journal()?;
+            if self.native_range_pending_exists(scope.range_id)? {
+                let pending = self
+                    .observe_frozen_own_pending_predecessor(store, role, scope, frozen, &journal)?;
+                let command = pending.command();
+                let fact = self.observe_current_joint_recovery_domain_inner(
+                    store,
+                    scope.range_id,
+                    parent,
+                    Some(CurrentJointBorrowedReadScope::FencePending {
+                        lineage: pending.lineage_for(command)?,
+                        journal: &journal,
+                        command,
+                    }),
+                    Some(FencedCurrentJointRead { scope, frozen }),
+                )?;
+                pending.lineage_for(command)?;
+                fact.require_role(role)?;
+                return Ok(fact);
+            }
+        }
+        self.observe_fenced_current_joint_recovery_domain(store, role, scope, frozen, parent)
     }
     pub(crate) fn observe_current_joint_recovery_domain_with_frozen(
         &self,
@@ -637,6 +739,9 @@ impl BicDb {
             Some(CurrentJointBorrowedReadScope::Activation(activation)) => {
                 receipt.read_scope_for_activation(activation)?
             }
+            Some(CurrentJointBorrowedReadScope::FencePending {
+                lineage, journal, ..
+            }) => receipt.read_scope_for_fence_pending(self, lineage, journal)?,
             None => receipt.current_read_scope(self)?,
         };
         let activated = store
@@ -700,6 +805,18 @@ impl BicDb {
             database_incarnation: self.incarnation_id().into(),
             store_open_id: store.recovery_store_open_id(),
             writer,
+            pending_fence: match borrowed.as_ref() {
+                Some(CurrentJointBorrowedReadScope::FencePending { command, .. }) => {
+                    let fenced =
+                        fenced.ok_or_else(|| invalid("pending predecessor needs actual Fence"))?;
+                    Some(CurrentJointPendingFence {
+                        owner: fenced.frozen.owner(),
+                        index: command.index,
+                        command_sha256: command.checksum_sha256.clone(),
+                    })
+                }
+                _ => None,
+            },
         };
         #[cfg(test)]
         let recheck_trace =
@@ -740,6 +857,9 @@ impl BicDb {
                     store,
                     activation.role(),
                 )?;
+            }
+            Some(CurrentJointBorrowedReadScope::FencePending { lineage, .. }) => {
+                fact.require_current_from_actual_lineage(self, store, lineage, fenced)?;
             }
             None => fact.require_current_inner(self, store, fenced)?,
         }

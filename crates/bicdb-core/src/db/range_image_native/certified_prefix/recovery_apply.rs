@@ -243,7 +243,7 @@ impl BicDb {
         store.require_native_catalog_durability(self.data_path())?;
         store.require_actual_abort_catalogue(self)?;
         store.require_verified_native_catalogue_custody(self.data_path())?;
-        store.require_no_image_install(range.id)?;
+        store.require_recovery_scope_image_idle(scope, Some((self, frozen)))?;
 
         let lineage = self.native_range_source_lineage_contract(range.id)?;
         if !matches!(

@@ -1362,14 +1362,30 @@ impl NativeHotRecoveryMaintenance {
     }
     fn run_job(&self, job: &mut Job, parent: &CancellationToken) -> Result<JobOutcome> {
         self.live(parent)?;
-        let held = self.coordinator.reserve_hot_native_recovery(
-            &self.runtime,
-            &self.host,
-            &job.range,
-            parent,
-        )?;
         // Reacquired actual role, never a cached topology/phase counter.
-        let role = self.fresh_role_for_scope(&job.range, &job.scope, parent)?;
+        let (held, role) = if matches!(
+            job.scope.purpose,
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            let role = self.fresh_role_for_scope(&job.range, &job.scope, parent)?;
+            let held = self.coordinator.reserve_hot_current_joint_recovery(
+                &self.runtime,
+                &self.host,
+                &role,
+                &job.scope,
+                parent,
+            )?;
+            (held, role)
+        } else {
+            let held = self.coordinator.reserve_hot_native_recovery(
+                &self.runtime,
+                &self.host,
+                &job.range,
+                parent,
+            )?;
+            let role = self.fresh_role_for_scope(&job.range, &job.scope, parent)?;
+            (held, role)
+        };
         let phase_parent = parent.child_with_deadline(role.deadline());
         // Per attempt and phase: a transport cooldown may defer a peer only
         // while the origin plus a majority can be observed without it.

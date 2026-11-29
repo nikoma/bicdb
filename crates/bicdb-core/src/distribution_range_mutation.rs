@@ -218,6 +218,40 @@ impl std::fmt::Debug for FrozenRangeCurrentPublication<'_> {
     }
 }
 
+/// The exact Frozen lease and its admission generation while its source pin
+/// was still live. Validates continuity after the pin is dropped without
+/// authorizing any write or publishing a serving view.
+pub(crate) struct FrozenSourcePinRelease<'a> {
+    frozen: &'a FrozenRangeMutationPermit,
+    generation: Option<Uuid>,
+}
+
+impl FrozenSourcePinRelease<'_> {
+    pub(crate) fn require_quiescent_after_release(&self) -> Result<()> {
+        let frozen = self.frozen;
+        let ranges = frozen
+            .inner
+            .ranges
+            .try_lock()
+            .ok_or_else(|| invalid("source pin release gate busy"))?;
+        let state = ranges.get(&frozen.range_id);
+        require_frozen_owner_publication_state(state, frozen.owner, frozen.lease)?;
+        if frozen
+            .inner
+            .observation_range_generations
+            .lock()
+            .get(&frozen.range_id)
+            .copied()
+            != self.generation
+        {
+            return Err(invalid(
+                "controlled admission changed the source pin release point",
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn require_frozen_publication_state(
     state: Option<&RangeState>,
     owner: Uuid,
@@ -895,6 +929,38 @@ impl FrozenRangeMutationPermit {
             _state: state,
         })
     }
+    pub(crate) fn observe_source_pin_release(
+        &self,
+        pin: &SourceCaptureReadPin,
+    ) -> Result<FrozenSourcePinRelease<'_>> {
+        if !Arc::ptr_eq(&self.inner, &pin.inner)
+            || self.range_id != pin.range_id
+            || self.owner != pin.owner
+            || self.lease != pin.owner_lease
+        {
+            return Err(invalid("source pin release changed actual frozen owner"));
+        }
+        let ranges = self
+            .inner
+            .ranges
+            .try_lock()
+            .ok_or_else(|| invalid("source pin release gate busy"))?;
+        let state = ranges.get(&self.range_id);
+        require_frozen_publication_state(state, self.owner, self.lease)?;
+        if state.and_then(|state| state.capture_pin) != Some(pin.lease) {
+            return Err(invalid("source pin release changed actual reader lease"));
+        }
+        let generation = self
+            .inner
+            .observation_range_generations
+            .lock()
+            .get(&self.range_id)
+            .copied();
+        Ok(FrozenSourcePinRelease {
+            frozen: self,
+            generation,
+        })
+    }
     pub(crate) fn observe_identity(&self) -> Result<FrozenRangeMutationIdentity> {
         let point = FrozenRangeMutationIdentity {
             inner: Arc::downgrade(&self.inner),
@@ -1286,6 +1352,21 @@ mod tests {
         gate.validate_source_capture_read_pin(id, &pin).unwrap();
         drop(pin);
         gate.try_enter(id).unwrap();
+    }
+
+    #[test]
+    fn source_pin_release_proof_refuses_even_drained_controlled_admission() {
+        let gate = RangeMutationGate::default();
+        let id = range(1);
+        let frozen = gate.try_freeze(id, Uuid::now_v7()).unwrap();
+        let pin = gate.try_source_capture_read_pin(id, &frozen).unwrap();
+        let release = frozen.observe_source_pin_release(&pin).unwrap();
+        assert!(release.require_quiescent_after_release().is_err());
+        drop(pin);
+        release.require_quiescent_after_release().unwrap();
+        drop(gate.try_controlled_mutation(&frozen).unwrap());
+        gate.validate_quiescent_frozen(id, &frozen).unwrap();
+        assert!(release.require_quiescent_after_release().is_err());
     }
 
     #[test]

@@ -751,7 +751,15 @@ impl NativeJointActivationAdmission {
         store: &crate::distribution_range_consensus::RangeWriteStore,
     ) -> Result<()> {
         self.require_live()?;
-        self.fresh.require_current_with_publication_scope(scope)?;
+        if self.has_protected_remote_publication_window() {
+            // The live admission already validated this sealed decision
+            // against the same topology. Check the request, MStore point and
+            // actual journal identity before the local preparation proof.
+            self.fresh.require_metadata_request_and_point()?;
+            scope.require_committed_identity(&self.fresh)?;
+        } else {
+            self.fresh.require_current_with_publication_scope(scope)?;
+        }
         let writer = self
             .local
             .require_local_publication_scope(scope, store, &self.fresh)?;

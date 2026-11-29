@@ -11059,8 +11059,9 @@ impl BicDb {
             load_fts_generation_catalog(&path.join(DEFAULT_FTS_GENERATION_CATALOG))?;
         // Recovery exports can explicitly omit secondary index definitions.
         // Their atomic binding catalog lives in the same optional file.
-        let reservation_fenced =
-            format_capabilities.contains(format::PAGED_CONCURRENT_INDEX_RESERVATION_V1);
+        let reservation_fenced = format_capabilities
+            .contains(format::PAGED_CONCURRENT_INDEX_RESERVATION_V1)
+            || format_capabilities.contains(format::PAGED_ORDINARY_INDEX_CONCURRENT_DROP_V1);
         let mut index_binding_catalog = if config.load_secondary_indexes || reservation_fenced {
             load_index_binding_catalog(&path.join(DEFAULT_INDEX_CATALOG), &encryption)?
         } else {

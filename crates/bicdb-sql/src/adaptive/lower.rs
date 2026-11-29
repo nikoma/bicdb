@@ -303,7 +303,12 @@ fn lower_bound(be: &BoundExpr) -> Option<IrExpr> {
         BoundExpr::Var(VarId(i)) => Some(IrExpr::Col(*i as u32)),
         BoundExpr::Literal(SqlValue::Int(v)) => Some(IrExpr::ConstInt(*v)),
         BoundExpr::Literal(SqlValue::Bool(b)) => Some(IrExpr::ConstBool(*b)),
-        BoundExpr::Binary { left, op, right } => {
+        BoundExpr::Binary {
+            left,
+            op,
+            right,
+            numeric: false,
+        } => {
             let l = bx(lower_bound(left)?);
             let r = bx(lower_bound(right)?);
             match op {

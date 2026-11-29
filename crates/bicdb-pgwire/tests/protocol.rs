@@ -4215,6 +4215,78 @@ fn money_text_and_binary_protocol_preserve_exact_cents() {
 }
 
 #[test]
+fn date_bin_wire_reports_temporal_types_and_formats_in_datestyle() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let path = dir.path().to_path_buf();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        bicdb_pgwire::handle_client(stream, path).unwrap();
+    });
+    let mut client = TcpStream::connect(address).unwrap();
+    startup(&mut client);
+    read_until_ready(&mut client);
+    send_query(
+        &mut client,
+        "SET DateStyle TO 'Postgres, MDY'; SET TIME ZONE 'America/Los_Angeles'",
+    );
+    read_query_rows(&mut client);
+    let query = "SELECT pg_catalog.date_bin('5 min', timestamptz '2020-02-01 01:01:01+00',
+                                                     timestamptz '2020-02-01 00:02:30+00'),
+                        date_bin('5 min', timestamp '2020-02-01 01:01:01',
+                                          timestamp '2020-02-01 00:02:30'),
+                        date_bin('1 hour', timestamp 'infinity', timestamptz '2000-01-01'),
+                        date_bin('1 hour', timestamp '-infinity', timestamp '2000-01-01')";
+    send_query(&mut client, query);
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert_eq!(oids, [1184, 1114, 1184, 1114]);
+    assert_eq!(
+        rows,
+        [vec![
+            "Fri Jan 31 16:57:30 2020 PST",
+            "Sat Feb 01 00:57:30 2020",
+            "infinity",
+            "-infinity",
+        ]],
+    );
+
+    send_query(
+        &mut client,
+        "SELECT date_bin(interval::interval, ts, origin)
+         FROM (VALUES ('15 days'), ('2 hours'), ('1 hour 30 minutes'),
+                      ('15 minutes'), ('10 seconds'), ('100 milliseconds'),
+                      ('250 microseconds')) intervals (interval),
+              (VALUES (timestamptz '2020-02-11 15:44:17.71393')) ts (ts),
+              (VALUES (timestamptz '2001-01-01')) origin (origin)",
+    );
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert_eq!(oids, [1184]);
+    assert_eq!(
+        rows,
+        [
+            "Thu Feb 06 00:00:00 2020 PST",
+            "Tue Feb 11 14:00:00 2020 PST",
+            "Tue Feb 11 15:00:00 2020 PST",
+            "Tue Feb 11 15:30:00 2020 PST",
+            "Tue Feb 11 15:44:10 2020 PST",
+            "Tue Feb 11 15:44:17.7 2020 PST",
+            "Tue Feb 11 15:44:17.71375 2020 PST",
+        ]
+        .map(|value| vec![value]),
+    );
+
+    send_parse(&mut client, "bin", query, &[]);
+    send_describe_statement(&mut client, "bin");
+    send_sync(&mut client);
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert!(rows.is_empty());
+    assert_eq!(oids, [1184, 1114, 1184, 1114]);
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn timestamp_binary_results_preserve_epoch_offsets_and_infinities() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

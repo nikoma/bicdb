@@ -4752,7 +4752,9 @@ pub(crate) fn eval_compatibility_function_value(
         }
     }
     // After the bytea overloads (reverse/ltrim/rtrim/btrim on bytea), which need argument types.
-    if let Some(value) = eval_pg_scalar_extra(name, args)? {
+    if let Some(value) =
+        crate::pg_scalar_extra::eval_pg_scalar_extra_with_types(name, args, arg_types)?
+    {
         return Ok(Some(value));
     }
     if let Some(value) = eval_polymorphic_array_function_value(name, args)? {

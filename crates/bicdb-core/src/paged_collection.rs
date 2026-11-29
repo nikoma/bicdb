@@ -3831,6 +3831,33 @@ impl PagedRecords {
             None => Ok(false),
         }
     }
+
+    /// Probe every index-key family of this exact physical generation.
+    /// Deleted versions remain readable through older pinned snapshots.
+    pub(crate) fn has_visible_physical_index_keys(
+        &self,
+        snapshot: &Snapshot,
+        physical: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<bool> {
+        for prefix in index_purge_prefixes(physical) {
+            let mut cursor = self
+                .store
+                .scan_visible_key_prefixes_from(snapshot, &prefix, 0)
+                .map_err(page_error)?;
+            while let Some(candidate) = cursor.next_candidate() {
+                cancellation.check()?;
+                let (key, value) = candidate.map_err(page_error)?;
+                if !key.starts_with(&prefix) {
+                    break;
+                }
+                if value.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
 fn decode_record_values_parallel(rows: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<Record>> {

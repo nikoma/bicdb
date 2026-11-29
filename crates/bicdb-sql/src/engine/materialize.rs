@@ -389,6 +389,9 @@ impl<'db> SqlEngine<'db> {
                         return Ok(value);
                     }
                 }
+                if let Some(value) = eval_integer_float8_call(function, &name, &args, &arg_types)? {
+                    return Ok(value);
+                }
                 if execute_projection
                     && self.sequence_values.is_some()
                     && is_sequence_function_name(&name)
@@ -3698,6 +3701,15 @@ impl<'db> SqlEngine<'db> {
                 &arg_types,
             ) {
                 return Some(pg_type);
+            }
+        }
+        if let Some(arg) = integer_float8_call_argument(function, &name) {
+            if self
+                .infer_env_expr_type(arg, env)
+                .as_deref()
+                .is_some_and(is_integer_float8_input)
+            {
+                return Some("float8".into());
             }
         }
         // ARRAY(SELECT x ...) is an array of the subquery column's type.

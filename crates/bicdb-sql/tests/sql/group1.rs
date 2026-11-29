@@ -2395,6 +2395,11 @@ fn postgres_float8_integer_calls_use_rows_and_respect_routine_search_path() {
         session.execute(sql).unwrap().rows,
         vec![vec![SqlValue::Float(123.0), SqlValue::Float(123.0)]]
     );
+    let no_from = "SELECT float8(123::bigint), pg_catalog.float8(123::bigint)";
+    assert_eq!(
+        session.execute(no_from).unwrap().rows,
+        vec![vec![SqlValue::Float(123.0), SqlValue::Float(123.0)]]
+    );
     session
         .execute("SET search_path = float_cast_shadow, pg_catalog, public")
         .unwrap();
@@ -2410,6 +2415,10 @@ fn postgres_float8_integer_calls_use_rows_and_respect_routine_search_path() {
         result.column_types,
         vec![Some("text".into()), Some("float8".into())]
     );
+
+    let session_result = session.execute(no_from).unwrap();
+    assert_eq!(session_result.rows, result.rows);
+    assert_eq!(session_result.column_types, result.column_types);
 }
 
 #[test]

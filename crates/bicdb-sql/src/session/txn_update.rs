@@ -3397,6 +3397,9 @@ impl<'db> SqlSession<'db> {
                 return Ok(value);
             }
         }
+        if let Some(value) = eval_integer_float8_call(function, &name, &args, &arg_types)? {
+            return Ok(value);
+        }
         if let Some(value) = self.eval_pg_large_object_function(&name, &args)? {
             return Ok(value);
         }

@@ -558,8 +558,11 @@ fn normalize_json_literal_arguments(
         // Each of these functions has one JSON argument type. Unknown string
         // literals invoke that type's input function before evaluation.
         let expressions = crate::function_arg_list(function);
-        if let ([SqlValue::String(raw)], [expression]) = (args, expressions.as_slice()) {
-            if crate::is_string_literal_expr(expression) {
+        if let [SqlValue::String(raw)] = args {
+            if expressions
+                .first()
+                .is_some_and(crate::is_string_literal_expr)
+            {
                 return crate::cast_value_to_pg_type(SqlValue::String(raw.clone()), target)
                     .map(|value| Some(vec![value]));
             }

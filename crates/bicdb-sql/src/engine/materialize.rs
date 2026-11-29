@@ -389,6 +389,9 @@ impl<'db> SqlEngine<'db> {
                         return Ok(value);
                     }
                 }
+                if let Some(value) = eval_integer_float8_call(function, &name, &args, &arg_types)? {
+                    return Ok(value);
+                }
                 if execute_projection
                     && self.sequence_values.is_some()
                     && is_sequence_function_name(&name)
@@ -910,8 +913,17 @@ impl<'db> SqlEngine<'db> {
                 return Ok(result);
             }
         }
-        if let TableFactor::Table { name, .. } = &from.relation {
-            self.reject_encrypted_predicates(&relation_name(name)?, select.selection.as_ref())?;
+        if let TableFactor::Table { name, args, .. } = &from.relation {
+            let relation = relation_name(name)?;
+            if args.is_none() && self.cte(&relation).is_none() {
+                crate::foreign_data::reject_foreign_scan(
+                    self.db_ref(),
+                    self.tx,
+                    &relation,
+                    &current_user_from_gucs(&self.session_gucs),
+                )?;
+            }
+            self.reject_encrypted_predicates(&relation, select.selection.as_ref())?;
         }
         if let Some(result) = self.odoo_auto_install_dependency_query(select, query, from)? {
             return Ok(result);
@@ -3668,6 +3680,10 @@ impl<'db> SqlEngine<'db> {
         }
         let name = object_name(&function.name).ok()?.to_ascii_lowercase();
         let bare_name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+        if function.over.is_some() && is_statistical_window_aggregate(bare_name) {
+            let input = self.infer_env_expr_type(function_arg_list(function).first()?, env)?;
+            return stat_aggregate_result_type(bare_name, Some(&input));
+        }
         // A user-defined function that takes a built-in name's call.
         if bare_name == name
             && crate::routine_overloads::user_function_names(self.db_ref())
@@ -3689,6 +3705,15 @@ impl<'db> SqlEngine<'db> {
                 &arg_types,
             ) {
                 return Some(pg_type);
+            }
+        }
+        if let Some(arg) = integer_float8_call_argument(function, &name) {
+            if self
+                .infer_env_expr_type(arg, env)
+                .as_deref()
+                .is_some_and(is_integer_float8_input)
+            {
+                return Some("float8".into());
             }
         }
         // ARRAY(SELECT x ...) is an array of the subquery column's type.

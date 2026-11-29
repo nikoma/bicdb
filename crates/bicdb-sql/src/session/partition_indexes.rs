@@ -61,6 +61,34 @@ impl<'db> SqlSession<'db> {
 
     pub(crate) fn execute_create_index(&mut self, create_index: &CreateIndex) -> Result<SqlResult> {
         let table = relation_name(&create_index.table_name)?;
+        if crate::foreign_data::foreign_table(self.db_ref(), self.read_tx(), &table)?.is_some() {
+            return Err(SqlError::data_exception_public(
+                "42809",
+                "cannot create an index on a foreign table",
+                None,
+            ));
+        }
+        if let Some(name) = &create_index.name {
+            let physical = relation_name(name)?;
+            let logical = catalog_display_name(&physical);
+            let schema = relation_catalog_namespace(self.db_ref(), &table)?;
+            let relation = relation_name_from_parts(&[schema, logical])?;
+            if crate::foreign_data::foreign_table(self.db_ref(), self.read_tx(), &relation)?
+                .is_some()
+            {
+                if create_index.if_not_exists {
+                    crate::statement_context::relation_exists_skipping(&catalog_display_name(
+                        &relation,
+                    ));
+                    return Ok(SqlResult::command("CREATE INDEX"));
+                }
+                crate::foreign_data::require_unclaimed_relation_name(
+                    self.db_ref(),
+                    self.read_tx(),
+                    &relation,
+                )?;
+            }
+        }
         let Some(schema) = load_schema(self.db_ref(), &table)? else {
             return self.execute_create_index_on_relation(create_index);
         };

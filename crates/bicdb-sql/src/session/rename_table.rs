@@ -34,6 +34,13 @@ pub(super) fn apply(
     schema: &mut TableSchema,
 ) -> Result<()> {
     require_user_relation_name(new)?;
+    crate::foreign_data::require_unclaimed_relation_name(session.db_ref(), session.read_tx(), new)?;
+    crate::foreign_data::require_unclaimed_type_names(
+        session.db_ref(),
+        session.read_tx(),
+        &schema.schema_name,
+        &catalog_display_name(new),
+    )?;
     if (!oracle::is_oracle_database(session.db_ref())?
         && relation_namespace_occupied(session.db_ref(), &schema.schema_name, new)?)
         || user_collection_names(session.db_ref())

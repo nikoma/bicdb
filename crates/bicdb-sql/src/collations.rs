@@ -278,17 +278,56 @@ fn collator_options(locale: &str) -> CollatorOptions {
     options
 }
 
-/// Validates and canonicalizes an ICU locale (BCP 47 or `ll_CC` form).
+/// Validate and canonicalize a BCP 47 tag, an ll_CC spelling, or one of
+/// the root locale's legacy ICU settings our collator actually implements.
 pub(crate) fn canonical_icu_locale(locale: &str) -> Result<String> {
-    let bcp = locale.trim().replace('_', "-");
-    let parsed = icu_locale_core::Locale::try_from_str(&bcp).map_err(|_| {
+    let invalid = || {
         SqlError::data_exception(
             "22023",
             format!("could not convert locale name \"{locale}\" to language tag"),
             None,
         )
-    })?;
+    };
+    let bcp = if locale.is_empty() {
+        "und".to_string()
+    } else if let Some(settings) = locale.strip_prefix('@') {
+        legacy_root_icu_settings(settings).ok_or_else(invalid)?
+    } else {
+        locale.trim().replace('_', "-")
+    };
+    let parsed = icu_locale_core::Locale::try_from_str(&bcp).map_err(|_| invalid())?;
     Ok(parsed.to_string())
+}
+
+fn legacy_root_icu_settings(settings: &str) -> Option<String> {
+    let mut strength = None;
+    let mut case_level = None;
+    for setting in settings.split(';') {
+        let (name, value) = setting.split_once('=')?;
+        let value = value.to_ascii_lowercase();
+        if name.eq_ignore_ascii_case("colStrength") && strength.is_none() {
+            strength = Some(match value.as_str() {
+                "primary" => "-ks-level1",
+                "secondary" => "-ks-level2",
+                _ => return None,
+            });
+        } else if name.eq_ignore_ascii_case("colCaseLevel") && case_level.is_none() {
+            case_level = Some(match value.as_str() {
+                "yes" => "-kc",
+                "no" => "-kc-false",
+                _ => return None,
+            });
+        } else {
+            // An ignored option could give the same spelling to two collations
+            // with different ordering. Reject duplicates and unknown keys.
+            return None;
+        }
+    }
+    Some(format!(
+        "und-u{}{}",
+        case_level.unwrap_or_default(),
+        strength.unwrap_or_default()
+    ))
 }
 
 fn icu_collator(locale: &str) -> Option<Rc<CollatorBorrowed<'static>>> {

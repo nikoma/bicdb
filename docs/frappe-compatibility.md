@@ -33,7 +33,9 @@ BICDB_BIN=target/debug/bicdb REDIS_URL=redis://127.0.0.1:6379 \
 `verify.sh` starts BicDB (`serve --cluster --require-auth --auth-method
 scram-sha-256`, root login `bicdb`), runs `bench init`, `bench new-site`, the
 HTTP smoke test and the test slice, and leaves logs and JUnit files in
-`WORK_DIR`. Frappe builds `mysqlclient` even for PostgreSQL sites, so the
+`WORK_DIR`. When the slice includes the document tests, it prepares Frappe's
+website assets for the permission-page assertions. Frappe builds `mysqlclient`
+even for PostgreSQL sites, so the
 MariaDB client headers (`libmariadb-dev`) and `pkg-config` are needed, and
 `psql` is used to load the framework schema. `bench` refuses to run as root.
 

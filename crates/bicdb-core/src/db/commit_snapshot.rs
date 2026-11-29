@@ -1551,8 +1551,9 @@ impl BicDb {
         let mut last_owner = None;
         let mut wait_edge: Option<wait_graph::WaitEdge<'_>> = None;
         let mut key_wait: Option<row_lock_waiters::KeyWait<'_>> = None;
+        let mut row_wait_cancellation = None;
         for attempt in 0..=max_attempts {
-            if let Some(cancellation) = cancellation {
+            if let Some(cancellation) = row_wait_cancellation.as_ref().or(cancellation) {
                 cancellation.check()?;
             }
             // Route to the key's shard; the check-then-insert stays atomic under
@@ -1589,6 +1590,10 @@ impl BicDb {
                     if attempt == max_attempts {
                         break;
                     }
+                    if attempt == 0 {
+                        row_wait_cancellation =
+                            cancellation.and_then(CancellationToken::start_row_lock_wait);
+                    }
                     // Optional graph policy avoids rejecting an acyclic wait
                     // solely because of transaction age. Keep one live edge
                     // per waiter/owner, replacing it if ownership changes.
@@ -1610,8 +1615,11 @@ impl BicDb {
                         drop(shard);
                         std::hint::spin_loop();
                     } else {
+                        let cancellation = row_wait_cancellation.as_ref().or(cancellation);
                         let wait = || {
                             let mut keep_waiting = true;
+                            let remaining =
+                                cancellation.and_then(CancellationToken::remaining_wait_time);
                             if notify_wait {
                                 if key_wait.is_none() {
                                     key_wait = self.write_locks.register_if_enabled(
@@ -1621,10 +1629,13 @@ impl BicDb {
                                     );
                                 }
                                 if let Some(wait) = &key_wait {
-                                    keep_waiting = wait.wait_for(&mut shard);
+                                    keep_waiting = wait.wait_for(&mut shard, remaining);
                                 } else {
-                                    self.write_locks.waiters[shard_idx]
-                                        .wait_for(&mut shard, Duration::from_micros(250));
+                                    let poll = Duration::from_micros(250);
+                                    self.write_locks.waiters[shard_idx].wait_for(
+                                        &mut shard,
+                                        remaining.map_or(poll, |remaining| poll.min(remaining)),
+                                    );
                                 }
                                 // Admission reacquisition must never hold the
                                 // shard needed by the lock owner's COMMIT.

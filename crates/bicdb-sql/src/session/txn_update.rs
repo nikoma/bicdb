@@ -2,6 +2,10 @@
 //! unchanged — a separate `impl` block on the same type.
 use super::*;
 
+fn unsupported_update_row_image_target() -> SqlError {
+    SqlError::Unsupported("UPDATE RETURNING row image wildcards require an ordinary table".into())
+}
+
 fn has_relation_columns(columns: &[String], relation: &str) -> bool {
     columns.iter().any(|column| {
         column
@@ -405,6 +409,7 @@ impl<'db> SqlSession<'db> {
         .with_routine_host(Some(&SESSION_ROUTINE_HOST))
         .with_oracle_output(self.oracle_output.clone());
         engine.sequence_values = Some(self.sequence_values.clone());
+        engine.in_subtransaction = self.in_subtransaction();
         engine
     }
 
@@ -821,9 +826,18 @@ impl<'db> SqlSession<'db> {
         if crate::citext::reads_heap(self.db_ref(), update)? {
             return Err(crate::citext::unsupported_heap_use());
         }
+        let row_images = if merge.is_none() {
+            crate::update_row_images::update_row_images(update, || {
+                Ok(!oracle::is_oracle_database(self.db_ref())?)
+            })?
+        } else {
+            None
+        };
         if merge.is_none() {
-            if let Some(result) = self.execute_inherited_update(update, &ctes, match_policy)? {
-                return Ok(result);
+            if row_images.is_none() {
+                if let Some(result) = self.execute_inherited_update(update, &ctes, match_policy)? {
+                    return Ok(result);
+                }
             }
         } else {
             super::inheritance_dml::reject_merge_into_inheritance_parent(
@@ -858,6 +872,9 @@ impl<'db> SqlSession<'db> {
             self.require_select_on_names(&table, &names, std::slice::from_ref(&target_alias))?;
         }
         if let Some(view) = load_view(self.db_ref(), &table)? {
+            if row_images.is_some() {
+                return Err(unsupported_update_row_image_target());
+            }
             let triggers = self.instead_of_triggers(&view.name, "update")?;
             if !triggers.is_empty() {
                 return self.execute_instead_of_update(update, view, triggers, ctes);
@@ -865,6 +882,16 @@ impl<'db> SqlSession<'db> {
             return self.execute_update_of_view(update, view, ctes, match_policy);
         }
         let schema = load_schema_shared(self.db_ref(), &table)?;
+        if row_images.is_some()
+            && (!ctes.is_empty()
+                || schema.as_ref().is_none_or(|schema| {
+                    schema.partitioning.is_some()
+                        || schema.partition_of.is_some()
+                        || !schema.inheritance_children.is_empty()
+                }))
+        {
+            return Err(unsupported_update_row_image_target());
+        }
         if let Some(schema) = schema.as_deref() {
             // PostgreSQL resolves every SET target, even when no row matches.
             for assignment in &update.assignments {
@@ -936,10 +963,11 @@ impl<'db> SqlSession<'db> {
         // Simple updates of resident rows never parse the row: the assigned
         // columns are spliced into the old row's JSON text and the result is
         // written in its stored form (typed resident rows phase 3).
-        if let Some(schema) = schema
-            .as_ref()
-            .filter(|_| match_policy == UpdateMatchPolicy::First && !original_name_is_source)
-        {
+        if let Some(schema) = schema.as_ref().filter(|_| {
+            row_images.is_none()
+                && match_policy == UpdateMatchPolicy::First
+                && !original_name_is_source
+        }) {
             if let Some(result) = self.try_execute_update_stored(
                 update,
                 &ctes,
@@ -1034,9 +1062,10 @@ impl<'db> SqlSession<'db> {
         // row triggers, or extension event bindings. When none applies (the
         // common OLTP case) the per-row `before` deep clone and the
         // (before, after) pair clone are both skipped.
-        let needs_before_image = schema
-            .as_ref()
-            .is_some_and(|schema| schema.requires_row_move_plan())
+        let needs_before_image = row_images.is_some()
+            || schema
+                .as_ref()
+                .is_some_and(|schema| schema.requires_row_move_plan())
             || match_policy != UpdateMatchPolicy::First
             || match schema.as_deref() {
                 None => true,
@@ -1132,7 +1161,7 @@ impl<'db> SqlSession<'db> {
                     let Some(latest) = latest else {
                         continue;
                     };
-                    if candidate.physical_table.is_some() {
+                    if candidate.physical_table.is_some() || row_images.is_some() {
                         let engine = self.sql_engine_with_ctes(ctes.clone());
                         if !rls_allows_record_with_schema(
                             &engine,
@@ -1602,6 +1631,17 @@ impl<'db> SqlSession<'db> {
         // still borrowed here, so the whole record vector can then MOVE into
         // the write instead of being deep-cloned for the projection.
         let returning_result = match update.returning.as_deref() {
+            Some(returning) if row_images.is_some() => Some(
+                self.project_update_row_images(
+                    &table,
+                    schema
+                        .as_deref()
+                        .expect("row images require a table schema"),
+                    returning,
+                    row_images.as_deref().expect("checked row image projection"),
+                    &before_after_records,
+                )?,
+            ),
             Some(returning) if from_rows.is_none() => {
                 Some(self.project_returning_records_with_alias(
                     &table,
@@ -1728,6 +1768,47 @@ impl<'db> SqlSession<'db> {
             );
         }
         Ok(SqlResult::command(format!("UPDATE {updated}")))
+    }
+
+    fn project_update_row_images(
+        &self,
+        table: &str,
+        schema: &TableSchema,
+        returning: &[SelectItem],
+        images: &[crate::update_row_images::UpdateRowImage],
+        records: &[(Record, Record)],
+    ) -> Result<SqlResult> {
+        use crate::update_row_images::UpdateRowImage;
+        let fields = FieldRef::wildcard(Some(schema));
+        let columns = images
+            .iter()
+            .flat_map(|_| fields.iter().map(FieldRef::name))
+            .collect();
+        let mut rows = Vec::with_capacity(records.len());
+        for (index, (before, after)) in records.iter().enumerate() {
+            if index % 1024 == 0 {
+                self.cancellation.check()?;
+            }
+            let row = images
+                .iter()
+                .flat_map(|image| {
+                    let record = match image {
+                        UpdateRowImage::Before => before,
+                        UpdateRowImage::After => after,
+                    };
+                    fields.iter().map(|field| field.value(record))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            rows.push(row);
+        }
+        Ok(SqlResult::new(columns, rows)
+            .with_column_types(returning_projection_column_types(returning, Some(schema)))
+            .with_column_metadata(returning_projection_column_metadata(
+                self.db_ref(),
+                table,
+                returning,
+                Some(schema),
+            )))
     }
 
     /// Whether an UPDATE's consumers need each row's pre-update image: a
@@ -3396,6 +3477,9 @@ impl<'db> SqlSession<'db> {
                 return Ok(value);
             }
         }
+        if let Some(value) = eval_integer_float8_call(function, &name, &args, &arg_types)? {
+            return Ok(value);
+        }
         if let Some(value) = self.eval_pg_large_object_function(&name, &args)? {
             return Ok(value);
         }
@@ -3559,8 +3643,14 @@ impl<'db> SqlSession<'db> {
             Expr::Function(function) if is_pg_notify_function(function)? => {
                 self.eval_pg_notify_function(function)
             }
-            Expr::Function(function) if is_export_snapshot_call(function) => {
-                self.export_transaction_snapshot()
+            Expr::Function(function)
+                if super::exported_snapshots::is_export_snapshot_call(function) =>
+            {
+                super::exported_snapshots::export_snapshot(
+                    self.db_ref(),
+                    self.read_tx(),
+                    self.in_subtransaction(),
+                )
             }
             Expr::Function(function)
                 if matches!(function.args, FunctionArguments::Subquery(_))
@@ -4385,6 +4475,7 @@ impl<'db> SqlSession<'db> {
         );
         session.row_routine_call = true;
         session.parent_tx = engine.tx;
+        session.active_subtransaction = engine.in_subtransaction;
         session.session_gucs = engine.session_gucs.clone();
         if let Some(values) = &engine.sequence_values {
             session.sequence_values = values.clone();
@@ -5218,7 +5309,13 @@ impl<'db> SqlSession<'db> {
         let ddl_undo_len = self.ddl_undo.len();
         let savepoint_len = self.savepoints.len();
         let notifications_len = self.pending_notifications.len();
-        match self.execute_routine_statements(frame, statements) {
+        // A PostgreSQL EXCEPTION block runs its body in an internal
+        // subtransaction. Its handler runs after that subtransaction ends.
+        let outer_subtransaction = self.active_subtransaction;
+        self.active_subtransaction |= !frame.oracle_procedural_evaluation;
+        let result = self.execute_routine_statements(frame, statements);
+        self.active_subtransaction = outer_subtransaction;
+        match result {
             Ok(control) => Ok(control),
             Err(error) => self.execute_routine_exception_handler(
                 frame,
@@ -8705,17 +8802,6 @@ pub(crate) fn foreign_key_declaring_relation(
         current = parent;
     }
     Ok(current.name)
-}
-
-/// `pg_export_snapshot()` (outlined: the session evaluator recurses).
-#[inline(never)]
-fn is_export_snapshot_call(function: &sqlparser::ast::Function) -> bool {
-    object_name(&function.name).is_ok_and(|name| {
-        matches!(
-            name.to_ascii_lowercase().as_str(),
-            "pg_export_snapshot" | "pg_catalog.pg_export_snapshot"
-        )
-    }) && function_arg_list(function).is_empty()
 }
 
 impl SqlSession<'_> {

@@ -1462,6 +1462,20 @@ pub(crate) fn execute_builtin_function_with_engine(
     if let Some(error) = crate::session::event_trigger_function_error(bare_name) {
         return Err(error);
     }
+    if let Some(db) = db.filter(|_| {
+        bare_name == "pg_export_snapshot"
+            && crate::session::exported_snapshots::is_export_snapshot_call(function)
+    }) {
+        let value = crate::session::exported_snapshots::export_snapshot(
+            db,
+            tx,
+            query_engine.is_some_and(|engine| engine.in_subtransaction),
+        )?;
+        return Ok(
+            SqlResult::new(vec![bare_name.to_string()], vec![vec![value]])
+                .with_column_types(vec![Some("text".into())]),
+        );
+    }
     if matches!(name.as_str(), "coalesce" | "pg_catalog.coalesce") {
         let expr = Expr::Function(function.clone());
         if let Some(db) = db {
@@ -2144,12 +2158,11 @@ fn schema_column_projected_pg_type(column: &ColumnSchema) -> String {
         .unwrap_or_else(|| column.pg_type.clone())
 }
 
-fn schema_column_array_delimiter(column: &ColumnSchema) -> Option<char> {
+fn schema_column_array_text_output(column: &ColumnSchema) -> Option<(String, char)> {
     column
         .user_type
         .as_ref()
-        .filter(|user_type| user_type.array)
-        .map(UserTypeColumnSchema::scalar_delimiter)
+        .and_then(user_type_array_text_output)
 }
 
 pub(crate) fn schema_projected_field(field: FieldRef, schema: Option<&TableSchema>) -> FieldRef {
@@ -2163,13 +2176,13 @@ pub(crate) fn schema_projected_field(field: FieldRef, schema: Option<&TableSchem
                     FieldRef::PrimaryKey {
                         name: column.name.clone(),
                         pg_type: schema_column_projected_pg_type(column),
-                        array_delimiter: schema_column_array_delimiter(column),
+                        array_text_output: schema_column_array_text_output(column),
                     }
                 } else {
                     FieldRef::TypedColumn {
                         name: column.name.clone(),
                         pg_type: schema_column_projected_pg_type(column),
-                        array_delimiter: schema_column_array_delimiter(column),
+                        array_text_output: schema_column_array_text_output(column),
                     }
                 }
             } else {
@@ -2182,7 +2195,7 @@ pub(crate) fn schema_projected_field(field: FieldRef, schema: Option<&TableSchem
                 .map(|schema_column| FieldRef::TypedColumn {
                     name: schema_column.name.clone(),
                     pg_type: schema_column_projected_pg_type(schema_column),
-                    array_delimiter: schema_column_array_delimiter(schema_column),
+                    array_text_output: schema_column_array_text_output(schema_column),
                 })
                 .unwrap_or(FieldRef::Column(column)),
             None => FieldRef::MetadataPath(path),
@@ -2199,7 +2212,7 @@ pub(crate) fn schema_projected_field(field: FieldRef, schema: Option<&TableSchem
             Some(column) => FieldRef::TypedColumn {
                 name: column.name.clone(),
                 pg_type: schema_column_projected_pg_type(column),
-                array_delimiter: schema_column_array_delimiter(column),
+                array_text_output: schema_column_array_text_output(column),
             },
             None => FieldRef::Payload,
         },
@@ -2252,7 +2265,7 @@ pub(crate) fn schema_projected_field(field: FieldRef, schema: Option<&TableSchem
         FieldRef::PrimaryKey {
             name: schema_column.name.clone(),
             pg_type: schema_column_projected_pg_type(schema_column),
-            array_delimiter: schema_column_array_delimiter(schema_column),
+            array_text_output: schema_column_array_text_output(schema_column),
         }
     } else if is_json_pg_type(&schema_column.pg_type) {
         FieldRef::JsonColumn(schema_column.name.clone())
@@ -2260,7 +2273,7 @@ pub(crate) fn schema_projected_field(field: FieldRef, schema: Option<&TableSchem
         FieldRef::TypedColumn {
             name: schema_column.name.clone(),
             pg_type: schema_column_projected_pg_type(schema_column),
-            array_delimiter: schema_column_array_delimiter(schema_column),
+            array_text_output: schema_column_array_text_output(schema_column),
         }
     }
 }
@@ -2350,7 +2363,7 @@ pub(crate) enum FieldRef {
     PrimaryKey {
         name: String,
         pg_type: String,
-        array_delimiter: Option<char>,
+        array_text_output: Option<(String, char)>,
     },
     Column(String),
     OracleBlobColumn {
@@ -2360,7 +2373,7 @@ pub(crate) enum FieldRef {
     TypedColumn {
         name: String,
         pg_type: String,
-        array_delimiter: Option<char>,
+        array_text_output: Option<(String, char)>,
     },
     JsonColumn(String),
     MetadataPath(Vec<String>),
@@ -2385,15 +2398,24 @@ impl FieldRef {
         }
     }
 
-    fn declared_array_delimiter(&self) -> Option<char> {
+    fn declared_array_text_output(&self) -> Option<(String, char)> {
         match self {
             Self::PrimaryKey {
-                array_delimiter, ..
+                array_text_output: Some(output),
+                ..
             }
             | Self::TypedColumn {
-                array_delimiter, ..
-            } => *array_delimiter,
-            _ => None,
+                array_text_output: Some(output),
+                ..
+            } => Some(output.clone()),
+            _ => {
+                let pg_type = self.declared_pg_type()?;
+                let element = pg_type.strip_suffix("[]")?;
+                Some((
+                    element.to_owned(),
+                    pg_type_delimiter(element).unwrap_or(','),
+                ))
+            }
         }
     }
 
@@ -2439,22 +2461,12 @@ impl FieldRef {
                     value => value,
                 });
             }
-            if let Some(element_type) = self
-                .declared_pg_type()
-                .as_deref()
-                .and_then(|pg_type| pg_type.strip_suffix("[]"))
-            {
+            if let Some((element, delimiter)) = self.declared_array_text_output() {
                 if matches!(value, SqlValue::Null) {
                     return Ok(SqlValue::Null);
                 }
-                return postgres_array_cast_text_value_of(
-                    element_type,
-                    &value,
-                    self.declared_array_delimiter()
-                        .or_else(|| pg_type_delimiter(element_type))
-                        .unwrap_or(','),
-                )
-                .map(SqlValue::String);
+                return postgres_array_cast_text_value_of(&element, &value, delimiter)
+                    .map(SqlValue::String);
             }
         }
         cast_value(value, data_type)
@@ -2876,7 +2888,7 @@ pub(crate) fn schema_column_field_ref(column: &ColumnSchema) -> FieldRef {
         return FieldRef::PrimaryKey {
             name: column.name.clone(),
             pg_type: schema_column_projected_pg_type(column),
-            array_delimiter: schema_column_array_delimiter(column),
+            array_text_output: schema_column_array_text_output(column),
         };
     }
     if is_json_pg_type(&column.pg_type) {
@@ -2887,13 +2899,13 @@ pub(crate) fn schema_column_field_ref(column: &ColumnSchema) -> FieldRef {
         FieldRef::TypedColumn {
             name: column.name.clone(),
             pg_type: schema_column_projected_pg_type(column),
-            array_delimiter: schema_column_array_delimiter(column),
+            array_text_output: schema_column_array_text_output(column),
         }
     } else if name.eq_ignore_ascii_case("metadata") {
         FieldRef::TypedColumn {
             name: column.name.clone(),
             pg_type: schema_column_projected_pg_type(column),
-            array_delimiter: schema_column_array_delimiter(column),
+            array_text_output: schema_column_array_text_output(column),
         }
     } else if name.eq_ignore_ascii_case("timestamp") {
         FieldRef::Timestamp
@@ -2901,7 +2913,7 @@ pub(crate) fn schema_column_field_ref(column: &ColumnSchema) -> FieldRef {
         FieldRef::TypedColumn {
             name: column.name.clone(),
             pg_type: schema_column_projected_pg_type(column),
-            array_delimiter: schema_column_array_delimiter(column),
+            array_text_output: schema_column_array_text_output(column),
         }
     } else if name.eq_ignore_ascii_case("vector") {
         FieldRef::Vector
@@ -2909,7 +2921,7 @@ pub(crate) fn schema_column_field_ref(column: &ColumnSchema) -> FieldRef {
         FieldRef::TypedColumn {
             name: column.name.clone(),
             pg_type: schema_column_projected_pg_type(column),
-            array_delimiter: schema_column_array_delimiter(column),
+            array_text_output: schema_column_array_text_output(column),
         }
     }
 }

@@ -90,6 +90,17 @@ pub(crate) fn zip_call_args(function: &Function) -> Vec<Expr> {
         .collect()
 }
 
+/// Static output columns of a zero-argument PostgreSQL set-returning builtin.
+pub(crate) fn builtin_table_columns(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    if crate::runtime::is_listening_channels_function(name) {
+        Some(&[(crate::runtime::LISTENING_CHANNELS, "text")])
+    } else if crate::pg_keywords::is_function(name) {
+        Some(crate::pg_keywords::COLUMNS)
+    } else {
+        None
+    }
+}
+
 /// Whether the set-returning function `name` returns rows (a composite)
 /// rather than one base-type value per row.
 pub(crate) fn returns_row(db: &BicDb, name: &str) -> Result<bool> {
@@ -99,6 +110,12 @@ pub(crate) fn returns_row(db: &BicDb, name: &str) -> Result<bool> {
 
 /// The field types of the rows `name` returns, for a whole-row value.
 pub(crate) fn row_field_types(db: &BicDb, name: &str, count: usize) -> Result<Vec<Option<String>>> {
+    if let Some(columns) = builtin_table_columns(name) {
+        return Ok(columns
+            .iter()
+            .map(|(_, kind)| Some((*kind).into()))
+            .collect());
+    }
     if let Some(declared) = crate::engine::materialize::declared_table_function_columns(db, name) {
         return Ok(declared.into_iter().map(|(_, pg_type)| pg_type).collect());
     }
@@ -140,6 +157,9 @@ impl CallFinder<'_> {
         let Ok(name) = object_name(&function.name) else {
             return false;
         };
+        if builtin_table_columns(&name).is_some() && call_args(function).is_empty() {
+            return true;
+        }
         // A lookup that fails leaves the query to its normal handling.
         let Ok(Some(routine)) = resolve_routine_cached(self.db, RoutineKind::Function, &name)
         else {

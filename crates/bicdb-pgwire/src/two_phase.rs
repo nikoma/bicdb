@@ -14,7 +14,7 @@ fn requester_identity(
 
 /// Why this connection's transaction cannot be prepared, if it cannot.
 fn prepare_refusal(server: &PgWireServer, state: &ConnectionState) -> Option<SqlError> {
-    if !state.tx_notifications.is_empty() || state.tx_listen_changed {
+    if !state.tx_notifications.is_empty() || !state.tx_subscription_changes.is_empty() {
         return Some(cannot_prepare("has executed LISTEN, UNLISTEN, or NOTIFY"));
     }
     if state.session_state.has_transaction_hold_cursor() {
@@ -115,13 +115,20 @@ fn prepare(
     };
     let tx = state.tx.take().expect("checked open transaction");
     // Deferred constraints are checked at PREPARE, as at COMMIT.
-    let mut tx = match drain_deferred_trigger_hooks(server, state, cancellation, tx) {
-        Ok(tx) => tx,
-        Err(error) => {
-            end_failed_prepare(server, state);
-            return Err(error);
-        }
-    };
+    let mut notifications = Vec::new();
+    let mut tx =
+        match drain_deferred_trigger_hooks(server, state, cancellation, tx, &mut notifications) {
+            Ok(tx) => tx,
+            Err(error) => {
+                end_failed_prepare(server, state);
+                return Err(error);
+            }
+        };
+    if !notifications.is_empty() {
+        let _ = tx.rollback();
+        end_failed_prepare(server, state);
+        return Err(cannot_prepare("has executed LISTEN, UNLISTEN, or NOTIFY").into());
+    }
     let prepared = (|| {
         let _admission = server.try_admit_write()?;
         let db = server.read_db_for_transaction_progress()?;

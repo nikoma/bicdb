@@ -62,6 +62,25 @@ impl BicDb {
         logical: &str,
         physical: &str,
     ) -> Result<Option<String>> {
+        self.publish_full_text_generation_inner(logical, physical, None)
+    }
+
+    pub(super) fn publish_full_text_generation_if_current(
+        &self,
+        logical: &str,
+        physical: &str,
+        previous: &str,
+    ) -> Result<()> {
+        self.publish_full_text_generation_inner(logical, physical, Some(previous))?;
+        Ok(())
+    }
+
+    fn publish_full_text_generation_inner(
+        &self,
+        logical: &str,
+        physical: &str,
+        expected: Option<&str>,
+    ) -> Result<Option<String>> {
         if self.btree_bindings.lock().contains_key(logical) {
             return Err(BicDbError::Index(
                 "cannot retarget an authoritative B-tree binding through the legacy alias file"
@@ -69,14 +88,28 @@ impl BicDb {
             ));
         }
         let mut catalog = self.fts_generations.lock();
+        self.check_recovery_state()?;
+        if let Some(expected) = expected {
+            let current = catalog.indexes.get(logical).map_or(logical, String::as_str);
+            if current == physical {
+                return Ok(Some(physical.to_string()));
+            }
+            if current != expected {
+                return Err(BicDbError::Index(format!(
+                    "full-text index `{logical}` changed serving generation during publication"
+                )));
+            }
+        }
         let old = catalog
             .indexes
             .insert(logical.to_string(), physical.to_string());
         let bytes = serde_json::to_vec_pretty(&*catalog)?;
-        if let Err(error) = storage::write_atomic(
+        if let Err(error) = storage::replace_durably(
             &self.path.join(DEFAULT_FTS_GENERATION_CATALOG),
-            &bytes,
+            storage::ReplaceContents::Plain(&bytes),
             self.config.fsync,
+            "fts_generation_catalog.publish",
+            storage::FailClosed::AfterRename(&self.durability),
         ) {
             match old.as_ref() {
                 Some(old) => {
@@ -92,6 +125,25 @@ impl BicDb {
             paged.set_index_alias(logical, physical);
         }
         Ok(old.or_else(|| Some(logical.to_string())))
+    }
+
+    pub(super) fn reclaim_unbound_full_text_generation(
+        &self,
+        paged: &Arc<crate::paged_collection::PagedRecords>,
+        physical: &str,
+    ) -> Result<()> {
+        let catalog = self.fts_generations.lock();
+        self.check_recovery_state()?;
+        let bound_by_alias = catalog.indexes.values().any(|alias| alias == physical);
+        let bound_without_alias =
+            self.indexes.contains_key(physical) && !catalog.indexes.contains_key(physical);
+        if bound_by_alias || bound_without_alias {
+            return Err(BicDbError::Index(format!(
+                "cannot reclaim serving full-text generation `{physical}`"
+            )));
+        }
+        // Keep the alias catalog locked until reclamation has finished.
+        self.remove_physical_index_entries(paged, physical)
     }
 
     pub(crate) fn remove_physical_index_entries(
@@ -863,6 +915,8 @@ impl BicDb {
         // nodes/delta are only a space leak, reclaimed by the create-time
         // purge or the next completed drop.
         if self.indexes.contains_key(name) {
+            self.cleanup_paged_btree_reindex(name)?;
+            self.cleanup_paged_full_text_reindex(name)?;
             if let Some(paged) = self.paged_records.clone() {
                 if paged
                     .spatial_meta(&paged.latest_snapshot(), name)?
@@ -921,6 +975,9 @@ impl BicDb {
                 "index `{new_name}` already exists"
             )));
         }
+
+        self.cleanup_paged_btree_reindex(&existing_name)?;
+        self.cleanup_paged_full_text_reindex(&existing_name)?;
 
         // A packed spatial index's durable keyspace (meta/nodes/delta in
         // [0,0,13]) is keyed by the index NAME with no alias indirection.
@@ -2367,10 +2424,9 @@ impl BicDb {
         let diagnostic_name = if self.fts_generations.lock().indexes.contains_key(name) {
             name.to_string()
         } else {
-            crate::fts_build::FtsBuildWorkspace::open_existing(
+            crate::fts_build::FtsBuildWorkspace::inspect_existing(
                 &self.path.join(DEFAULT_FTS_BUILD_DIR),
                 name,
-                self.config.fsync,
             )?
             .map(|workspace| workspace.physical_index().to_string())
             .unwrap_or_else(|| name.to_string())

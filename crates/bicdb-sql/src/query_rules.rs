@@ -256,6 +256,12 @@ impl SqlSession<'_> {
             return Err(SqlError::InvalidCollection(rule.table));
         }
         self.require_table_ownership(&rule.table, "create a rule on it")?;
+        if load_schema(self.db_ref(), &rule.table)?
+            .as_ref()
+            .is_some_and(crate::citext::has_heap_columns)
+        {
+            return Err(crate::citext::unsupported_heap_use());
+        }
         let key = rule_key(&rule.table, &rule.name);
         let previous = load_rule(self.db_ref(), &key)?;
         if !or_replace && previous.is_some() {

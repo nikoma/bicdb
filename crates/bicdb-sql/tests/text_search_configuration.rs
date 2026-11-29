@@ -1,5 +1,141 @@
-use bicdb_core::BicDb;
+use bicdb_core::{BicDb, Record};
 use bicdb_sql::{render_oid_alias_value, SqlSession, SqlValue};
+
+#[test]
+fn new_builtin_copies_use_token_mappings_without_rewriting_legacy_copies() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let configurations = "__bicdb_pg_ts_configurations";
+    db.create_collection(configurations).unwrap();
+    db.insert(
+        configurations,
+        Record::new("9876543").with_metadata(serde_json::json!({
+            "oid": 9876543,
+            "schema": "public",
+            "name": "legacy_copy",
+            "owner": "bicdb",
+            "source_oid": 13248
+        })),
+    )
+    .unwrap();
+    {
+        let mut sql = SqlSession::new(&mut db);
+        sql.execute("CREATE TEXT SEARCH CONFIGURATION mapped_copy (COPY = pg_catalog.english)")
+            .unwrap();
+        sql.execute("CREATE TEXT SEARCH CONFIGURATION legacy_clone (COPY = legacy_copy)")
+            .unwrap();
+    }
+    drop(db);
+
+    let mut db = BicDb::open(root.path()).unwrap();
+    let rows = SqlSession::new(&mut db)
+        .execute(
+            "SELECT to_tsvector('mapped_copy', 'covid19s running dogs')::text,
+                    to_tsvector('legacy_copy', 'covid19s running dogs')::text,
+                    to_tsvector('legacy_clone', 'covid19s running dogs')::text,
+                    to_tsvector('pg_catalog.english', 'covid19s running dogs')::text",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0][0].to_cell(), "'covid19s':1 'dog':3 'run':2");
+    for legacy in &rows[0][1..] {
+        assert_eq!(legacy.to_cell(), "'covid19':1 'dog':3 'run':2");
+    }
+}
+
+#[test]
+fn text_search_dictionary_ownership_is_visible_and_rolls_back() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut sql = SqlSession::new(&mut db);
+    sql.execute("CREATE ROLE dictionary_owner").unwrap();
+    sql.execute("CREATE TEXT SEARCH DICTIONARY owned_words (TEMPLATE = simple)")
+        .unwrap();
+    let catalog =
+        "SELECT pg_get_userbyid(dictowner) FROM pg_ts_dict WHERE dictname = 'owned_words'";
+    let previous = sql.execute(catalog).unwrap().rows;
+    assert_eq!(
+        sql.execute("ALTER TEXT SEARCH DICTIONARY owned_words OWNER TO missing_dictionary_owner")
+            .unwrap_err()
+            .sqlstate(),
+        "42704"
+    );
+    sql.execute("BEGIN").unwrap();
+    sql.execute("ALTER TEXT SEARCH DICTIONARY owned_words OWNER TO dictionary_owner")
+        .unwrap();
+    assert_eq!(
+        sql.execute(catalog).unwrap().rows[0][0].to_cell(),
+        "dictionary_owner"
+    );
+    sql.execute("ROLLBACK").unwrap();
+    assert_eq!(sql.execute(catalog).unwrap().rows, previous);
+}
+
+#[test]
+fn synonym_dictionary_preserves_prefixes_in_queries_and_survives_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    {
+        let mut sql = SqlSession::new(&mut db);
+        assert_eq!(
+            sql.execute(
+                "CREATE TEXT SEARCH DICTIONARY rejected (TEMPLATE = synonym, SYNONYMS = '../x')"
+            )
+            .unwrap_err()
+            .sqlstate(),
+            "22023"
+        );
+        sql.execute("CREATE TEXT SEARCH DICTIONARY syn_words (TEMPLATE = synonym, SYNONYMS = synonym_sample)")
+            .unwrap();
+        sql.execute("CREATE TEXT SEARCH CONFIGURATION syn_config (PARSER = pg_catalog.default)")
+            .unwrap();
+        sql.execute("ALTER TEXT SEARCH CONFIGURATION syn_config ADD MAPPING FOR asciiword WITH syn_words, simple")
+            .unwrap();
+    }
+    db.require_sql_text_search_synonym_v1().unwrap();
+    drop(db);
+
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut sql = SqlSession::new(&mut db);
+    let result = sql.execute(
+        "SELECT ts_lexize('syn_words', 'indices')::text, ts_lexize('syn_words', 'absent') IS NULL,
+                to_tsvector('syn_config', 'indices PostgreSQL absent')::text,
+                plainto_tsquery('syn_config', 'indices absent')::text,
+                to_tsquery('syn_config', 'indices:A & absent')::text,
+                phraseto_tsquery('syn_config', 'indices absent')::text,
+                websearch_to_tsquery('syn_config', 'indices absent')::text",
+    ).unwrap();
+    assert_eq!(
+        result.rows[0]
+            .iter()
+            .map(SqlValue::to_cell)
+            .collect::<Vec<_>>(),
+        [
+            "{index}",
+            "true",
+            "'absent':3 'index':1 'pgsql':2",
+            "'index':* & 'absent'",
+            "'index':*A & 'absent'",
+            "'index':* <-> 'absent'",
+            "'index':* & 'absent'"
+        ],
+    );
+    sql.execute("ALTER TEXT SEARCH DICTIONARY syn_words (CASESENSITIVE = true)")
+        .unwrap();
+    let result = sql
+        .execute(
+            "SELECT ts_lexize('syn_words', 'PostgreSQL') IS NULL,
+                ts_lexize('syn_words', 'postgresql')::text",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0]
+            .iter()
+            .map(SqlValue::to_cell)
+            .collect::<Vec<_>>(),
+        ["true", "{pgsql}"],
+    );
+}
 
 #[test]
 fn copied_text_search_configurations_keep_their_oid_and_lexemes_after_reopen() {

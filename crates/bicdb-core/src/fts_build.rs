@@ -124,6 +124,12 @@ pub(crate) struct FtsBuildCheckpoint {
     pub progressive_terms: u64,
     #[serde(default)]
     pub progressive_old_generation: Option<String>,
+    /// Generation displaced by final publication. Recorded before the alias
+    /// changes so a retry can retire the correct namespace after the switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_published_generation: Option<String>,
+    #[serde(default)]
+    pub final_segment_empty: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -208,6 +214,21 @@ impl FtsBuildWorkspace {
         logical_index: &str,
         fsync: bool,
     ) -> Result<Option<Self>> {
+        Self::load_existing(root, logical_index, fsync, true)
+    }
+
+    /// Read a live checkpoint without touching files an active writer may
+    /// have prepared but has not yet committed in the checkpoint.
+    pub(crate) fn inspect_existing(root: &Path, logical_index: &str) -> Result<Option<Self>> {
+        Self::load_existing(root, logical_index, false, false)
+    }
+
+    fn load_existing(
+        root: &Path,
+        logical_index: &str,
+        fsync: bool,
+        resume: bool,
+    ) -> Result<Option<Self>> {
         let dir = root.join(build_dir_name(logical_index));
         let checkpoint_path = dir.join(CHECKPOINT_FILE);
         let bytes = match fs::read(checkpoint_path) {
@@ -220,19 +241,53 @@ impl FtsBuildWorkspace {
             || checkpoint.logical_index != logical_index
             || checkpoint.phase == FtsBuildPhase::Complete
         {
-            remove_build_dir(&dir)?;
+            if resume {
+                remove_build_dir(&dir)?;
+            }
             return Ok(None);
         }
-        cleanup_temporary_files(&dir)?;
         let workspace = Self {
             dir,
             fsync,
             checkpoint,
         };
-        if workspace.checkpoint.phase == FtsBuildPhase::Tokenizing {
-            workspace.remove_uncheckpointed_runs()?;
+        if resume {
+            cleanup_temporary_files(&workspace.dir)?;
+            if workspace.checkpoint.phase == FtsBuildPhase::Tokenizing {
+                workspace.remove_uncheckpointed_runs()?;
+            }
         }
         Ok(Some(workspace))
+    }
+
+    pub(crate) fn create_sql_reindex(
+        root: &Path,
+        logical_index: &str,
+        collection: &str,
+        source_signature: &str,
+        previous: String,
+        fsync: bool,
+    ) -> Result<Self> {
+        fs::create_dir_all(root)?;
+        if fsync {
+            crate::storage::sync_parent_directory(root)?;
+        }
+        let dir = root.join(build_dir_name(logical_index));
+        fs::create_dir_all(&dir)?;
+        if fsync {
+            crate::storage::sync_parent_directory(&dir)?;
+        }
+        let mut checkpoint = new_checkpoint(logical_index, collection, source_signature);
+        // A private namespace must never reuse abandoned generation bytes.
+        checkpoint.physical_index = format!("$fr{}", Uuid::new_v4().simple());
+        checkpoint.previous_published_generation = Some(previous);
+        let workspace = Self {
+            dir,
+            fsync,
+            checkpoint,
+        };
+        workspace.save()?;
+        Ok(workspace)
     }
 
     pub(crate) fn open_or_create(
@@ -241,6 +296,7 @@ impl FtsBuildWorkspace {
         collection: &str,
         source_signature: &str,
         fsync: bool,
+        require_matching_source: bool,
     ) -> Result<Self> {
         fs::create_dir_all(root)?;
         let dir = root.join(build_dir_name(logical_index));
@@ -248,12 +304,20 @@ impl FtsBuildWorkspace {
         let checkpoint = match fs::read(&checkpoint_path) {
             Ok(bytes) => {
                 let checkpoint: FtsBuildCheckpoint = serde_json::from_slice(&bytes)?;
-                if checkpoint.version != BUILD_CHECKPOINT_VERSION
+                let incompatible = checkpoint.version != BUILD_CHECKPOINT_VERSION
                     || checkpoint.logical_index != logical_index
                     || checkpoint.collection != collection
-                    || checkpoint.source_signature != source_signature
-                    || checkpoint.phase == FtsBuildPhase::Complete
+                    || checkpoint.source_signature != source_signature;
+                if incompatible
+                    && require_matching_source
+                    && checkpoint.phase != FtsBuildPhase::Complete
                 {
+                    return Err(BicDbError::Index(format!(
+                        "full-text build `{logical_index}` has an incompatible unfinished source. \
+                         Resume requires the original verified binding. Otherwise explicitly abandon the build."
+                    )));
+                }
+                if incompatible || checkpoint.phase == FtsBuildPhase::Complete {
                     remove_build_dir(&dir)?;
                     new_checkpoint(logical_index, collection, source_signature)
                 } else {
@@ -419,6 +483,16 @@ impl FtsBuildWorkspace {
     pub(crate) fn set_phase(&mut self, phase: FtsBuildPhase) -> Result<()> {
         check_crash(phase)?;
         self.checkpoint.phase = phase;
+        self.save()
+    }
+
+    pub(crate) fn record_previous_published_generation(&mut self, physical: String) -> Result<()> {
+        self.checkpoint.previous_published_generation = Some(physical);
+        self.save()
+    }
+
+    pub(crate) fn record_empty_final_segment(&mut self) -> Result<()> {
+        self.checkpoint.final_segment_empty = true;
         self.save()
     }
 
@@ -791,6 +865,8 @@ fn new_checkpoint(
         progressive_docs: 0,
         progressive_terms: 0,
         progressive_old_generation: None,
+        previous_published_generation: None,
+        final_segment_empty: false,
     }
 }
 
@@ -1580,6 +1656,27 @@ fn read_u64(reader: &mut impl Read) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_inspection_leaves_a_writers_uncheckpointed_run_intact() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace =
+            FtsBuildWorkspace::open_or_create(root.path(), "idx", "docs", "source", false, false)
+                .unwrap();
+        let uncheckpointed = workspace.run_path(RunOrder::Pk, 0);
+        write_grouped_run_atomic(&uncheckpointed, &[], false).unwrap();
+        let observed = FtsBuildWorkspace::inspect_existing(root.path(), "idx")
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed.checkpoint().next_run, 0);
+        assert!(uncheckpointed.is_file());
+
+        let resumed = FtsBuildWorkspace::open_existing(root.path(), "idx", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.checkpoint().next_run, 0);
+        assert!(!uncheckpointed.exists());
+    }
 
     #[test]
     fn grouped_runs_round_trip_and_concatenate_by_term() {

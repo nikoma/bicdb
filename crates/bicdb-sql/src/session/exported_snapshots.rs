@@ -8,16 +8,10 @@
 //! entry, so a forged identifier cannot select an arbitrary snapshot.
 
 use crate::*;
-use bicdb_core::{TransactionId, TransactionIsolation};
+use bicdb_core::{TransactionIsolation, TransactionSnapshotExport};
 use std::sync::{LazyLock, Mutex};
 
-#[derive(Clone, Copy)]
-struct Exported {
-    watermark: u64,
-    exporter: TransactionId,
-}
-
-static EXPORTED: LazyLock<Mutex<HashMap<(u64, String), Exported>>> =
+static EXPORTED: LazyLock<Mutex<HashMap<(u64, String), TransactionSnapshotExport>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn invalid_identifier(id: &str) -> SqlError {
@@ -49,14 +43,12 @@ impl SqlSession<'_> {
                 "pg_export_snapshot requires a REPEATABLE READ transaction".into(),
             ));
         }
-        let exported = Exported {
-            watermark: tx.visibility_watermark(),
-            exporter: tx.id(),
-        };
+        let exported = tx.export_read_snapshot()?;
         let mut registry = EXPORTED.lock().unwrap_or_else(|poison| poison.into_inner());
         let db = self.db_ref();
         registry.retain(|(database, _), entry| {
-            *database != instance || db.transaction_is_pending(entry.exporter)
+            *database != instance
+                || (entry.is_live() && db.transaction_is_pending(entry.exporter()))
         });
         let count = registry
             .keys()
@@ -64,8 +56,8 @@ impl SqlSession<'_> {
             .count();
         let id = format!(
             "{:08X}-{:08X}-{}",
-            exported.exporter.0,
-            exported.watermark,
+            exported.exporter().0,
+            exported.watermark(),
             count + 1
         );
         registry.insert((instance, id.clone()), exported);
@@ -93,23 +85,24 @@ impl SqlSession<'_> {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .get(&(instance, id.to_string()))
-            .copied()
-            .filter(|entry| self.db_ref().transaction_is_pending(entry.exporter))
+            .cloned()
+            .filter(|entry| {
+                entry.is_live() && self.db_ref().transaction_is_pending(entry.exporter())
+            })
             .ok_or_else(|| invalid_identifier(id))?;
         let tx = self.tx.as_mut().expect("checked above");
-        tx.adopt_exported_snapshot(entry.watermark, entry.exporter)
-            .map_err(|error| match error {
-                BicDbError::TransactionConflict(message)
-                    if message.contains("before transaction access") =>
-                {
-                    SqlError::data_exception_public(
-                        "0A000",
-                        "SET TRANSACTION SNAPSHOT must be called before any query",
-                        None,
-                    )
-                }
-                BicDbError::TransactionConflict(_) => invalid_identifier(id),
-                other => other.into(),
-            })
+        tx.adopt_read_snapshot(&entry).map_err(|error| match error {
+            BicDbError::TransactionConflict(message)
+                if message.contains("before transaction access") =>
+            {
+                SqlError::data_exception_public(
+                    "0A000",
+                    "SET TRANSACTION SNAPSHOT must be called before any query",
+                    None,
+                )
+            }
+            BicDbError::TransactionConflict(_) => invalid_identifier(id),
+            other => other.into(),
+        })
     }
 }

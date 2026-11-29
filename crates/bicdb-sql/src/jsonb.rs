@@ -317,6 +317,10 @@ pub(crate) fn eval_json_function_value(name: &str, args: &[SqlValue]) -> Result<
             }
         }
         "json_array_length" | "jsonb_array_length" => json_array_length(name, args)?,
+        "json_typeof" | "jsonb_typeof" => {
+            expect_exact_args(name, args, 1)?;
+            crate::json_typeof_value(&args[0])
+        }
         "json_extract_path"
         | "json_extract_path_text"
         | "jsonb_extract_path"
@@ -364,7 +368,7 @@ pub(crate) fn eval_json_function_call_value(
 ) -> Result<Option<SqlValue>> {
     let name = function.name.to_string().to_ascii_lowercase();
     let bare_name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
-    let normalized_args = normalize_jsonb_literal_arguments(function, bare_name, args)?
+    let normalized_args = normalize_json_literal_arguments(function, bare_name, args)?
         .or_else(|| numeric_arguments_as_json_numbers(function, bare_name, args));
     let args = normalized_args.as_deref().unwrap_or(args);
     if bare_name.ends_with("_encoding_error") {
@@ -540,11 +544,28 @@ fn numeric_json_expr(expr: &Expr) -> bool {
     args.len() == 2 && args.first().is_some_and(numeric_json_expr)
 }
 
-fn normalize_jsonb_literal_arguments(
+fn normalize_json_literal_arguments(
     function: &Function,
     name: &str,
     args: &[SqlValue],
 ) -> Result<Option<Vec<SqlValue>>> {
+    let introspection_input = match name {
+        "json_array_length" | "json_typeof" => Some("json"),
+        "jsonb_array_length" | "jsonb_typeof" => Some("jsonb"),
+        _ => None,
+    };
+    if let Some(target) = introspection_input {
+        // Each of these functions has one JSON argument type. Unknown string
+        // literals invoke that type's input function before evaluation.
+        let expressions = crate::function_arg_list(function);
+        if let ([SqlValue::String(raw)], [expression]) = (args, expressions.as_slice()) {
+            if crate::is_string_literal_expr(expression) {
+                return crate::cast_value_to_pg_type(SqlValue::String(raw.clone()), target)
+                    .map(|value| Some(vec![value]));
+            }
+        }
+        return Ok(None);
+    }
     let jsonb_positions: &[usize] = match name {
         "jsonb_insert" | "jsonb_set" | "jsonb_set_lax" => &[0, 2],
         "jsonb_contains" | "jsonb_contained" | "jsonb_concat" | "jsonb_cmp" | "jsonb_eq"
@@ -1104,23 +1125,26 @@ fn sql_value_to_json_text(value: &SqlValue) -> String {
 
 fn json_array_length(name: &str, args: &[SqlValue]) -> Result<SqlValue> {
     expect_exact_args(name, args, 1)?;
-    match &args[0] {
-        SqlValue::Null => Ok(SqlValue::Null),
-        SqlValue::JsonText(value) => match value.parsed() {
-            JsonValue::Array(values) => Ok(SqlValue::Int(values.len() as i64)),
-            _ => Err(data_error(
-                "22023",
-                "cannot get array length of a non-array",
-            )),
-        },
-        SqlValue::Json(json) if json.is_array() => {
-            Ok(SqlValue::Int(json.as_array().map_or(0, Vec::len) as i64))
+    let json = match &args[0] {
+        SqlValue::Null => return Ok(SqlValue::Null),
+        SqlValue::JsonText(value) => value.parsed(),
+        SqlValue::Json(value) => &**value,
+        _ => {
+            let target = if name == "json_array_length" {
+                "json"
+            } else {
+                "jsonb"
+            };
+            return Err(argument_type_error(name, 1, target));
         }
-        SqlValue::Json(_) => Err(data_error(
+    };
+    match json {
+        JsonValue::Array(values) => Ok(SqlValue::Int(values.len() as i64)),
+        JsonValue::Object(_) => Err(data_error(
             "22023",
             "cannot get array length of a non-array",
         )),
-        _ => Err(argument_type_error(name, 1, "jsonb")),
+        _ => Err(data_error("22023", "cannot get array length of a scalar")),
     }
 }
 

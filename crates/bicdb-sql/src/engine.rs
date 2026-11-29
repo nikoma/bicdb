@@ -4420,6 +4420,7 @@ pub(crate) type SharedBoundContextCache = Rc<RefCell<BTreeMap<Vec<String>, Bound
 pub struct SqlEngine<'db> {
     pub(crate) db: &'db BicDb,
     pub(crate) tx: Option<&'db Transaction>,
+    pub(crate) in_subtransaction: bool,
     /// Preserve physical heap identities only while materializing locking reads.
     pub(crate) heap_lock_identity: bool,
     pub(crate) settings: SqlSettings,
@@ -4706,6 +4707,7 @@ impl<'db> SqlEngine<'db> {
             fts_limits: bicdb_core::FtsQueryLimits::UNLIMITED,
             routine_host: None,
             sequence_values: None,
+            in_subtransaction: false,
         }
     }
 
@@ -4745,6 +4747,7 @@ impl<'db> SqlEngine<'db> {
             fts_limits: bicdb_core::FtsQueryLimits::UNLIMITED,
             routine_host: None,
             sequence_values: None,
+            in_subtransaction: false,
         }
     }
 
@@ -4805,6 +4808,7 @@ impl<'db> SqlEngine<'db> {
             fts_limits,
             routine_host: None,
             sequence_values: None,
+            in_subtransaction: false,
         }
     }
 
@@ -4846,6 +4850,7 @@ impl<'db> SqlEngine<'db> {
             fts_limits: bicdb_core::FtsQueryLimits::UNLIMITED,
             routine_host: None,
             sequence_values: None,
+            in_subtransaction: false,
         }
     }
 
@@ -5092,6 +5097,7 @@ impl<'db> SqlEngine<'db> {
             .with_routine_host(self.routine_host)
             .with_oracle_output(self.oracle_output.clone());
         engine.heap_lock_identity = self.heap_lock_identity;
+        engine.in_subtransaction = self.in_subtransaction;
         engine.app_exact_decimal_units = self.app_exact_decimal_units;
         engine.sequence_values.clone_from(&self.sequence_values);
         if engine.outer_row.is_none() {
@@ -6327,6 +6333,7 @@ impl<'db> SqlEngine<'db> {
             fts_limits: self.fts_limits,
             routine_host: self.routine_host,
             sequence_values: self.sequence_values.clone(),
+            in_subtransaction: self.in_subtransaction,
         }
     }
 }

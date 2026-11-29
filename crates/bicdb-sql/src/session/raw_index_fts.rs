@@ -897,6 +897,17 @@ impl<'db> SqlSession<'db> {
     }
 
     pub(crate) fn execute_query(&mut self, query: &Query) -> Result<SqlResult> {
+        // An export names the snapshot of its whole SQL statement. With no
+        // enclosing transaction, the exported snapshot expires at statement end.
+        if self.read_tx().is_none()
+            && !self.row_routine_call
+            && super::exported_snapshots::query_exports_snapshot(query)
+        {
+            return self.with_statement_transaction(|session| {
+                let _catalog_reads = session.enter_catalog_reads_requiring_snapshot(true)?;
+                session.execute_query(query)
+            });
+        }
         if self.app_exact_decimal_units == Some(false) {
             self.sql_engine().require_query_exact_decimal_units(query)?;
         }

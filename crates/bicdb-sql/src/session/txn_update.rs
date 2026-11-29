@@ -405,6 +405,7 @@ impl<'db> SqlSession<'db> {
         .with_routine_host(Some(&SESSION_ROUTINE_HOST))
         .with_oracle_output(self.oracle_output.clone());
         engine.sequence_values = Some(self.sequence_values.clone());
+        engine.in_subtransaction = self.in_subtransaction();
         engine
     }
 
@@ -3559,8 +3560,14 @@ impl<'db> SqlSession<'db> {
             Expr::Function(function) if is_pg_notify_function(function)? => {
                 self.eval_pg_notify_function(function)
             }
-            Expr::Function(function) if is_export_snapshot_call(function) => {
-                self.export_transaction_snapshot()
+            Expr::Function(function)
+                if super::exported_snapshots::is_export_snapshot_call(function) =>
+            {
+                super::exported_snapshots::export_snapshot(
+                    self.db_ref(),
+                    self.read_tx(),
+                    self.in_subtransaction(),
+                )
             }
             Expr::Function(function)
                 if matches!(function.args, FunctionArguments::Subquery(_))
@@ -4385,6 +4392,7 @@ impl<'db> SqlSession<'db> {
         );
         session.row_routine_call = true;
         session.parent_tx = engine.tx;
+        session.active_subtransaction = engine.in_subtransaction;
         session.session_gucs = engine.session_gucs.clone();
         if let Some(values) = &engine.sequence_values {
             session.sequence_values = values.clone();
@@ -5218,7 +5226,13 @@ impl<'db> SqlSession<'db> {
         let ddl_undo_len = self.ddl_undo.len();
         let savepoint_len = self.savepoints.len();
         let notifications_len = self.pending_notifications.len();
-        match self.execute_routine_statements(frame, statements) {
+        // A PostgreSQL EXCEPTION block runs its body in an internal
+        // subtransaction. Its handler runs after that subtransaction ends.
+        let outer_subtransaction = self.active_subtransaction;
+        self.active_subtransaction |= !frame.oracle_procedural_evaluation;
+        let result = self.execute_routine_statements(frame, statements);
+        self.active_subtransaction = outer_subtransaction;
+        match result {
             Ok(control) => Ok(control),
             Err(error) => self.execute_routine_exception_handler(
                 frame,
@@ -8705,17 +8719,6 @@ pub(crate) fn foreign_key_declaring_relation(
         current = parent;
     }
     Ok(current.name)
-}
-
-/// `pg_export_snapshot()` (outlined: the session evaluator recurses).
-#[inline(never)]
-fn is_export_snapshot_call(function: &sqlparser::ast::Function) -> bool {
-    object_name(&function.name).is_ok_and(|name| {
-        matches!(
-            name.to_ascii_lowercase().as_str(),
-            "pg_export_snapshot" | "pg_catalog.pg_export_snapshot"
-        )
-    }) && function_arg_list(function).is_empty()
 }
 
 impl SqlSession<'_> {

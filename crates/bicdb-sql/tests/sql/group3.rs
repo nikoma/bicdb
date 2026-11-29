@@ -1123,7 +1123,9 @@ fn pg_get_constraintdef_returns_domain_check_definition_for_pg_dump() {
             )
             .unwrap()
             .rows,
-        vec![vec![SqlValue::String("CHECK (VALUE >= 0)".to_string())]]
+        vec![vec![SqlValue::String(
+            "CHECK ((VALUE >= (0)::numeric))".to_string()
+        )]]
     );
 }
 

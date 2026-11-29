@@ -405,58 +405,92 @@ fn expression_columns(parent: &TableSchema, expr: &Expr) -> Result<Vec<String>> 
 /// An expression key as PostgreSQL's ruleutils prints it: every operator
 /// parenthesized, `(x)::type` casts, function calls bare.
 pub(crate) fn deparse_key_expression(sql: &str) -> String {
-    fn render(expr: &Expr) -> String {
-        match expr {
-            Expr::Identifier(ident) => {
-                pg_partition_key_identifier(&if ident.quote_style.is_some() {
-                    ident.value.clone()
-                } else {
-                    ident.value.to_ascii_lowercase()
-                })
-            }
-            Expr::Nested(inner) => render(inner),
-            Expr::Substring {
-                expr,
-                substring_from,
-                substring_for,
-                ..
-            } => {
-                let mut args = vec![render(expr)];
-                args.extend(substring_from.iter().map(|from| render(from)));
-                args.extend(substring_for.iter().map(|count| render(count)));
-                format!("substr({})", args.join(", "))
-            }
-            Expr::BinaryOp { left, op, right } => {
-                format!("({} {op} {})", render(left), render(right))
-            }
-            Expr::Cast {
-                expr, data_type, ..
-            } => {
-                let inner = render(expr);
-                let inner = if inner.starts_with('(') {
-                    inner
-                } else {
-                    format!("({inner})")
-                };
-                format!("{inner}::{}", data_type.to_string().to_ascii_lowercase())
-            }
-            Expr::Function(function) => {
-                let name = object_name(&function.name)
-                    .map(|name| name.to_ascii_lowercase())
-                    .unwrap_or_else(|_| function.name.to_string());
-                let args = function_args(function)
-                    .iter()
-                    .map(render)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("{name}({args})")
-            }
-            other => other.to_string(),
-        }
-    }
     match parse_check_expression(sql) {
-        Ok(expr) => render(&expr),
+        Ok(expr) => deparse_unpretty_expression(&expr, &|ident| {
+            pg_partition_key_identifier(&ident_value(ident))
+        }),
         Err(_) => sql.to_string(),
+    }
+}
+
+pub(crate) fn deparse_unpretty_expression(
+    expr: &Expr,
+    identifier: &impl Fn(&Ident) -> String,
+) -> String {
+    let render = |expr: &Expr| deparse_unpretty_expression(expr, identifier);
+    match expr {
+        Expr::Identifier(ident) => identifier(ident),
+        Expr::Nested(inner) => render(inner),
+        Expr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            let mut args = vec![render(expr)];
+            args.extend(substring_from.iter().map(|from| render(from)));
+            args.extend(substring_for.iter().map(|count| render(count)));
+            format!("substr({})", args.join(", "))
+        }
+        Expr::BinaryOp { left, op, right } => {
+            format!("({} {op} {})", render(left), render(right))
+        }
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => {
+            format!("(NOT {})", render(expr))
+        }
+        Expr::IsNull(expr) => format!("({} IS NULL)", render(expr)),
+        Expr::IsNotNull(expr) => format!("({} IS NOT NULL)", render(expr)),
+        Expr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => {
+            let value = render(expr);
+            let low = render(low);
+            let high = render(high);
+            if *negated {
+                format!("(({value} < {low}) OR ({value} > {high}))")
+            } else {
+                format!("(({value} >= {low}) AND ({value} <= {high}))")
+            }
+        }
+        Expr::AnyOp {
+            left,
+            compare_op,
+            right,
+            ..
+        } => format!("({} {compare_op} ANY ({}))", render(left), render(right)),
+        Expr::Cast {
+            expr, data_type, ..
+        } => {
+            let quoted_input = matches!(
+                unwrap_nested_expr(expr),
+                Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_))
+            );
+            let inner = render(expr);
+            let inner = if quoted_input || inner.starts_with('(') {
+                inner
+            } else {
+                format!("({inner})")
+            };
+            format!("{inner}::{}", data_type.to_string().to_ascii_lowercase())
+        }
+        Expr::Function(function) => {
+            let name = object_name(&function.name)
+                .map(|name| name.to_ascii_lowercase())
+                .unwrap_or_else(|_| function.name.to_string());
+            let args = function_args(function)
+                .iter()
+                .map(|argument| render(argument))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{name}({args})")
+        }
+        other => other.to_string(),
     }
 }
 

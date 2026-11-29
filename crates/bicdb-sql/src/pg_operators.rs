@@ -1138,7 +1138,7 @@ impl Binder<'_, '_> {
             && !matches!(
                 expr,
                 Expr::BinaryOp {
-                    op: BinaryOperator::StringConcat,
+                    op: BinaryOperator::StringConcat | BinaryOperator::PGCustomBinaryOperator(_),
                     ..
                 }
             )
@@ -1404,9 +1404,13 @@ fn mentions_bindable_operator(
     sqlparser::ast::visit_expressions(statement, |expr| {
         let found = match expr {
             Expr::BinaryOp {
-                op: BinaryOperator::PGCustomBinaryOperator(_),
+                op: op @ BinaryOperator::PGCustomBinaryOperator(_),
                 ..
-            } => !operators.is_empty(),
+            } => {
+                !operators.is_empty()
+                    || binary_operator_name(op)
+                        .is_some_and(|(schema, _)| schema.as_deref() == Some("pg_catalog"))
+            }
             Expr::BinaryOp { op, .. } => {
                 (check_concat && *op == BinaryOperator::StringConcat)
                     || (!binary.is_empty()

@@ -136,11 +136,16 @@ pub(crate) fn log_failed_query(
 
 pub(crate) fn set_active_query(server: &PgWireServer, state: &mut ConnectionState, sql: &str) {
     state.active_query = Some(redact_query_text(sql, &server.config.slow_query_redaction));
+    let mut snapshot = state.snapshot();
+    // The first signed delegation statement can itself carry tenant data.
+    // Protect that statement's activity before its claims are verified.
+    snapshot.delegation_protected =
+        snapshot.delegation_protected || delegation::mentions_delegation(sql);
     server
         .connections
         .lock()
         .unwrap()
-        .insert(state.connection_id, state.snapshot());
+        .insert(state.connection_id, snapshot);
 }
 
 pub(crate) fn clear_active_query(server: &PgWireServer, state: &mut ConnectionState) {

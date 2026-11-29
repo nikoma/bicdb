@@ -38,9 +38,9 @@ pub(crate) fn pg_function_more_result_type(
                     Some(other) => other.to_string(),
                 });
             }
-            "num_nulls" | "num_nonnulls" => "int4",
+            "num_nulls" | "num_nonnulls" | "pg_char_to_encoding" => "int4",
             "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" => "float8",
-            "getdatabaseencoding" => "name",
+            "getdatabaseencoding" | "pg_encoding_to_char" => "name",
             "isfinite" | "booleq" | "boolne" | "boollt" | "boolle" | "boolgt" | "boolge" => "bool",
             "btboolcmp" => "int4",
             "scale" | "min_scale" => "int4",
@@ -48,6 +48,7 @@ pub(crate) fn pg_function_more_result_type(
             "regexp_count" | "regexp_instr" => "int4",
             "regexp_like" => "bool",
             "regexp_substr" => "text",
+            "date_add" | "date_subtract" if matches!(arg_types.len(), 2 | 3) => "timestamptz",
             "width_bucket" => "int4",
             "sin" | "cos" | "tan" | "cot" | "asin" | "acos" | "atan" | "atan2" | "sind"
             | "cosd" | "tand" | "cotd" | "asind" | "acosd" | "atand" | "atan2d" | "degrees"
@@ -266,6 +267,62 @@ pub(crate) fn eval_pg_function_more(
     };
     let strict = |args: &[SqlValue]| args.iter().any(|arg| matches!(arg, SqlValue::Null));
     Ok(Some(match (name, args.len()) {
+        ("date_add" | "date_subtract", 2 | 3) => {
+            let compatible = |index, accepted: &[&str]| {
+                arg_type(index).is_none_or(|kind| kind == "unknown" || accepted.contains(&kind))
+            };
+            if !compatible(0, &["date", "timestamp", "timestamptz"])
+                || !compatible(1, &["interval"])
+                || !compatible(2, &["text", "varchar", "bpchar", "name", "citext"])
+                || args
+                    .iter()
+                    .any(|arg| !matches!(arg, SqlValue::String(_) | SqlValue::Null))
+            {
+                let signature = args
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| {
+                        common_type_display(arg_type(index).unwrap_or(match value {
+                            SqlValue::Int(value) if i32::try_from(*value).is_ok() => "int4",
+                            SqlValue::Int(_) => "int8",
+                            SqlValue::Float(_) => "float8",
+                            SqlValue::Bool(_) => "bool",
+                            _ => "unknown",
+                        }))
+                    })
+                    .collect::<Vec<_>>();
+                return Err(SqlError::undefined_function(format!(
+                    "function {name}({}) does not exist",
+                    signature.join(", ")
+                )));
+            }
+            if strict(args) {
+                return Ok(Some(SqlValue::Null));
+            }
+
+            let timestamp = args[0].to_cell();
+            let timestamp = parse_timestamptz(&timestamp)
+                .map_err(|error| postgres_timestamptz_input_error(&timestamp, error))?;
+            let interval = args[1].to_cell();
+            let interval = PgInterval::from_postgres_text(&interval)
+                .map_err(|error| postgres_interval_input_error(&interval, error))?;
+            let zone = timestamp_calendar_timezone(args.get(2))?;
+            let interval = if name == "date_subtract" {
+                interval
+                    .checked_neg()
+                    .map_err(|_| SqlError::data_exception("22015", "interval out of range", None))?
+            } else {
+                interval
+            };
+            let result = if interval.is_finite() {
+                shift_timestamptz_finite_interval(timestamp, interval, &zone)?
+            } else {
+                timestamp.checked_add_interval(interval).map_err(|_| {
+                    SqlError::data_exception("22008", "timestamp out of range", None)
+                })?
+            };
+            SqlValue::String(render_timestamptz(result))
+        }
         ("booleq" | "boolne" | "boollt" | "boolle" | "boolgt" | "boolge" | "btboolcmp", 2) => {
             if (0..2).any(|index| {
                 arg_type(index).is_some_and(|pg_type| !matches!(pg_type, "bool" | "unknown"))

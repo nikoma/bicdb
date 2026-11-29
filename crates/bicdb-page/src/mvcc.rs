@@ -320,6 +320,35 @@ impl Snapshot {
     }
 }
 
+/// An owned detached snapshot whose visible tuple versions remain available
+/// to readers until the pin is dropped. It is bound to the originating
+/// transaction table and must stay alive while its snapshot is in use.
+#[derive(Debug)]
+pub struct PinnedSnapshot {
+    snapshot: Snapshot,
+    horizon: Xid,
+    read_pins: Arc<Mutex<BTreeMap<Xid, usize>>>,
+}
+
+impl PinnedSnapshot {
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+}
+
+impl Drop for PinnedSnapshot {
+    fn drop(&mut self) {
+        let mut pins = self.read_pins.lock();
+        let count = pins
+            .get_mut(&self.horizon)
+            .expect("registered snapshot pin");
+        *count -= 1;
+        if *count == 0 {
+            pins.remove(&self.horizon);
+        }
+    }
+}
+
 /// Result of one allocation-free, bounded transaction-watermark advance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FreezeBelowReport {
@@ -363,6 +392,7 @@ pub(crate) trait OutcomeSpill: Send + Sync + std::fmt::Debug {
 #[derive(Debug)]
 pub struct TransactionTable {
     inner: Mutex<TableInner>,
+    read_pins: Arc<Mutex<BTreeMap<Xid, usize>>>,
 }
 
 #[derive(Debug)]
@@ -390,6 +420,10 @@ struct TableInner {
     /// can still be running: one with no surviving terminal record was lost
     /// to a crash or shutdown and can never commit. See [`TransactionTable::status`].
     open_horizon: Xid,
+}
+
+fn oldest_transaction(inner: &TableInner) -> Xid {
+    inner.in_progress.first().copied().unwrap_or(inner.next_xid)
 }
 
 impl Default for TransactionTable {
@@ -421,6 +455,7 @@ impl TransactionTable {
                 spill: None,
                 open_horizon: 0,
             }),
+            read_pins: Arc::default(),
         }
     }
 
@@ -452,11 +487,30 @@ impl TransactionTable {
     /// A snapshot seeing everything committed as of now, outside any transaction.
     pub fn latest_snapshot(&self) -> Snapshot {
         let inner = self.inner.lock();
-        let in_flight = inner.in_progress.clone();
+        Self::read_snapshot(&inner)
+    }
+
+    fn read_snapshot(inner: &TableInner) -> Snapshot {
         Snapshot {
             xid: 0,
             xmax: inner.next_xid,
-            in_flight: Arc::new(in_flight),
+            in_flight: Arc::new(inner.in_progress.clone()),
+        }
+    }
+
+    pub(crate) fn pin_latest_snapshot(&self) -> PinnedSnapshot {
+        let inner = self.inner.lock();
+        let snapshot = Self::read_snapshot(&inner);
+        // A transaction in flight at capture may subsequently commit a
+        // deletion that this snapshot must continue to ignore.
+        let horizon = oldest_transaction(&inner);
+        // Vacuum reads both horizons in this lock order. Capture cannot
+        // expose an old snapshot before its retention pin has registered.
+        *self.read_pins.lock().entry(horizon).or_default() += 1;
+        PinnedSnapshot {
+            snapshot,
+            horizon,
+            read_pins: self.read_pins.clone(),
         }
     }
 
@@ -890,7 +944,17 @@ impl TransactionTable {
     /// Allocation-free and logarithmic regardless of retained commit history.
     pub fn oldest_in_progress_or_next(&self) -> Xid {
         let inner = self.inner.lock();
-        inner.in_progress.first().copied().unwrap_or(inner.next_xid)
+        oldest_transaction(&inner)
+    }
+
+    /// Oldest boundary still needed to read heap tuple versions.
+    pub(crate) fn snapshot_retention_horizon(&self) -> Xid {
+        let inner = self.inner.lock();
+        let tx_horizon = oldest_transaction(&inner);
+        self.read_pins
+            .lock()
+            .first_key_value()
+            .map_or(tx_horizon, |(horizon, _)| tx_horizon.min(*horizon))
     }
 
     /// Resident entries — the figure that must stay bounded. Exceptions are

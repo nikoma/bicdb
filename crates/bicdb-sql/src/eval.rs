@@ -1691,6 +1691,42 @@ fn resolve_named_oid_output(oid: i64, objects: &[(u32, &str)]) -> Option<String>
 
 pub(crate) fn resolve_regtype_oid(db: &BicDb, value: &str) -> Result<Option<u32>> {
     let array = value.ends_with("[]");
+    let type_name = value.trim_end_matches("[]").trim();
+    if let Ok(parts) = sql_identifier_parts(type_name) {
+        let catalog_type = match parts.as_slice() {
+            [name] => Some(name.as_str()),
+            [schema, name] if schema == "pg_catalog" => Some(name.as_str()),
+            _ => None,
+        };
+        let oid = match (catalog_type, array) {
+            (Some(crate::stat_activity::NAME), false) => Some(crate::stat_activity::ROW_TYPE_OID),
+            (Some(crate::stat_activity::NAME), true)
+            | (Some(crate::stat_activity::ARRAY_TYPE_NAME), false) => {
+                Some(crate::stat_activity::ARRAY_TYPE_OID)
+            }
+            _ => None,
+        };
+        if let Some(oid) = oid {
+            if parts.len() == 1 {
+                let path = crate::search_path::active_path();
+                for schema in crate::search_path::activity_lookup_path(path.as_deref()) {
+                    if schema == "pg_catalog"
+                        && crate::stat_activity::catalog_identity_available(db)?
+                    {
+                        return Ok(Some(oid as u32));
+                    }
+                    let qualified = format!("{}.{value}", pg_quote_ident(&schema));
+                    if let Some(oid) = pg_user_type_oid_by_name(db, &qualified)? {
+                        return Ok(u32::try_from(oid).ok());
+                    }
+                }
+                return Ok(None);
+            }
+            if crate::stat_activity::catalog_identity_available(db)? {
+                return Ok(Some(oid as u32));
+            }
+        }
+    }
     let (schema, relation) = alias_schema_and_name(value.trim_end_matches("[]"));
     if alias_schema_is(schema.as_deref(), "pg_catalog") {
         if let Some(pg_type) = pg_type_regtype_name(value) {

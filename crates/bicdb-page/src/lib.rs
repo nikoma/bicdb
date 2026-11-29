@@ -71,7 +71,9 @@ pub use manager::{
     MAX_TAIL_RECLAIM_IO_BYTES, MAX_TAIL_RECLAIM_PAGE_VISITS, PAGE_IO_LATENCY_BUCKET_COUNT,
     PAGE_IO_LATENCY_BUCKET_UPPER_BOUNDS_NANOS,
 };
-pub use mvcc::{Snapshot, TransactionTable, TxStatus, VersionHeader, Xid, VERSION_HEADER_BYTES};
+pub use mvcc::{
+    PinnedSnapshot, Snapshot, TransactionTable, TxStatus, VersionHeader, Xid, VERSION_HEADER_BYTES,
+};
 pub use overflow::{pages_required, payload_capacity, OverflowReader};
 pub use page::{
     file_offset, usable_bytes, validate_page_size, PageHeader, PageId, PageType, DEFAULT_PAGE_SIZE,

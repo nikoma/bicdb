@@ -5243,7 +5243,7 @@ pub(crate) fn eval_compatibility_function_value(
             if args.iter().any(|value| matches!(value, SqlValue::Null)) {
                 return Ok(Some(SqlValue::Null));
             }
-            let field = args[0].to_cell();
+            let field = args[0].to_cell().to_ascii_lowercase();
             let timestamp_text = args[1].to_cell();
             // date_trunc(field, timestamptz, zone) truncates in that zone.
             let explicit_zone = args.get(2).map(SqlValue::to_cell);
@@ -5266,6 +5266,7 @@ pub(crate) fn eval_compatibility_function_value(
             {
                 let timestamp = parse_timestamptz(&timestamp_text)
                     .map_err(|error| postgres_timestamptz_input_error(&timestamp_text, error))?;
+                let unit = timestamp_truncation_unit(&field, "timestamp with time zone")?;
                 let Some(micros) = timestamp.finite_micros() else {
                     return Ok(Some(SqlValue::String(render_timestamptz(timestamp))));
                 };
@@ -5283,15 +5284,9 @@ pub(crate) fn eval_compatibility_function_value(
                             SqlError::data_exception("22008", "timestamptz out of range", None)
                         })?,
                 );
-                let truncated = local.truncate(&field).map_err(|_| {
-                    SqlError::data_exception(
-                        "22023",
-                        format!(
-                            "unit \"{field}\" not recognized for type timestamp with time zone"
-                        ),
-                        Some("timestamptz".to_string()),
-                    )
-                })?;
+                let truncated = local
+                    .truncate(unit)
+                    .map_err(|error| postgres_timestamptz_input_error(&timestamp_text, error))?;
                 let instant = parse_timestamptz_in_zone(&truncated.to_iso_text(false), &timezone)
                     .map_err(|error| {
                     postgres_timestamptz_input_error(&timestamp_text, error)
@@ -5300,13 +5295,10 @@ pub(crate) fn eval_compatibility_function_value(
             }
             let timestamp = PgTimestamp::from_postgres_text(&timestamp_text, false)
                 .map_err(|error| postgres_timestamp_input_error(&timestamp_text, error))?;
-            let truncated = timestamp.truncate(&field).map_err(|_| {
-                SqlError::data_exception(
-                    "22023",
-                    format!("unit \"{field}\" not recognized for type timestamp"),
-                    Some("timestamp".to_string()),
-                )
-            })?;
+            let unit = timestamp_truncation_unit(&field, "timestamp without time zone")?;
+            let truncated = timestamp
+                .truncate(unit)
+                .map_err(|error| postgres_timestamp_input_error(&timestamp_text, error))?;
             Ok(Some(SqlValue::String(truncated.to_iso_text(false))))
         }
         "date_part" | "pg_catalog.date_part" | "extract" | "pg_catalog.extract" => {
@@ -5388,6 +5380,39 @@ pub(crate) fn eval_compatibility_function_value(
         }
         _ => Ok(None),
     }
+}
+
+fn timestamp_truncation_unit(field: &str, data_type: &str) -> Result<&'static str> {
+    // PostgreSQL compares date/time unit tokens using their first ten bytes.
+    let token = field.get(..10).unwrap_or(field);
+    let unit = match token {
+        "microsecon" | "us" | "usec" | "usecs" | "useconds" => "microsecond",
+        "millisecon" | "ms" | "msec" | "msecs" | "mseconds" => "millisecond",
+        "second" | "seconds" | "s" | "sec" | "secs" => "second",
+        "minute" | "minutes" | "m" | "min" | "mins" => "minute",
+        "hour" | "hours" | "h" | "hr" | "hrs" => "hour",
+        "day" | "days" | "d" => "day",
+        "week" | "weeks" | "w" => "week",
+        "month" | "months" | "mon" | "mons" => "month",
+        "quarter" | "qtr" => "quarter",
+        "year" | "years" | "y" | "yr" | "yrs" => "year",
+        "decade" | "decades" | "dec" | "decs" => "decade",
+        "century" | "centuries" | "c" | "cent" => "century",
+        "millennium" | "millennia" | "mil" | "mils" => "millennium",
+        "timezone" | "timezone_h" | "timezone_m" => {
+            return Err(SqlError::data_exception(
+                "0A000",
+                format!("unit \"{field}\" not supported for type {data_type}"),
+                None,
+            ));
+        }
+        _ => {
+            return Err(SqlError::invalid_parameter_value(format!(
+                "unit \"{field}\" not recognized for type {data_type}"
+            )));
+        }
+    };
+    Ok(unit)
 }
 
 pub(crate) fn eval_uuid_v7(args: &[SqlValue]) -> Result<SqlValue> {

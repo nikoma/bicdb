@@ -84,6 +84,75 @@ fn session_zone_abbreviations_and_posix_rules_resolve_as_postgres() {
 }
 
 #[test]
+fn date_trunc_validates_units_before_returning_infinity() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    for (sql, state, message) in [
+        (
+            "SELECT date_trunc('timezone', timestamp with time zone '2004-02-29 15:44:17.71393')",
+            "0A000",
+            "unit \"timezone\" not supported for type timestamp with time zone",
+        ),
+        (
+            "SELECT date_trunc('timezone', timestamptz 'infinity')",
+            "0A000",
+            "unit \"timezone\" not supported for type timestamp with time zone",
+        ),
+        (
+            "SELECT date_trunc('ago', timestamptz 'infinity')",
+            "22023",
+            "unit \"ago\" not recognized for type timestamp with time zone",
+        ),
+        (
+            "SELECT date_trunc('timezone', timestamptz 'infinity', 'GMT')",
+            "0A000",
+            "unit \"timezone\" not supported for type timestamp with time zone",
+        ),
+        (
+            "SELECT date_trunc('ago', timestamptz 'infinity', 'GMT')",
+            "22023",
+            "unit \"ago\" not recognized for type timestamp with time zone",
+        ),
+        (
+            "SELECT date_trunc('ago', timestamptz 'infinity', 'InvalidZone')",
+            "22023",
+            "time zone \"InvalidZone\" not recognized",
+        ),
+        (
+            "SELECT date_trunc('timezone_hour', timestamp 'infinity')",
+            "0A000",
+            "unit \"timezone_hour\" not supported for type timestamp without time zone",
+        ),
+        (
+            "SELECT date_trunc('DoW', timestamp 'infinity')",
+            "22023",
+            "unit \"dow\" not recognized for type timestamp without time zone",
+        ),
+    ] {
+        let error = session.execute(sql).unwrap_err();
+        assert_eq!(error.sqlstate(), state, "{sql}");
+        assert!(error.to_string().contains(message), "{sql}: {error}");
+    }
+    let values = row(
+        &mut session,
+        "SELECT date_trunc('week', timestamptz '-infinity', 'GMT')::text, \
+         date_trunc('MIllennia', timestamp '2004-02-29 15:44:17.71393')::text, \
+         date_trunc('SECONDS', timestamp '2004-02-29 15:44:17.71393')::text, \
+         date_trunc('ago', NULL::timestamp)",
+    );
+    assert_eq!(
+        values,
+        vec![
+            SqlValue::String("-infinity".into()),
+            SqlValue::String("2001-01-01 00:00:00".into()),
+            SqlValue::String("2004-02-29 15:44:17".into()),
+            SqlValue::Null,
+        ]
+    );
+}
+
+#[test]
 fn date_bin_and_input_validity_report_range_errors_instead_of_panicking() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = BicDb::open(dir.path()).unwrap();

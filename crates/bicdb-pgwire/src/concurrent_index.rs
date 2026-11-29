@@ -178,6 +178,10 @@ pub(crate) fn try_execute(
                             }
                         }
                         _ if original.is_some() => return Err(concurrent_drop_target_changed()),
+                        Some(bicdb_sql::PreparedConcurrentIndexDrop::Adopt(ordinary)) => {
+                            let (reservation, ticket) = ordinary.begin(&mut db, cancellation)?;
+                            break (reservation, Some(ticket));
+                        }
                         Some(bicdb_sql::PreparedConcurrentIndexDrop::Skipped(result)) => {
                             return Ok(Some(result));
                         }
@@ -274,7 +278,12 @@ fn finish_drop(
         cancellation.check()?;
         let admission = server.try_admit_write()?;
         let mut db = server.write_db_with_admission(&admission)?;
-        if db.reclaim_paged_concurrent_sql_index_drop_step(reservation, cancellation)? {
+        let finished = if reservation.ordinary_sql_drop_identity().is_some() {
+            SqlSession::reclaim_paged_ordinary_index_drop(&mut db, reservation, cancellation)?
+        } else {
+            db.reclaim_paged_concurrent_sql_index_drop_step(reservation, cancellation)?
+        };
+        if finished {
             return Ok(());
         }
     }

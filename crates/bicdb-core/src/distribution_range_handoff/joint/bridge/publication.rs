@@ -475,6 +475,34 @@ impl NativeJointOpenAdmission {
         self.require_live()?;
         Ok((original, root))
     }
+    pub(crate) fn original_phase_owner_and_domain_for_activation(
+        &self,
+        database: &crate::BicDb,
+        store: &crate::distribution_range_consensus::RangeWriteStore,
+    ) -> Result<(
+        crate::db::NativeJointPhaseOwner,
+        std::path::PathBuf,
+        crate::db::NativeJointWriterDomain,
+    )> {
+        let (owner, root) = self.original_phase_owner_for_activation(database, store)?;
+        // This proved the exact prepared domain on this database and Store.
+        // The final native scope and mutation gate will re-prove it.
+        Ok((owner, root, self.local.actual.writer_domain().clone()))
+    }
+    pub(crate) fn has_protected_remote_open_window(&self) -> bool {
+        match &self.backing {
+            #[cfg(feature = "tls-replication")]
+            OpenBacking::Remote(remote) => {
+                remote.has_first_window()
+                    && self
+                        .fresh
+                        .native_receipt()
+                        .native_metadata_initialization_version()
+                        == 1
+            }
+            OpenBacking::Local { .. } => false,
+        }
+    }
     pub(crate) fn require_live(&self) -> Result<()> {
         self.cancellation.check()?;
         self.fresh.require_metadata_current()?;

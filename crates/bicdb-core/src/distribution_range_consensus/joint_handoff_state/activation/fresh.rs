@@ -28,22 +28,23 @@ impl RangeWriteStore {
         admission: &NativeJointOpenAdmission,
     ) -> Result<Option<NativeJointCatalogueActivationReceipt>> {
         admission.require_live()?;
-        admission
-            .committed()
-            .require_native_publication_metadata(database, self)?;
         let native = admission.native_receipt();
         let range = native.data().old_range().id;
-        // An absence result grants nothing and performs no write. The complete
-        // new-publication path below will still perform ALL mandatory checks,
-        // the writer and domain proofs among them.
-        if self
+        let missing_activation = self
             .catalog
             .native_joint_handoffs
             .as_ref()
             .and_then(|m| m.get(&range))
             .and_then(|s| s.serving_activation.as_ref())
-            .is_none()
-        {
+            .is_none();
+        // The new-publication path will prove its own current MStore point
+        // at the final boundary. Absence grants no recovery permission.
+        if !missing_activation || !admission.has_protected_remote_open_window() {
+            admission
+                .committed()
+                .require_native_publication_metadata(database, self)?;
+        }
+        if missing_activation {
             return Ok(None);
         }
         let (writer, writer_root) =
@@ -111,9 +112,14 @@ impl RangeWriteStore {
                 || format!("native open activation part: {what}"),
             )
         };
-        let (writer, writer_root) =
-            admission.original_phase_owner_for_activation(database, self)?;
-        let writer_domain = admission.original_writer_domain_for_activation(database, self)?;
+        let (writer, writer_root, writer_domain) = if admission.has_protected_remote_open_window() {
+            admission.original_phase_owner_and_domain_for_activation(database, self)?
+        } else {
+            let (writer, writer_root) =
+                admission.original_phase_owner_for_activation(database, self)?;
+            let writer_domain = admission.original_writer_domain_for_activation(database, self)?;
+            (writer, writer_root, writer_domain)
+        };
 
         // Nonwaiting cross-service checks happen BEFORE this local journal.
         #[cfg(test)]

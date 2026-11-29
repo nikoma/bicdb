@@ -612,9 +612,10 @@ impl ClusterDataNodeService {
         parent: &CancellationToken,
     ) -> Result<()> {
         self.reconcile_native_joint_open_phase_with_point(
-            host, business, native, actual, parent, None,
+            host, business, native, actual, parent, None, false,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reconcile_native_joint_open_phase_with_point(
         &mut self,
         host: &crate::distribution_consensus::HostMetadataReadObservation,
@@ -623,11 +624,22 @@ impl ClusterDataNodeService {
         actual: &ActualServiceNativeJointPreparedEvidence,
         parent: &CancellationToken,
         point: Option<&crate::distribution_data::ActualNativeJointMetadataPoint>,
+        followed_by_remote_open_proof: bool,
     ) -> Result<()> {
         parent.check()?;
         host.require_live_request(business)?;
         let database = checked_database_read(&self.db, &self.storage_policy)?;
-        actual.require_original_phase_owner(&database, &self.range_writes)?;
+        // Reconciliation cannot write on a certain Store. The remote caller
+        // will perform the full owner check in the mandatory local Open
+        // proof under the same service guard.
+        let skip_refsync = followed_by_remote_open_proof
+            && point.is_some()
+            && !self.range_writes.needs_native_joint_activation_refsync();
+        if skip_refsync {
+            actual.require_phase_writer_lifetime(&actual.writer_domain.phase_owner())?;
+        } else {
+            actual.require_original_phase_owner(&database, &self.range_writes)?;
+        }
         match point {
             Some(point) => {
                 point.require_request(host, business)?;
@@ -643,6 +655,9 @@ impl ClusterDataNodeService {
                     "protected native Open refsync requires current-MStore point",
                 ))
             }
+        }
+        if skip_refsync {
+            return Ok(());
         }
         self.range_writes
             .current_mut()
@@ -682,16 +697,25 @@ impl ClusterDataNodeService {
         }
         let database = checked_database_read(&self.db, &self.storage_policy)?;
         actual.require_original_phase_owner(&database, &self.range_writes)?;
-        self.storage_policy.require_database(&database)?;
-        self.range_writes
-            .current_mut()
-            .refsync_native_joint_catalogue_activation(&database, admission)?;
+        // On a certain Store the refsync is a no-op. The owner check above
+        // already proved the same domain and the fresh boundary rechecks it
+        // under the journal.
+        let skip_refsync = admission.has_protected_remote_open_window()
+            && !self.range_writes.needs_native_joint_activation_refsync();
+        if !skip_refsync {
+            self.storage_policy.require_database(&database)?;
+            self.range_writes
+                .current_mut()
+                .refsync_native_joint_catalogue_activation(&database, admission)?;
+        }
         self.require_native_catalog_database(&database)?;
-        actual.writer_domain.require_current(
-            &database,
-            &self.range_writes,
-            admission.data().activation_range(),
-        )?;
+        if !skip_refsync {
+            actual.writer_domain.require_current(
+                &database,
+                &self.range_writes,
+                admission.data().activation_range(),
+            )?;
+        }
         traced("phase owner, refsync and writer domain");
         if actual.prepared.local_node_id() != &self.node_id {
             return Err(data_error(

@@ -248,6 +248,10 @@ impl NativeJointCatalogueActivationReceipt {
     }
 }
 impl RangeWriteStore {
+    pub(crate) fn needs_native_joint_activation_refsync(&self) -> bool {
+        self.recovery_persistence_uncertain
+    }
+
     /// Reconcile ONLY an already installed exact activation after fsync
     /// ambiguity. This cannot create a new activation or discard obligations.
     pub(crate) fn refsync_joint_activation_from_actual_host(
@@ -260,7 +264,7 @@ impl RangeWriteStore {
         frozen: &FrozenRangeMutationPermit,
         parent: &CancellationToken,
     ) -> Result<()> {
-        if !self.recovery_persistence_uncertain {
+        if !self.needs_native_joint_activation_refsync() {
             return Ok(());
         }
         parent.check()?;
@@ -448,7 +452,7 @@ impl RangeWriteStore {
     ) -> Result<()> {
         // Nothing to re-fsync: the activation or recovery that follows runs
         // the writer and domain proofs itself before anything is written.
-        if !self.recovery_persistence_uncertain {
+        if !self.needs_native_joint_activation_refsync() {
             return Ok(());
         }
         let (writer, writer_root) =

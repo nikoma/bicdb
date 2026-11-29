@@ -117,6 +117,7 @@ impl NativeJointOpenPhaseRound {
                 &old.actual,
                 &self.cancellation,
                 metadata_point.as_deref(),
+                false,
             )?;
             let committed = old.actual.observe_fresh_committed_with_point(
                 &service,

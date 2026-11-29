@@ -36,6 +36,10 @@ pub(super) struct RemoteOpenBacking {
 pub(crate) const OPEN_RECOVERY_FOUND_NO_ACTIVATION: &str =
     "a recovery of this member's own catalogue activation found no activation to recover";
 impl RemoteOpenBacking {
+    pub(super) fn has_first_window(&self) -> bool {
+        self.window.is_some()
+    }
+
     fn window(&self) -> Result<&RemotePreparationWindow> {
         self.window
             .as_ref()
@@ -265,6 +269,7 @@ impl NativeJointPreparationCustody {
         client: &TcpClusterRelocationTransport,
         metadata_leader: &ClusterNodeId,
         phase: &crate::CancellationToken,
+        has_first_window: bool,
     ) -> Result<(
         CommittedNativeJointDecisionObservation,
         crate::db::NativeJointPhaseOwner,
@@ -299,6 +304,7 @@ impl NativeJointPreparationCustody {
             &self.actual,
             phase,
             point.as_deref(),
+            has_first_window,
         )?;
         crate::distribution_native_host::range_move_trace(started, || {
             "remote open local phase: own store reconciled".into()
@@ -382,7 +388,7 @@ impl NativeJointPreparationCustody {
         // observation once both are in.
         let (local, window) = std::thread::scope(|scope| {
             let observe_local =
-                || self.observe_open_local_phase(bridge, client, metadata_leader, &phase);
+                || self.observe_open_local_phase(bridge, client, metadata_leader, &phase, true);
             let local = std::thread::Builder::new()
                 .name("joint-open-local-phase".into())
                 .spawn_scoped(scope, observe_local);
@@ -582,7 +588,7 @@ impl NativeJointPreparationCustody {
         let phase = request.child_with_deadline(Instant::now() + REMOTE_PHASE_BUDGET);
         let started = Instant::now();
         let (local_phase, local_writer) =
-            self.observe_open_local_phase(bridge, client, metadata_leader, &phase)?;
+            self.observe_open_local_phase(bridge, client, metadata_leader, &phase, false)?;
         if local_phase.data() != data {
             return Err(invalid(
                 "remote open recovery changed protected global decision",

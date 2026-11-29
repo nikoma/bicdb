@@ -1027,6 +1027,8 @@ fn plpgsql_notice_reaches_client_once_and_preserves_later_errors() {
 
     send_query(&mut client, "CREATE FUNCTION notice_value() RETURNS integer LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'row'; RETURN 7; END $$");
     assert!(!read_reply(&mut client).iter().any(|(tag, _)| *tag == b'E'));
+    send_query(&mut client, "BEGIN");
+    assert!(!read_reply(&mut client).iter().any(|(tag, _)| *tag == b'E'));
     send_parse(
         &mut client,
         "notice_stmt",
@@ -1053,6 +1055,8 @@ fn plpgsql_notice_reaches_client_once_and_preserves_later_errors() {
         assert!(!reply.iter().any(|(tag, _)| matches!(*tag, b'N' | b'E')));
         assert_eq!(reply.iter().filter(|(tag, _)| *tag == b'D').count(), 1);
     }
+    send_query(&mut client, "COMMIT");
+    assert!(!read_reply(&mut client).iter().any(|(tag, _)| *tag == b'E'));
     client.write_all(b"X\0\0\0\x04").unwrap();
     server.join().unwrap();
 }
@@ -5664,6 +5668,201 @@ fn dynamic_column_oid_is_value_independent() {
 
     client.write_all(b"X\0\0\0\x04").unwrap();
     server.join().unwrap();
+}
+
+#[test]
+fn extended_parse_pins_repeatable_read_and_sync_closes_unexecuted_portals() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = PgWireServer::open(root.path(), PgWireConfig::default()).unwrap();
+    let serving = server.clone();
+    let serving_thread =
+        thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let connect = || {
+        let mut client = TcpStream::connect(address).unwrap();
+        startup(&mut client);
+        read_until_ready(&mut client);
+        client
+    };
+    let mut reader = connect();
+    let mut writer = connect();
+    let command = |client: &mut TcpStream, sql: &str| {
+        send_query(client, sql);
+        let (tags, _) = read_tags_until_ready(client);
+        assert!(
+            tags.contains(&b'C') && !tags.contains(&b'E'),
+            "{sql}: {tags:?}"
+        );
+    };
+    command(&mut writer, "CREATE TABLE parse_view(id int PRIMARY KEY)");
+    command(
+        &mut reader,
+        "SET default_transaction_isolation TO 'repeatable read'",
+    );
+    send_parse(
+        &mut reader,
+        "parse_view_statement",
+        "SELECT count(*) FROM parse_view",
+        &[],
+    );
+    send_message(&mut reader, b'H', &[]);
+    assert_eq!(read_message(&mut reader).0, b'1');
+    command(&mut writer, "INSERT INTO parse_view VALUES (1)");
+    send_bind(&mut reader, "bound_view", "parse_view_statement", &[]);
+    send_execute(&mut reader, "bound_view");
+    send_sync(&mut reader);
+    assert_eq!(
+        read_query_rows_with_status(&mut reader),
+        (vec![vec!["0".to_string()]], b'I')
+    );
+
+    send_bind(&mut reader, "bound_view", "parse_view_statement", &[]);
+    send_sync(&mut reader);
+    assert_eq!(read_tags_until_ready(&mut reader), (vec![b'2'], b'I'));
+    send_execute(&mut reader, "bound_view");
+    send_sync(&mut reader);
+    let (error, status) = read_error_response_with_status(&mut reader);
+    assert!(
+        error.contains("C34000") && error.contains("bound_view"),
+        "{error}"
+    );
+    assert_eq!(status, b'I');
+
+    send_bind(&mut reader, "bound_view", "parse_view_statement", &[]);
+    send_execute(&mut reader, "bound_view");
+    send_sync(&mut reader);
+    assert_eq!(
+        read_query_rows_with_status(&mut reader),
+        (vec![vec!["1".to_string()]], b'I')
+    );
+
+    send_bind(&mut reader, "bound_view", "parse_view_statement", &[]);
+    send_message(&mut reader, b'H', &[]);
+    assert_eq!(read_message(&mut reader).0, b'2');
+    command(&mut writer, "INSERT INTO parse_view VALUES (2)");
+    send_execute(&mut reader, "bound_view");
+    send_sync(&mut reader);
+    assert_eq!(
+        read_query_rows_with_status(&mut reader),
+        (vec![vec!["1".to_string()]], b'I')
+    );
+
+    let execute = |client: &mut TcpStream, sql: &str| {
+        send_parse(client, "", sql, &[]);
+        send_bind(client, "", "", &[]);
+        send_execute(client, "");
+    };
+    execute(&mut reader, "VACUUM parse_view");
+    send_sync(&mut reader);
+    let (tags, status) = read_tags_until_ready(&mut reader);
+    assert!(tags.contains(&b'C') && !tags.contains(&b'E'), "{tags:?}");
+    assert_eq!(status, b'I');
+
+    execute(&mut reader, "SELECT 1");
+    assert_eq!(read_execute_rows(&mut reader).0, vec![vec!["1"]]);
+    execute(&mut reader, "VACUUM parse_view");
+    send_sync(&mut reader);
+    let (error, status) = read_error_response_with_status(&mut reader);
+    assert!(
+        error.contains("C25001") && error.contains("VACUUM"),
+        "{error}"
+    );
+    assert_eq!(status, b'I');
+
+    for client in [&mut reader, &mut writer] {
+        client.write_all(b"X\0\0\0\x04").unwrap();
+    }
+    server.request_shutdown();
+    serving_thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn extended_execute_writes_and_exports_share_the_transaction_until_sync() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = PgWireServer::open(root.path(), PgWireConfig::default()).unwrap();
+    let serving = server.clone();
+    let thread = thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let connect = || {
+        let mut client = TcpStream::connect(address).unwrap();
+        startup(&mut client);
+        read_until_ready(&mut client);
+        client
+    };
+    let mut writer = connect();
+    let mut observer = connect();
+    let mut importer = connect();
+    let command = |client: &mut TcpStream, sql: &str| {
+        send_query(client, sql);
+        let (tags, _) = read_tags_until_ready(client);
+        assert!(
+            tags.contains(&b'C') && !tags.contains(&b'E'),
+            "{sql}: {tags:?}"
+        );
+    };
+    let execute = |client: &mut TcpStream, sql: &str| {
+        send_parse(client, "", sql, &[]);
+        send_bind(client, "", "", &[]);
+        send_execute(client, "");
+        send_message(client, b'H', &[]);
+    };
+    let count = "SELECT count(*) FROM extended_unit_rows";
+    let expect_count = |client: &mut TcpStream, rows: &str| {
+        send_query(client, count);
+        assert_eq!(read_query_rows(client), vec![vec![rows]]);
+    };
+    command(
+        &mut observer,
+        "CREATE TABLE extended_unit_rows(id int PRIMARY KEY)",
+    );
+    execute(&mut writer, "INSERT INTO extended_unit_rows VALUES (1)");
+    assert!(read_execute_rows(&mut writer).0.is_empty());
+    expect_count(&mut observer, "0");
+
+    execute(&mut writer, count);
+    assert_eq!(read_execute_rows(&mut writer).0, vec![vec!["1"]]);
+    execute(&mut writer, "SELECT pg_export_snapshot()");
+    let rows = read_execute_rows(&mut writer).0;
+    let adopt = format!("SET TRANSACTION SNAPSHOT '{}'", rows[0][0]);
+    command(&mut importer, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    command(&mut importer, &adopt);
+    expect_count(&mut importer, "0");
+    command(&mut importer, "COMMIT");
+
+    execute(&mut writer, "INSERT INTO extended_unit_rows VALUES (1)");
+    loop {
+        let (tag, message) = read_message(&mut writer);
+        if tag == b'E' {
+            let message = String::from_utf8_lossy(&message);
+            assert!(message.contains("C23505"), "{message}");
+            break;
+        }
+        assert_ne!(tag, b'C', "expected the duplicate insert to fail");
+    }
+    command(&mut importer, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    send_query(&mut importer, &adopt);
+    assert!(read_error_response(&mut importer).contains("C42704"));
+    command(&mut importer, "ROLLBACK");
+    send_sync(&mut writer);
+    assert_eq!(read_tags_until_ready(&mut writer).1, b'I');
+    expect_count(&mut observer, "0");
+
+    execute(&mut writer, "INSERT INTO extended_unit_rows VALUES (2)");
+    assert!(read_execute_rows(&mut writer).0.is_empty());
+    expect_count(&mut observer, "0");
+    send_sync(&mut writer);
+    let (tags, status) = read_tags_until_ready(&mut writer);
+    assert!(!tags.contains(&b'E'), "{tags:?}");
+    assert_eq!(status, b'I');
+    expect_count(&mut observer, "1");
+
+    for client in [&mut writer, &mut observer, &mut importer] {
+        client.write_all(b"X\0\0\0\x04").unwrap();
+    }
+    server.request_shutdown();
+    thread.join().unwrap().unwrap();
 }
 
 #[test]

@@ -9,6 +9,7 @@ pub(crate) use alter_column_identity::{parse_alter_sequence_parameters, Sequence
 mod collation_ddl;
 mod create_schema_elements;
 mod create_table_as;
+pub use create_table_as::PreparedCreateTableAs;
 pub(crate) mod deferred_constraints;
 mod domain_types;
 mod event_triggers;

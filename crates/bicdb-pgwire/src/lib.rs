@@ -4580,6 +4580,42 @@ fn execute_sql_prepared_statement_query(
     sql: &str,
     normalized: &str,
 ) -> Result<Option<SqlPreparedStatementResult>> {
+    if normalized.starts_with("create ")
+        && normalized.contains("execute")
+        && !bicdb_sql::oracle::is_oracle_profile(&server.config.sql_profile)
+    {
+        if let Some(ctas) = bicdb_sql::PreparedCreateTableAs::parse(sql)? {
+            if state.failed_transaction {
+                return Err(PgWireError::InFailedTransaction);
+            }
+            let statements = Parser::parse_sql(&PostgreSqlDialect {}, ctas.execute_sql())
+                .map_err(|error| PgWireError::Sql(SqlError::InvalidSql(error.to_string())))?;
+            let [statement @ Statement::Execute { .. }] = statements.as_slice() else {
+                return Err(SqlError::InvalidSql(
+                    "CREATE TABLE AS requires one EXECUTE statement".into(),
+                )
+                .into());
+            };
+            let bound = bind_sql_execute(server, state, statement)?;
+            if !ctas.with_data() && !bound.generic_plan {
+                return Err(SqlError::Unsupported(
+                    "CREATE TABLE AS EXECUTE WITH NO DATA requires a parameterless prepared SELECT"
+                        .into(),
+                )
+                .into());
+            }
+            let sql = ctas.bind_select(&bound.sql)?;
+            state
+                .prepared_catalog
+                .record_plan(&bound.name, bound.generic_plan);
+            let result = execute_server_sql_with_options(server, state, &sql, true)?;
+            return Ok(Some(SqlPreparedStatementResult {
+                result,
+                source_sql: None,
+            }));
+        }
+    }
+
     let explain = normalized.starts_with("explain ")
         && find_top_level_keyword(normalized, "execute").is_some();
     if !(explain
@@ -4662,64 +4698,23 @@ fn execute_sql_prepared_statement_query(
                 source_sql: None,
             }))
         }
-        Statement::Execute {
-            name,
-            parameters,
-            has_parentheses: _,
-            immediate,
-            into,
-            using,
-            output,
-            default,
-        } => {
-            if *immediate || !into.is_empty() || !using.is_empty() || *output || *default {
-                return Err(PgWireError::Sql(SqlError::Unsupported(
-                    "unsupported EXECUTE statement variant".to_string(),
-                )));
-            }
-            let Some(name) = name else {
-                return Err(PgWireError::Sql(SqlError::InvalidSql(
-                    "EXECUTE requires a prepared statement name".to_string(),
-                )));
-            };
-            let name = sql_prepared_name_from_object(name)?;
-            let prepared = state.prepared.get(&name).cloned().ok_or_else(|| {
-                PgWireError::Sql(SqlError::coded_public(
-                    "26000",
-                    format!("prepared statement {name:?} does not exist"),
-                    None,
-                    None,
-                ))
-            })?;
-            if parameters.len() != prepared.param_type_oids.len() {
-                return Err(PgWireError::Sql(SqlError::InvalidSql(format!(
-                    "prepared statement {name:?} expects {} parameters, got {}",
-                    prepared.param_type_oids.len(),
-                    parameters.len()
-                ))));
-            }
-            let params = parameters
-                .iter()
-                .zip(prepared.param_type_oids.iter().copied())
-                .map(|(expr, oid)| sql_prepared_parameter(expr, oid))
-                .collect::<Result<Vec<_>>>()?;
-            let sql = match &prepared.oracle_host_block {
-                Some(block) => {
-                    let db = server.read_db_for_transaction_progress()?;
-                    block.bind(&db, &params)?
-                }
-                None => substitute_parameters(&prepared.sql, &params)?,
-            };
-            state.prepared_catalog.record_plan(&name, params.is_empty());
+        Statement::Execute { .. } => {
+            let bound = bind_sql_execute(server, state, statement)?;
+            state
+                .prepared_catalog
+                .record_plan(&bound.name, bound.generic_plan);
             let result = match explain_prefix {
-                Some(prefix) => {
-                    execute_server_sql_with_options(server, state, &format!("{prefix}{sql}"), true)?
-                }
-                None => execute_server_sql_with_options(server, state, &sql, true)?,
+                Some(prefix) => execute_server_sql_with_options(
+                    server,
+                    state,
+                    &format!("{prefix}{}", bound.sql),
+                    true,
+                )?,
+                None => execute_server_sql_with_options(server, state, &bound.sql, true)?,
             };
             Ok(Some(SqlPreparedStatementResult {
                 result,
-                source_sql: explain_prefix.is_none().then_some(prepared.sql),
+                source_sql: explain_prefix.is_none().then_some(bound.source_sql),
             }))
         }
         Statement::Deallocate { name, .. } => {
@@ -4738,6 +4733,77 @@ fn execute_sql_prepared_statement_query(
         }
         _ => Ok(None),
     }
+}
+
+struct BoundSqlExecute {
+    name: String,
+    source_sql: String,
+    sql: String,
+    generic_plan: bool,
+}
+
+fn bind_sql_execute(
+    server: &PgWireServer,
+    state: &ConnectionState,
+    statement: &Statement,
+) -> Result<BoundSqlExecute> {
+    let Statement::Execute {
+        name,
+        parameters,
+        has_parentheses: _,
+        immediate,
+        into,
+        using,
+        output,
+        default,
+    } = statement
+    else {
+        return Err(SqlError::InvalidSql("expected EXECUTE".into()).into());
+    };
+    if *immediate || !into.is_empty() || !using.is_empty() || *output || *default {
+        return Err(PgWireError::Sql(SqlError::Unsupported(
+            "unsupported EXECUTE statement variant".to_string(),
+        )));
+    }
+    let Some(name) = name else {
+        return Err(PgWireError::Sql(SqlError::InvalidSql(
+            "EXECUTE requires a prepared statement name".to_string(),
+        )));
+    };
+    let name = sql_prepared_name_from_object(name)?;
+    let prepared = state.prepared.get(&name).ok_or_else(|| {
+        PgWireError::Sql(SqlError::coded_public(
+            "26000",
+            format!("prepared statement {name:?} does not exist"),
+            None,
+            None,
+        ))
+    })?;
+    if parameters.len() != prepared.param_type_oids.len() {
+        return Err(PgWireError::Sql(SqlError::InvalidSql(format!(
+            "prepared statement {name:?} expects {} parameters, got {}",
+            prepared.param_type_oids.len(),
+            parameters.len()
+        ))));
+    }
+    let params = parameters
+        .iter()
+        .zip(prepared.param_type_oids.iter().copied())
+        .map(|(expr, oid)| sql_prepared_parameter(expr, oid))
+        .collect::<Result<Vec<_>>>()?;
+    let sql = match &prepared.oracle_host_block {
+        Some(block) => {
+            let db = server.read_db_for_transaction_progress()?;
+            block.bind(&db, &params)?
+        }
+        None => substitute_parameters(&prepared.sql, &params)?,
+    };
+    Ok(BoundSqlExecute {
+        name,
+        source_sql: prepared.sql.clone(),
+        sql,
+        generic_plan: params.is_empty(),
+    })
 }
 
 fn register_sql_prepared_statement(

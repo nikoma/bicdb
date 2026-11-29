@@ -2820,6 +2820,134 @@ fn simple_query_sql_prepare_execute_and_deallocate_are_supported() {
 }
 
 #[test]
+fn simple_query_create_table_as_execute_has_typed_data_and_metadata_only_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let path = dir.path().to_path_buf();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        bicdb_pgwire::handle_client(stream, path).unwrap();
+    });
+
+    let mut client = TcpStream::connect(address).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    startup(&mut client);
+    read_until_ready(&mut client);
+    let query = |client: &mut TcpStream, sql: &str| {
+        send_query(client, sql);
+        read_query_rows(client)
+    };
+    for sql in [
+        "CREATE SCHEMA selinto_schema",
+        "PREPARE data_sel AS SELECT generate_series(1,3)",
+        "CREATE TABLE selinto_schema.tbl_withdata3 (a) AS EXECUTE data_sel WITH DATA",
+        "CREATE TABLE selinto_schema.tbl_nodata3 (a) AS EXECUTE data_sel WITH NO DATA",
+        "CREATE SEQUENCE selinto_schema.ctas_seq",
+        "PREPARE noeval AS SELECT nextval('selinto_schema.ctas_seq') AS step",
+        "CREATE TABLE selinto_schema.seq_nodata AS EXECUTE noeval WITH NO DATA",
+        "PREPARE echo_int(int) AS SELECT $1 AS value",
+        "CREATE TABLE selinto_schema.typed_arg AS EXECUTE echo_int(17)",
+        "PREPARE update_source AS INSERT INTO selinto_schema.tbl_withdata3 VALUES (8)",
+        "PREPARE from_source AS SELECT a FROM selinto_schema.tbl_withdata3",
+    ] {
+        assert!(query(&mut client, sql).is_empty(), "{sql}");
+    }
+    assert_eq!(
+        query(
+            &mut client,
+            "SELECT a FROM selinto_schema.tbl_withdata3 ORDER BY a"
+        ),
+        vec![vec!["1"], vec!["2"], vec!["3"]]
+    );
+    send_query(&mut client, "SELECT a FROM selinto_schema.tbl_nodata3");
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert!(rows.is_empty());
+    assert_eq!(oids, vec![23]);
+    send_query(&mut client, "SELECT step FROM selinto_schema.seq_nodata");
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert!(rows.is_empty());
+    assert_eq!(oids, vec![20]);
+    assert_eq!(
+        query(&mut client, "SELECT nextval('selinto_schema.ctas_seq')"),
+        vec![vec!["1"]]
+    );
+    assert_eq!(
+        query(&mut client, "SELECT value FROM selinto_schema.typed_arg"),
+        vec![vec!["17"]]
+    );
+
+    for (sql, diagnostic) in [
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE not_prepared",
+            "C26000",
+        ),
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE echo_int",
+            "expects 1 parameters, got 0",
+        ),
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE echo_int('bad')",
+            "invalid input syntax",
+        ),
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE echo_int(17) WITH NO DATA",
+            "C0A000",
+        ),
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE from_source WITH NO DATA",
+            "C0A000",
+        ),
+        (
+            "CREATE TABLE ctas_rejected AS EXECUTE update_source",
+            "C42809",
+        ),
+    ] {
+        send_query(&mut client, sql);
+        let (error, status) = read_error_response_with_status(&mut client);
+        assert_eq!(status, b'I');
+        assert!(error.contains(diagnostic), "{sql}: {error:?}");
+        assert_eq!(
+            query(&mut client, "SELECT to_regclass('ctas_rejected') IS NULL"),
+            vec![vec!["t"]]
+        );
+    }
+    assert_eq!(
+        query(
+            &mut client,
+            "SELECT count(*) FROM selinto_schema.tbl_withdata3"
+        ),
+        vec![vec!["3"]]
+    );
+
+    for sql in [
+        "CREATE USER ctas_prepared_restricted",
+        "GRANT USAGE, CREATE ON SCHEMA selinto_schema TO ctas_prepared_restricted",
+        "SET SESSION AUTHORIZATION ctas_prepared_restricted",
+    ] {
+        assert!(query(&mut client, sql).is_empty(), "{sql}");
+    }
+    send_query(
+        &mut client,
+        "CREATE TABLE selinto_schema.ctas_rejected AS EXECUTE from_source",
+    );
+    assert!(read_error_response(&mut client).contains("C42501"));
+    assert!(query(&mut client, "RESET SESSION AUTHORIZATION").is_empty());
+    assert_eq!(
+        query(
+            &mut client,
+            "SELECT to_regclass('selinto_schema.ctas_rejected') IS NULL"
+        ),
+        vec![vec!["t"]]
+    );
+
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn prepared_statements_catalog_tracks_sql_and_wire_statement_lifetimes() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

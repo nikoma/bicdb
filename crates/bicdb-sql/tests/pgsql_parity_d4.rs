@@ -38,6 +38,54 @@ fn with_session(test: impl FnOnce(&mut SqlSession<'_>)) {
 }
 
 #[test]
+fn extended_statistics_validate_targets_before_catalog_publication() {
+    with_session(|session| {
+        session
+            .execute("CREATE TABLE ext_stats_test (x text, y int, z int)")
+            .unwrap();
+        session.execute("CREATE TABLE ext_stats_test1 (x int, y int, z int GENERATED ALWAYS AS (x+y) VIRTUAL, w xid)").unwrap();
+        for (statement, expected_state, expected_text) in [
+            ("CREATE STATISTICS tst FROM sometab;", "42601", "at or near \"FROM\""),
+            ("CREATE STATISTICS tst ON x, x, y, x, x, y, x, x, y FROM ext_stats_test", "54011", "cannot have more than 8 columns"),
+            ("CREATE STATISTICS tst ON (x || 'x'), (x || 'x'), (y + 1), (x || 'x'), (x || 'x'), (y + 1), (x || 'x'), (x || 'x'), (y + 1) FROM ext_stats_test", "54011", "cannot have more than 8 columns"),
+            ("CREATE STATISTICS tst ON (x || 'x'), (x || 'x'), y FROM ext_stats_test", "42701", "duplicate expression"),
+            ("CREATE STATISTICS tst ON (y+1), ((y+1)) FROM ext_stats_test", "42701", "duplicate expression"),
+            ("CREATE STATISTICS tst ON (y) FROM ext_stats_test", "42P17", "require at least 2 columns"),
+            ("CREATE STATISTICS tst ON y + z FROM ext_stats_test", "42601", "statistics targets"),
+            ("CREATE STATISTICS tst ON (y) + z FROM ext_stats_test", "42601", "statistics targets"),
+            ("CREATE STATISTICS tst ON (x, y) FROM ext_stats_test", "42601", "statistics targets"),
+            ("CREATE STATISTICS tst ON a FROM (VALUES (1)) AS foo", "0A000", "only supports relation names"),
+            ("CREATE STATISTICS tst ON (y), y FROM ext_stats_test", "42701", "duplicate column"),
+            ("CREATE STATISTICS tst (ndistinct) ON (y + 1) FROM ext_stats_test", "0A000", "statistics kinds may not be specified"),
+            ("CREATE STATISTICS tst (unrecognized) ON x, y FROM ext_stats_test", "42601", "unrecognized statistics kind"),
+            ("CREATE STATISTICS tst ON z FROM ext_stats_test1", "0A000", "virtual generated columns"),
+            ("CREATE STATISTICS tst ON (z) FROM ext_stats_test1", "0A000", "virtual generated columns"),
+            ("CREATE STATISTICS tst ON (z+1) FROM ext_stats_test1", "0A000", "virtual generated columns"),
+            ("CREATE STATISTICS tst ON tableoid FROM ext_stats_test1", "0A000", "system columns"),
+            ("CREATE STATISTICS tst ON (tableoid::int+1) FROM ext_stats_test1", "0A000", "system columns"),
+            ("CREATE STATISTICS tst (ndistinct) ON w FROM ext_stats_test1", "0A000", "xid has no default btree operator class"),
+        ] {
+            let (state, message) = error(session, statement);
+            assert_eq!(state, expected_state, "{statement}: {message}");
+            assert!(message.contains(expected_text), "{statement}: {message}");
+            assert_eq!(rows(session, "SELECT count(*) FROM pg_statistic_ext WHERE stxname = 'tst'"), strings(&[&["0"]]));
+        }
+        for statement in [
+            "CREATE STATISTICS stx_var ON z, (y) FROM ext_stats_test",
+            "CREATE STATISTICS stx_expr ON (y + 1) FROM ext_stats_test",
+            "CREATE STATISTICS stx_func ON lower(x), y FROM ext_stats_test",
+        ] {
+            session.execute(statement).unwrap();
+        }
+        assert_eq!(rows(session, "SELECT stxname, stxkeys, stxkind, stxexprs IS NULL FROM pg_statistic_ext ORDER BY stxname"), strings(&[
+            &["stx_expr", "", "[\"e\"]", "false"],
+            &["stx_func", "2", "[\"d\",\"f\",\"m\",\"e\"]", "false"],
+            &["stx_var", "2 3", "[\"d\",\"f\",\"m\"]", "true"],
+        ]));
+    });
+}
+
+#[test]
 fn reindex_rebuilds_the_qualified_embedded_btree_and_checks_maintain() {
     check_qualified_reindex_and_maintain(StorageMode::EmbeddedMemory);
 }
@@ -369,7 +417,7 @@ fn routine_ddl_statistics_and_reindex() {
                 &["st1_s", "[\"d\",\"f\"]"]
             ])
         );
-        assert_eq!(error(s, "CREATE STATISTICS st1_x ON a FROM st1").0, "42P16");
+        assert_eq!(error(s, "CREATE STATISTICS st1_x ON a FROM st1").0, "42P17");
         assert_eq!(error(s, "DROP STATISTICS nosuch_stat").0, "42704");
         s.execute("DROP STATISTICS st1_s").unwrap();
 

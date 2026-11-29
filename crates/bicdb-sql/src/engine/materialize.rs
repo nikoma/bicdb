@@ -4727,11 +4727,14 @@ impl<'db> SqlEngine<'db> {
             )?
         };
         validate_constraint_catalog_oids(self.db_ref())?;
+        let oracle = projection_kind == PgDumpConstraintInventoryKind::Check
+            && oracle::is_oracle_database(self.db_ref())?;
         let mut result_rows = pg_dump_constraint_inventory_result_rows(
             projection_kind,
             &schemas,
             &table_oids,
             &aliases.conrelids,
+            oracle,
         );
         apply_row_limit(&mut result_rows, query)?;
         Ok(Some(SqlResult::new(

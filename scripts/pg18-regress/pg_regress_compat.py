@@ -24,6 +24,7 @@ Targets:
 
 The BicDB target can use --psql-client with a local stock 18.4 client and cached regress.so.
 --managed-concurrent-indexes initializes the fresh test store as standalone ServerPaged.
+--stock-role uses a real postgres superuser login in the fresh loopback BicDB store.
 
 Adaptations applied only for BicDB are listed in ADAPTATIONS below and written to summary.json.
 Expected output is never edited.
@@ -32,6 +33,7 @@ import argparse
 import datetime
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -47,7 +49,6 @@ CLIENT = "pgregress-client"
 
 # Adaptations the harness makes when the target is BicDB. Each one is reported.
 ADAPTATIONS = {
-    "superuser": "tests run as BicDB's bootstrap superuser `bicdb` (PostgreSQL reference: `postgres`).",
     "server_settings": (
         "the server runs with --copy-server-files-dir for the regression sources and the run "
         "directory, --allow-copy-program and --max-prepared-transactions 2 (pg_regress's own "
@@ -58,6 +59,12 @@ CLIENT_SIDE_COPY = (
     "single-line server-side `COPY ... FROM/TO :'var'` statements (fixture loads in test_setup and "
     "elsewhere) are sent as psql `\\copy` with the variable resolved; the echoed line in the result "
     "file is restored to the original statement, so expected output is compared unchanged.")
+STOCK_ROLE_SETUP = "CREATE ROLE postgres SUPERUSER LOGIN"
+SESSION_IDENTITY_SQL = (
+    "SELECT session_user, current_user, current_database(), "
+    "current_setting('server_version_num'), rolsuper "
+    "FROM pg_catalog.pg_roles WHERE rolname = current_user"
+)
 
 SET_RE = re.compile(r"^\\set\s+(\w+)\s+(.*)$")
 COPY_FILE_RE = re.compile(r"^(COPY|copy)\s+(.*?)\s+(FROM|from|TO|to)\s+:'(\w+)'(.*?);\s*$")
@@ -222,6 +229,10 @@ class Target:
         self.wait_ready(120)
 
     def initialize_bicdb_store(self):
+        if self.args.stock_role:
+            # Every fresh replacement store needs its own real login. A
+            # restart on the same store retains the configured postgres user.
+            self.user = "bicdb"
         if self.args.managed_concurrent_indexes:
             sh([self.args.bicdb_bin, "init", self.datadir, "--postgres-concurrent-indexes"])
 
@@ -240,7 +251,7 @@ class Target:
         # pg_regress's own setting, so prepared_xacts uses its enabled variant.
         sh(["systemd-run", "--quiet", f"--unit={self.unit}", "--collect", "-p",
             f"MemoryMax={self.args.memory_max}", "-p", "Nice=15", "-p", "CPUWeight=20",
-            self.args.bicdb_bin, "serve", "--port", str(self.port),
+            self.args.bicdb_bin, "serve", "--host", "127.0.0.1", "--port", str(self.port),
             "--copy-server-files-dir", self.regress, "--copy-server-files-dir", self.builddir,
             "--allow-copy-program", "--max-prepared-transactions", "2", self.datadir])
 
@@ -278,6 +289,45 @@ class Target:
             time.sleep(2)
         return False
 
+    def bootstrap_stock_role(self, log):
+        if not self.args.stock_role or self.user != "bicdb":
+            return
+        pid = self.require_owned_loopback_listener()
+        result = self.psql_cmd(self.admin_db, STOCK_ROLE_SETUP)
+        output = result.stdout.decode(errors="replace").strip()
+        log.append({"stmt": STOCK_ROLE_SETUP, "rc": result.returncode, "out": output,
+                    "unit": self.unit, "server_pid": pid})
+        if result.returncode != 0:
+            raise SystemExit(f"could not create the stock regression login: {output}")
+        self.user = "postgres"
+
+    def require_owned_loopback_listener(self):
+        """Bind the role setup to this run's process, binary and local socket."""
+        pid = sh(["systemctl", "show", "--property=MainPID", "--value", self.unit]).stdout.strip()
+        process = Path("/proc") / pid
+        try:
+            if not pid.isdecimal() or int(pid) == 0:
+                raise ValueError("test unit has no main process")
+            if not os.path.samefile(process / "exe", self.args.bicdb_bin):
+                raise ValueError("test unit is running a different executable")
+            # Linux stores IPv4 loopback as 0100007F and TCP LISTEN as 0A.
+            address = f"0100007F:{self.port:04X}"
+            listeners = set()
+            for entry in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+                columns = entry.split()
+                if columns[1] == address and columns[3] == "0A":
+                    listeners.add(f"socket:[{columns[9]}]")
+            if len(listeners) == 1:
+                for fd in (process / "fd").iterdir():
+                    try:
+                        if os.readlink(fd) in listeners:
+                            return int(pid)
+                    except FileNotFoundError:
+                        continue
+            raise ValueError("the test unit does not own the loopback listener")
+        except (OSError, ValueError) as error:
+            raise SystemExit(f"could not verify the fresh BicDB server: {error}") from error
+
     # -- client ------------------------------------------------------------
     def env(self, db):
         e = {
@@ -308,9 +358,12 @@ class Target:
         return subprocess.run([self.args.psql_client, *argv], cwd=self.builddir, env=env,
                               stdin=stdin, stdout=stdout, stderr=subprocess.STDOUT, timeout=timeout)
 
-    def psql_cmd(self, db, sql, timeout=60):
+    def psql_cmd(self, db, sql, timeout=60, *, unaligned=False):
         try:
-            argv = ["-X", "-q", "-c", sql]
+            argv = ["-X", "-q"]
+            if unaligned:
+                argv += ["-A", "-t", "-F", "\t"]
+            argv += ["-c", sql]
             r = (self.native_psql(db, argv, timeout=timeout) if self.args.psql_client
                  else self.docker_exec(db, ["psql", *argv], timeout=timeout))
         except subprocess.TimeoutExpired:
@@ -358,6 +411,7 @@ def start_client(regress, builddir, libdir, target):
 
 def create_database(t, log):
     """The statements pg_regress issues for installcheck (create_database in pg_regress.c)."""
+    t.bootstrap_stock_role(log)
     stmts = [
         'DROP DATABASE IF EXISTS "regression"',
         'CREATE DATABASE "regression" TEMPLATE=template0',
@@ -375,6 +429,26 @@ def create_database(t, log):
         print(f"  setup: {s[:70]!r} rc={r.returncode} {out[:200]}")
     if not t.alive("regression"):
         raise SystemExit("database regression is not reachable after setup")
+    witness_session_identity(t, log)
+
+
+def witness_session_identity(target, log):
+    result = target.psql_cmd("regression", SESSION_IDENTITY_SQL, timeout=20, unaligned=True)
+    output = result.stdout.decode(errors="replace").rstrip("\r\n")
+    fields = output.split("\t")
+    role = None
+    if (result.returncode == 0 and "\n" not in output and len(fields) == 5
+            and fields[3].isdecimal() and fields[4] in {"t", "f"}):
+        role = dict(zip(("session_user", "current_user", "database", "server_version_num",
+                         "is_superuser"), (*fields[:3], int(fields[3]), fields[4] == "t")))
+    log.append({"stmt": SESSION_IDENTITY_SQL, "rc": result.returncode, "out": output,
+                "requested_user": target.user, "session_identity": role})
+    if target.args.stock_role:
+        major, minor = map(int, PG_VERSION.split("."))
+        expected = {"session_user": "postgres", "current_user": "postgres", "database": "regression",
+                    "server_version_num": major * 10000 + minor, "is_superuser": True}
+        if role != expected:
+            raise SystemExit(f"stock-role session identity does not match PostgreSQL {PG_VERSION}: {role!r}")
 
 
 def candidate_expected(regress, test):
@@ -468,6 +542,8 @@ def main():
     ap.add_argument("--bicdb-bin", default="/root/bicdb-handoff-prof-e/target/debug/bicdb")
     ap.add_argument("--managed-concurrent-indexes", action="store_true",
                     help="BicDB target: initialize a fresh standalone paged store for managed concurrent index DDL")
+    ap.add_argument("--stock-role", action="store_true",
+                    help="BicDB target: create and verify postgres in the fresh loopback store")
     ap.add_argument("--psql-client", help="BicDB target: use a local PostgreSQL 18.4 psql executable")
 
     ap.add_argument("--host", default="127.0.0.1")
@@ -491,6 +567,9 @@ def main():
     args = ap.parse_args()
     if args.managed_concurrent_indexes and args.target != "bicdb":
         ap.error("--managed-concurrent-indexes requires --target bicdb")
+    if args.stock_role and (args.target != "bicdb" or args.host != "127.0.0.1"
+                            or args.user not in (None, "postgres")):
+        ap.error("--stock-role requires the fresh loopback BicDB target and the postgres login")
     if args.psql_client:
         if args.target != "bicdb":
             ap.error("--psql-client requires --target bicdb")
@@ -631,6 +710,9 @@ def write_summary(args, builddir, rows, setup_log, total, scheduled, selected):
         "date": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "bicdb_bin": args.bicdb_bin if args.target == "bicdb" else None,
         "managed_concurrent_indexes": args.managed_concurrent_indexes,
+        "stock_role": args.stock_role,
+        "session_identities": [entry["session_identity"] for entry in setup_log
+                               if "session_identity" in entry],
         "psql_client": args.psql_client,
         "adaptations": (dict(ADAPTATIONS, **({"client_side_copy": CLIENT_SIDE_COPY}
                                              if args.adapt else {}))

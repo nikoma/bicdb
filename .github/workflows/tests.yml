@@ -486,6 +486,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Save reusable dependencies when the selected fixture fails after linking.
+          cache-on-failure: true
       - name: Record exact source and list CLI integration tests
         shell: bash
         run: |

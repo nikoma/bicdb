@@ -235,12 +235,16 @@ mod fetch_ties;
 mod foreign_data;
 mod grouping_sets;
 mod join_budget;
+#[doc(hidden)]
+pub mod postgres_fdw;
 mod rows_from;
 mod statement_context;
 mod window_exclusion;
 pub use statement_context::SqlDescriptionScope;
 mod session;
 pub use session::*;
+mod update_row_images;
+pub use update_row_images::postgres_update_row_images_describe_sql;
 mod runtime;
 pub use runtime::*;
 mod application_copy;
@@ -2798,6 +2802,7 @@ fn bicdb_error_sqlstate(error: &BicDbError) -> &'static str {
         BicDbError::ArchiveBackpressure(_) => "53100",
         BicDbError::ReadOnlyStandby(_) => "25006",
         BicDbError::QueryCanceled | BicDbError::QueryTimedOut => "57014",
+        BicDbError::RowLockTimedOut => "55P03",
         BicDbError::Flashback(message) => bicdb_core::flashback_error_sqlstate(message),
         BicDbError::PreparedTransaction { sqlstate, .. } => sqlstate,
         BicDbError::EmptyRecordId

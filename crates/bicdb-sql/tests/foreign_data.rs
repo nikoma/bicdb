@@ -352,3 +352,235 @@ fn foreign_tables_import_and_handlers_refuse_clearly() {
         );
     });
 }
+
+#[test]
+fn postgres_fdw_owns_catalog_wrapper_and_dependent_server() {
+    with_session(|session| {
+        run(session, "CREATE SCHEMA fdw_catalog");
+        run(session, "SET search_path = fdw_catalog, public");
+        run(session, "CREATE EXTENSION IF NOT EXISTS postgres_fdw");
+        run(
+            session,
+            "CREATE SERVER fs FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'x')",
+        );
+        assert_eq!(
+            rows(
+                session,
+                "SELECT e.extversion, s.srvname, d.deptype, n.nspname
+             FROM pg_extension e JOIN pg_depend d ON d.refobjid=e.oid
+             JOIN pg_foreign_data_wrapper w ON w.oid=d.objid
+             JOIN pg_foreign_server s ON s.srvfdw=w.oid
+             JOIN pg_namespace n ON n.oid=e.extnamespace
+             WHERE e.extname='postgres_fdw' AND d.classid=2328 AND d.refclassid=3079"
+            ),
+            vec![vec!["1.2", "fs", "e", "fdw_catalog"]]
+        );
+        run(
+            session,
+            "CREATE USER MAPPING FOR CURRENT_USER SERVER fs OPTIONS (user 'local_fixture')",
+        );
+        for sql in [
+            "DROP FOREIGN DATA WRAPPER postgres_fdw CASCADE",
+            "DROP EXTENSION postgres_fdw",
+            "DROP SCHEMA fdw_catalog",
+        ] {
+            assert_eq!(
+                session.execute(sql).unwrap_err().sqlstate(),
+                "2BP01",
+                "{sql}"
+            );
+        }
+        assert!(error(
+            session,
+            "CREATE FOREIGN TABLE f(id int DEFAULT 1) SERVER fs"
+        )
+        .contains("column constraints and options are not supported"));
+        assert!(error(
+            session,
+            "IMPORT FOREIGN SCHEMA r FROM SERVER fs INTO public"
+        )
+        .contains("requires a foreign-data wrapper transport"));
+        run(session, "BEGIN");
+        run(session, "DROP EXTENSION postgres_fdw CASCADE");
+        assert!(rows(
+            session,
+            "SELECT srvname FROM pg_foreign_server WHERE srvname='fs'"
+        )
+        .is_empty());
+        run(session, "ROLLBACK");
+        assert_eq!(
+            rows(
+                session,
+                "SELECT srvname FROM pg_foreign_server WHERE srvname='fs'"
+            ),
+            vec![vec!["fs"]]
+        );
+        run(session, "DROP EXTENSION postgres_fdw CASCADE");
+        assert!(rows(
+            session,
+            "SELECT extname FROM pg_extension WHERE extname='postgres_fdw'"
+        )
+        .is_empty());
+        assert!(rows(
+            session,
+            "SELECT srvname FROM pg_foreign_server WHERE srvname='fs'"
+        )
+        .is_empty());
+        assert!(rows(
+            session,
+            "SELECT umid FROM pg_user_mappings WHERE srvname='fs'"
+        )
+        .is_empty());
+        run(session, "DROP SCHEMA fdw_catalog");
+    });
+}
+
+#[test]
+fn postgres_fdw_repairs_legacy_catalog_atomically_through_reopen() {
+    const LEGACY: &str = "__bicdb_pg_extensions";
+    for mode in [StorageMode::EmbeddedMemory, StorageMode::ServerPaged] {
+        let root = tempfile::tempdir().unwrap();
+        let config = DbConfig::default().with_storage_mode(mode);
+        let mut db = BicDb::open_with_config(root.path(), config.clone()).unwrap();
+        db.create_collection(LEGACY).unwrap();
+        db.insert(
+            LEGACY,
+            bicdb_core::Record::new("postgres_fdw").with_metadata(serde_json::json!({
+                "name": "postgres_fdw",
+                "schema": "public",
+                "version": null,
+            })),
+        )
+        .unwrap();
+
+        for decision in ["ROLLBACK", "COMMIT"] {
+            let mut writer = SqlSession::new(&mut db);
+            run(&mut writer, "BEGIN");
+            run(&mut writer, "CREATE EXTENSION IF NOT EXISTS postgres_fdw");
+            run(
+                &mut writer,
+                "CREATE SERVER fs FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'x')",
+            );
+            assert_eq!(
+                rows(
+                    &mut writer,
+                    "SELECT extversion FROM pg_extension WHERE extname='postgres_fdw'"
+                ),
+                vec![vec!["1.2"]],
+            );
+            let pending = writer.take_pending_transaction().unwrap();
+            drop(writer);
+            assert!(db.get(LEGACY, "postgres_fdw").unwrap().is_some());
+            let mut reader = SqlSession::new(&mut db);
+            assert!(rows(&mut reader, "SELECT fdwname FROM pg_foreign_data_wrapper").is_empty());
+            assert!(rows(&mut reader, "SELECT srvname FROM pg_foreign_server").is_empty());
+            drop(reader);
+            let mut writer = SqlSession::new(&mut db).with_pending_transaction(pending);
+            run(&mut writer, decision);
+        }
+        assert!(db.get(LEGACY, "postgres_fdw").unwrap().is_none());
+        drop(db);
+        let mut db = BicDb::open_with_config(root.path(), config).unwrap();
+        assert!(db.get(LEGACY, "postgres_fdw").unwrap().is_none());
+        let mut session = SqlSession::new(&mut db);
+        assert_eq!(
+            rows(&mut session, "SELECT fdwname, srvname FROM pg_foreign_data_wrapper w JOIN pg_foreign_server s ON w.oid=s.srvfdw"),
+            vec![vec!["postgres_fdw", "fs"]],
+        );
+    }
+}
+
+#[test]
+fn postgres_foreign_tables_have_catalog_types_and_no_heap() {
+    for mode in [StorageMode::EmbeddedMemory, StorageMode::ServerPaged] {
+        let root = tempfile::tempdir().unwrap();
+        let config = DbConfig::default().with_storage_mode(mode);
+        let mut db = BicDb::open_with_config(root.path(), config.clone()).unwrap();
+        let mut session = SqlSession::new(&mut db);
+        run(&mut session, "CREATE EXTENSION postgres_fdw");
+        run(
+            &mut session,
+            "CREATE SERVER fs FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'x')",
+        );
+        run(&mut session, "CREATE SCHEMA fdw_space");
+        drop(session);
+        let before = db
+            .collections()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut session = SqlSession::new(&mut db);
+        run(&mut session, "BEGIN");
+        run(&mut session, "CREATE FOREIGN TABLE fdw_space.remote_items (id int, label text) SERVER fs OPTIONS (schema_name 'remote_schema', table_name 'source_rows')");
+        assert_eq!(rows(&mut session,
+            "SELECT c.relkind, c.relfilenode, t.typrelid=c.oid, t.typarray=a.oid, a.typelem=t.oid
+             FROM pg_class c JOIN pg_type t ON t.oid=c.reltype
+             JOIN pg_type a ON a.oid=t.typarray WHERE c.relname='remote_items'"
+        ), vec![vec!["f", "0", "true", "true", "true"]]);
+        assert_eq!(
+            rows(
+                &mut session,
+                "SELECT a.attname, a.attnum FROM pg_class c
+             JOIN pg_attribute a ON a.attrelid=c.oid WHERE c.relname='remote_items'
+             AND a.attnum > 0 ORDER BY a.attnum"
+            ),
+            vec![vec!["id", "1"], vec!["label", "2"]]
+        );
+        run(&mut session, "ROLLBACK");
+        assert!(rows(
+            &mut session,
+            "SELECT oid FROM pg_class WHERE relname='remote_items'"
+        )
+        .is_empty());
+        run(
+            &mut session,
+            "CREATE FOREIGN TABLE fdw_space.remote_items (id int, label text) SERVER fs",
+        );
+        drop(session);
+        let after = db
+            .collections()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(after
+            .difference(&before)
+            .all(|name| name == "__bicdb_pg_user_type_oids"));
+        drop(db);
+
+        let mut db = BicDb::open_with_config(root.path(), config).unwrap();
+        let mut session = SqlSession::new(&mut db);
+        assert_eq!(
+            rows(
+                &mut session,
+                "SELECT d.deptype FROM pg_depend d JOIN pg_foreign_table f ON d.objid=f.ftrelid
+             JOIN pg_foreign_server s ON s.oid=f.ftserver AND s.oid=d.refobjid
+             WHERE d.classid=1259 AND d.refclassid=1417 AND s.srvname='fs'"
+            ),
+            vec![vec!["n"]]
+        );
+        assert!(error(&mut session, "SELECT * FROM fdw_space.remote_items")
+            .contains("foreign table scans require an installed runtime transport"));
+        assert_eq!(
+            session
+                .execute("DROP TABLE fdw_space.remote_items")
+                .unwrap_err()
+                .sqlstate(),
+            "42809"
+        );
+        assert_eq!(
+            session.execute("DROP SERVER fs").unwrap_err().sqlstate(),
+            "2BP01"
+        );
+        run(&mut session, "BEGIN");
+        run(&mut session, "DROP SERVER fs CASCADE");
+        assert!(rows(
+            &mut session,
+            "SELECT oid FROM pg_class WHERE relname='remote_items'"
+        )
+        .is_empty());
+        run(&mut session, "ROLLBACK");
+        run(&mut session, "DROP FOREIGN TABLE fdw_space.remote_items");
+        run(&mut session, "DROP SERVER fs");
+        run(&mut session, "DROP EXTENSION postgres_fdw");
+    }
+}

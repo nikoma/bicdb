@@ -515,10 +515,48 @@ impl<'db> SqlSession<'db> {
         Ok(Some(SqlResult::command("CREATE PROCEDURE")))
     }
 
-    pub(crate) fn execute_call(&mut self, function: &Function) -> Result<SqlResult> {
-        if let Some(result) = self.execute_output_call(function)? {
-            return Ok(result);
+    /// Resolve CALL's output columns without evaluating any argument or
+    /// executing the procedure. A void CALL has no row description.
+    pub fn describe_postgres_call(
+        &self,
+        sql: &str,
+        temp_schema: Option<&str>,
+    ) -> Result<Option<SqlResult>> {
+        if !leading_sql_keyword(sql).is_some_and(|word| word.eq_ignore_ascii_case("call")) {
+            return Ok(None);
         }
+        let statements = parse_statements(sql)?;
+        let [Statement::Call(function)] = statements.as_slice() else {
+            return Ok(None);
+        };
+        let _path =
+            crate::search_path::PathScope::enter(crate::search_path::binding_path_with_temp(
+                self.db_ref(),
+                &self.session_gucs,
+                temp_schema,
+            )?);
+        let (_, routine) = self.resolve_called_procedure(function)?;
+        procedure_actual_arguments(function, &routine.ir.params, true)?;
+        let (columns, types) = routine
+            .ir
+            .params
+            .iter()
+            .filter(|param| matches!(param.mode, RoutineArgMode::Out | RoutineArgMode::InOut))
+            .map(|param| {
+                let name = param
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("arg{}", param.index + 1));
+                (
+                    normalize_object_name(&name),
+                    param.type_schema.as_ref().map(|ty| ty.pg_type.clone()),
+                )
+            })
+            .unzip();
+        Ok(Some(SqlResult::empty(columns).with_column_types(types)))
+    }
+
+    fn resolve_called_procedure(&self, function: &Function) -> Result<(String, CachedRoutine)> {
         let name = object_name(&function.name)?.to_ascii_lowercase();
         let routine = resolve_routine_cached(self.db_ref(), RoutineKind::Procedure, &name)?
             .ok_or_else(|| SqlError::InvalidSql(format!("procedure \"{name}\" does not exist")))?;
@@ -532,6 +570,14 @@ impl<'db> SqlSession<'db> {
             ));
         }
         self.ensure_routine_execute_privilege(&name)?;
+        Ok((name, routine))
+    }
+
+    pub(crate) fn execute_call(&mut self, function: &Function) -> Result<SqlResult> {
+        if let Some(result) = self.execute_output_call(function)? {
+            return Ok(result);
+        }
+        let (name, routine) = self.resolve_called_procedure(function)?;
         // Evaluate the arguments in place: `function_args` deep-clones every
         // argument expression (TPC-C's NEW_ORDER call carries eleven, one a
         // nested cast) only for them to be evaluated once and dropped.
@@ -1157,13 +1203,35 @@ impl<'db> SqlSession<'db> {
             names.add_items(returning);
             self.require_select_on_names(&table, &names, &[])?;
         }
+        let has_indirection = super::insert_targets::has_insert_indirection(insert);
+        if has_indirection {
+            crate::query_rules::check_insert_indirection_rules(self.db_ref(), [table.as_str()])?;
+        }
         if let Some(view) = load_view(self.db_ref(), &table)? {
             let triggers = self.instead_of_triggers(&view.name, "insert")?;
             if !triggers.is_empty() {
+                if has_indirection {
+                    if !ctes.is_empty() {
+                        return Err(SqlError::Unsupported(
+                            "INSERT indirection through INSTEAD OF triggers with a CTE is unsupported"
+                                .into(),
+                        ));
+                    }
+                    let lowered =
+                        super::legacy_insert_targets::lower(self.db_ref(), &table, insert)?;
+                    return self.execute_instead_of_insert(&lowered, view, triggers, ctes);
+                }
                 return self.execute_instead_of_insert(insert, view, triggers, ctes);
             }
             return self.execute_insert_into_view(insert, view, ctes);
         }
+        let slice_insert =
+            if has_indirection && ctes.is_empty() && oracle::is_oracle_database(self.db_ref())? {
+                super::legacy_insert_targets::lower_values_slices(self.db_ref(), &table, insert)?
+            } else {
+                None
+            };
+        let insert = slice_insert.as_ref().unwrap_or(insert);
         let schema = load_schema_shared(self.db_ref(), &table)?;
         if let Some(schema) = schema.as_deref() {
             if crate::citext::has_heap_columns(schema) {
@@ -1225,19 +1293,50 @@ impl<'db> SqlSession<'db> {
                 }
             }
         }
-        let mut columns = insert
-            .columns
-            .iter()
-            .map(object_name)
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .map(|name| name.rsplit('.').next().unwrap_or(&name).to_string())
-            .collect::<Vec<_>>();
+        let indirection = if has_indirection && slice_insert.is_none() {
+            let schema = schema.as_deref().ok_or_else(|| {
+                SqlError::Unsupported("INSERT indirection requires a typed relation".into())
+            })?;
+            super::insert_targets::InsertTargets::bind(&table, schema, insert)?
+        } else {
+            None
+        };
+        let mut columns = if let Some(indirection) = &indirection {
+            indirection.columns.clone()
+        } else {
+            insert
+                .columns
+                .iter()
+                .map(object_name)
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .map(|name| name.rsplit('.').next().unwrap_or(&name).to_string())
+                .collect::<Vec<_>>()
+        };
         // Rows built through the insert template carry their cast values:
         // the local constraints are checked on those instead of decoding the
         // freshly encoded row, unless a BEFORE trigger may have changed it.
         let mut prechecked: Option<(Rc<InsertValuesTemplate>, Vec<Vec<Option<SqlValue>>>)> = None;
-        let mut records = if insert.source.is_none() {
+        let mut records = if let Some(indirection) = &indirection {
+            let source = insert.source.as_ref().ok_or_else(|| {
+                SqlError::InvalidSql("INSERT DEFAULT VALUES does not accept a column list".into())
+            })?;
+            let schema = schema.as_deref().expect("indirection requires a schema");
+            if insert_columns_need_grants {
+                self.require_column_privilege(&table, "INSERT", &columns)?;
+            }
+            if let Some(width) = self.insert_source_width(source, &ctes)? {
+                indirection.check_width(width)?;
+            }
+            validate_generated_always_insert(
+                self.db_ref(),
+                schema,
+                &indirection.source_columns(),
+                source,
+                overriding_system_value,
+            )?;
+            self.records_from_partial_insert_source(&table, schema, indirection, source, ctes)?
+        } else if insert.source.is_none() {
             if !columns.is_empty() {
                 return Err(SqlError::InvalidSql(
                     "INSERT DEFAULT VALUES does not accept a column list".to_string(),
@@ -1726,6 +1825,44 @@ impl<'db> SqlSession<'db> {
         self.require_column_privilege(table, "SELECT", &required)
     }
 
+    /// An explicit SELECT projection can be checked before a leading WITH
+    /// materializes any source row. Defer unresolved targets to normal binding.
+    pub(super) fn preflight_leading_cte_insert_indirection_width(
+        &self,
+        insert: &Insert,
+    ) -> Result<()> {
+        if !super::insert_targets::has_insert_indirection(insert) {
+            return Ok(());
+        }
+        let Some(width) = insert
+            .source
+            .as_deref()
+            .and_then(explicit_insert_select_width)
+        else {
+            return Ok(());
+        };
+        if width == insert.columns.len() {
+            return Ok(());
+        }
+        let TableObject::TableName(table_name) = &insert.table else {
+            return Ok(());
+        };
+        let table =
+            resolve_session_relation_name_if_exists(self.db_ref(), &relation_name(table_name)?);
+        if self.require_table_privilege(&table, "INSERT").is_err() {
+            return Ok(());
+        }
+        let Some(schema) = load_schema_shared(self.db_ref(), &table)? else {
+            return Ok(());
+        };
+        if let Ok(Some(indirection)) =
+            super::insert_targets::InsertTargets::bind(&table, &schema, insert)
+        {
+            indirection.check_width(width)?;
+        }
+        Ok(())
+    }
+
     /// The number of values each source row supplies, when evident before
     /// the source runs.
     fn insert_source_width(
@@ -1746,15 +1883,8 @@ impl<'db> SqlSession<'db> {
                 Ok(Some(first.len()))
             }
             _ => {
-                if let SetExpr::Select(select) = source.body.as_ref() {
-                    if select.projection.iter().all(|item| {
-                        matches!(
-                            item,
-                            SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
-                        )
-                    }) {
-                        return Ok(Some(select.projection.len()));
-                    }
+                if let Some(width) = explicit_insert_select_width(source) {
+                    return Ok(Some(width));
                 }
                 Ok(self
                     .sql_engine_with_ctes(ctes.clone())
@@ -1840,6 +1970,109 @@ impl<'db> SqlSession<'db> {
             schema,
             fields,
         )?])
+    }
+
+    fn records_from_partial_insert_source(
+        &mut self,
+        table: &str,
+        schema: &TableSchema,
+        indirection: &super::insert_targets::InsertTargets,
+        source: &Query,
+        ctes: BTreeMap<String, CteResult>,
+    ) -> Result<Vec<Record>> {
+        let postgres = !oracle::is_oracle_database(self.db_ref())?;
+        if let SetExpr::Values(values) = source.body.as_ref() {
+            for row in &values.rows {
+                for (target, expr) in indirection.targets.iter().zip(row.iter()) {
+                    if expr_is_default(expr) {
+                        target.check_default()?;
+                    } else if postgres && !is_string_literal_expr(expr) {
+                        let source_type = projected_expr_pg_type_with_db(self.db_ref(), expr);
+                        target.validate_subscript_source(source_type.as_deref())?;
+                    }
+                }
+            }
+            if source.with.is_none() && ctes.is_empty() {
+                let mut records = Vec::with_capacity(values.rows.len());
+                for row in &values.rows {
+                    self.cancellation.check()?;
+                    indirection.check_width(row.len())?;
+                    let mut evaluated = Vec::with_capacity(row.len());
+                    for (target, expr) in indirection.targets.iter().zip(row.iter()) {
+                        let value = if expr_is_default(expr) {
+                            self.default_value_for_column(Some(schema), &target.value_type.name)?
+                                .unwrap_or(SqlValue::Null)
+                        } else {
+                            let value = self.eval_session_expr(expr)?;
+                            let source_type = (!is_string_literal_expr(expr))
+                                .then(|| projected_expr_pg_type(expr, None))
+                                .flatten();
+                            partial_xml_assignment(
+                                &target.value_type,
+                                source_type.as_deref(),
+                                value,
+                            )?
+                        };
+                        evaluated.push(value);
+                    }
+                    let projected = indirection.project(self, evaluated)?;
+                    records.extend(self.records_from_insert_result(
+                        table,
+                        Some(schema),
+                        &indirection.columns,
+                        vec![projected],
+                    )?);
+                }
+                return Ok(records);
+            }
+            if values
+                .rows
+                .iter()
+                .any(|row| row.iter().any(expr_is_default))
+            {
+                return Err(SqlError::Unsupported(
+                    "DEFAULT in INSERT VALUES with a common table expression is unsupported".into(),
+                ));
+            }
+        }
+        let result = if ctes.is_empty() {
+            self.execute_query(source)?
+        } else {
+            self.sql_engine_with_ctes(ctes).execute_query(source)?
+        };
+        indirection.check_width(result.columns.len())?;
+        if postgres && !matches!(source.body.as_ref(), SetExpr::Values(_)) {
+            for (index, (source_type, target)) in result
+                .column_types
+                .iter()
+                .zip(&indirection.targets)
+                .enumerate()
+            {
+                if !select_output_is_unknown_literal(source, index) {
+                    target.validate_subscript_source(source_type.as_deref())?;
+                }
+            }
+        }
+        let mut projected = Vec::with_capacity(result.rows.len());
+        for row in result.rows {
+            self.cancellation.check()?;
+            indirection.check_width(row.len())?;
+            let values = row
+                .into_iter()
+                .zip(&indirection.targets)
+                .enumerate()
+                .map(|(index, (value, target))| {
+                    let source_type = if select_output_is_unknown_literal(source, index) {
+                        None
+                    } else {
+                        result.column_types.get(index).and_then(Option::as_deref)
+                    };
+                    partial_xml_assignment(&target.value_type, source_type, value)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            projected.push(indirection.project(self, values)?);
+        }
+        self.records_from_insert_result(table, Some(schema), &indirection.columns, projected)
     }
 
     pub(crate) fn records_from_insert_source_with_ctes(
@@ -4536,6 +4769,11 @@ impl<'db> SqlSession<'db> {
 /// PostgreSQL resolves a DML target before checking privileges on it: a
 /// missing relation is 42P01, not a permission failure.
 pub(crate) fn require_dml_target_exists(db: &BicDb, table: &str) -> Result<()> {
+    if crate::foreign_data::foreign_table(db, None, table)?.is_some() {
+        return Err(SqlError::Unsupported(
+            "foreign table writes are not supported".into(),
+        ));
+    }
     if relation_exists(db, table)
         || load_view(db, table)?.is_some()
         || load_schema(db, table)?.is_some()
@@ -4611,7 +4849,35 @@ pub(super) fn implicit_insert_columns(
         .collect())
 }
 
-fn insert_width_error(message: &str) -> SqlError {
+fn partial_xml_assignment(
+    column: &ColumnSchema,
+    source: Option<&str>,
+    value: SqlValue,
+) -> Result<SqlValue> {
+    if column.pg_type == "xml" && crate::xml::xml_input_is_document() {
+        crate::xml::xml_assignment_value(column, source, value)
+    } else {
+        Ok(value)
+    }
+}
+
+fn explicit_insert_select_width(source: &Query) -> Option<usize> {
+    let SetExpr::Select(select) = source.body.as_ref() else {
+        return None;
+    };
+    select
+        .projection
+        .iter()
+        .all(|item| {
+            matches!(
+                item,
+                SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+            )
+        })
+        .then_some(select.projection.len())
+}
+
+pub(super) fn insert_width_error(message: &str) -> SqlError {
     SqlError::RaisedException {
         sqlstate: "42601".to_string(),
         message: message.to_string(),

@@ -555,7 +555,15 @@ impl CastBinder<'_, '_> {
         let Some(schema) = load_schema(self.engine.db_ref(), &table)? else {
             return Ok(());
         };
-        let columns = if insert.columns.is_empty() {
+        let columns = if let Some(indirection) =
+            crate::session::insert_targets::InsertTargets::bind(&table, &schema, insert)?
+        {
+            indirection
+                .targets
+                .into_iter()
+                .map(|target| target.value_type)
+                .collect()
+        } else if insert.columns.is_empty() {
             schema
                 .columns
                 .iter()

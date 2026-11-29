@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::error::{BicDbError, Result};
 
@@ -17,6 +17,8 @@ pub struct CancellationToken {
     cancel_requested: Arc<AtomicBool>,
     upstream_cancel_requests: Arc<[Arc<AtomicBool>]>,
     deadline: Option<Instant>,
+    row_lock_timeout: Option<Duration>,
+    row_lock_deadline: Option<Instant>,
     wait_admission: Option<Arc<dyn BlockingWaitAdmission>>,
 }
 
@@ -30,6 +32,8 @@ impl CancellationToken {
             cancel_requested,
             upstream_cancel_requests: Arc::from([]),
             deadline,
+            row_lock_timeout: None,
+            row_lock_deadline: None,
             wait_admission: None,
         }
     }
@@ -39,6 +43,8 @@ impl CancellationToken {
             cancel_requested: Arc::new(AtomicBool::new(false)),
             upstream_cancel_requests: Arc::from([]),
             deadline: None,
+            row_lock_timeout: None,
+            row_lock_deadline: None,
             wait_admission: None,
         }
     }
@@ -57,6 +63,8 @@ impl CancellationToken {
             cancel_requested: Arc::new(AtomicBool::new(false)),
             upstream_cancel_requests: Arc::from(upstream),
             deadline: self.deadline,
+            row_lock_timeout: self.row_lock_timeout,
+            row_lock_deadline: self.row_lock_deadline,
             wait_admission: self.wait_admission.clone(),
         }
     }
@@ -91,6 +99,38 @@ impl CancellationToken {
 
     pub fn cancel(&self) {
         self.cancel_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Set the budget for each blocking row-lock acquisition. Ordinary
+    /// statement execution and other wait kinds retain the statement budget.
+    pub fn with_row_lock_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.row_lock_timeout = timeout.filter(|timeout| !timeout.is_zero());
+        self
+    }
+
+    pub(crate) fn start_row_lock_wait(&self) -> Option<Self> {
+        let deadline = Instant::now().checked_add(self.row_lock_timeout?)?;
+        let mut wait = self.clone();
+        wait.row_lock_timeout = None;
+        wait.row_lock_deadline = Some(deadline);
+        Some(wait)
+    }
+
+    fn effective_deadline(&self) -> Option<(Instant, BicDbError)> {
+        // PostgreSQL favors the lock deadline given an exact tie.
+        if let Some(lock) = self
+            .row_lock_deadline
+            .filter(|lock| self.deadline.is_none_or(|statement| *lock <= statement))
+        {
+            return Some((lock, BicDbError::RowLockTimedOut));
+        }
+        self.deadline
+            .map(|deadline| (deadline, BicDbError::QueryTimedOut))
+    }
+
+    pub(crate) fn remaining_wait_time(&self) -> Option<Duration> {
+        self.effective_deadline()
+            .map(|(deadline, _)| deadline.saturating_duration_since(Instant::now()))
     }
 
     pub fn with_wait_admission(mut self, admission: Arc<dyn BlockingWaitAdmission>) -> Self {
@@ -135,11 +175,10 @@ impl CancellationToken {
         if self.is_cancel_requested() {
             return Err(BicDbError::QueryCanceled);
         }
-        if self
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            return Err(BicDbError::QueryTimedOut);
+        if let Some((deadline, error)) = self.effective_deadline() {
+            if Instant::now() >= deadline {
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -221,5 +260,34 @@ mod linked_read_phase_tests {
         let child = first.child_linked_to(&CancellationToken::uncancelable());
         root.cancel();
         assert!(matches!(child.check(), Err(BicDbError::QueryCanceled)));
+    }
+}
+
+#[cfg(test)]
+mod row_lock_deadline_tests {
+    use super::*;
+
+    #[test]
+    fn an_expired_row_lock_deadline_only_applies_to_its_acquisition() {
+        let parent =
+            CancellationToken::uncancelable().with_row_lock_timeout(Some(Duration::from_millis(1)));
+        let mut first = parent.start_row_lock_wait().unwrap();
+        first.row_lock_deadline = Some(Instant::now());
+        assert!(matches!(first.check(), Err(BicDbError::RowLockTimedOut)));
+        parent.check().unwrap();
+        assert!(parent.start_row_lock_wait().unwrap().row_lock_deadline > first.row_lock_deadline);
+    }
+
+    #[test]
+    fn expired_deadlines_report_the_earlier_timeout_with_lock_timeout_winning_ties() {
+        let now = Instant::now();
+        let earlier = now - Duration::from_millis(1);
+        let mut request = CancellationToken::new(Arc::new(AtomicBool::new(false)), Some(now));
+        request.row_lock_deadline = Some(earlier);
+        assert!(matches!(request.check(), Err(BicDbError::RowLockTimedOut)));
+        request.row_lock_deadline = Some(now);
+        assert!(matches!(request.check(), Err(BicDbError::RowLockTimedOut)));
+        request.deadline = Some(earlier);
+        assert!(matches!(request.check(), Err(BicDbError::QueryTimedOut)));
     }
 }

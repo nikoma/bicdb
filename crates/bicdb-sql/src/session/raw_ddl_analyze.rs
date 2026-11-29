@@ -2266,10 +2266,16 @@ impl<'db> SqlSession<'db> {
         create_extension: &CreateExtension,
     ) -> Result<SqlResult> {
         let name = ident_value(&create_extension.name);
-        let default_schema = if name == crate::citext::NAME {
+        let default_schema = if matches!(
+            name.as_str(),
+            crate::citext::NAME | crate::foreign_data::POSTGRES_FDW
+        ) {
             crate::search_path::current_schema_names(false)
                 .into_iter()
-                .next()
+                .find(|schema| {
+                    name != crate::foreign_data::POSTGRES_FDW
+                        || !crate::search_path::is_temp_schema(schema)
+                })
                 .unwrap_or_default()
         } else {
             "public".to_string()
@@ -2295,6 +2301,9 @@ impl<'db> SqlSession<'db> {
         if extension.name == crate::citext::NAME {
             return self.create_citext_extension(extension, if_not_exists);
         }
+        if extension.name == crate::foreign_data::POSTGRES_FDW {
+            return self.create_postgres_fdw(extension, if_not_exists);
+        }
         self.require_extension_creation_authority(&extension.name)?;
         reject_postgis_extension(&extension.name)?;
         let (name, schema) = (extension.name.clone(), extension.schema.clone());
@@ -2315,6 +2324,11 @@ impl<'db> SqlSession<'db> {
         let Some(ddl) = parse_extension_catalog_ddl(sql)? else {
             return Ok(None);
         };
+        if let ExtensionCatalogDdl::DropExtension { name, cascade, .. } = &ddl {
+            if name == crate::foreign_data::POSTGRES_FDW && self.drop_postgres_fdw(*cascade)? {
+                return Ok(Some(SqlResult::command("DROP EXTENSION")));
+            }
+        }
         // The whole extension/app-hosting surface — install, activate,
         // upgrade, drop, plus RESOURCE / EVENT SUBSCRIPTION / WEBSITE — loads
         // and runs executable WASM that registers HTTP routes, database-event
@@ -2329,6 +2343,13 @@ impl<'db> SqlSession<'db> {
                 if_not_exists,
             } => {
                 reject_postgis_extension(&name)?;
+                if name.eq_ignore_ascii_case(crate::foreign_data::POSTGRES_FDW)
+                    && load_extension(self.db_ref(), &name)?.is_none()
+                {
+                    return Err(SqlError::Unsupported(
+                        "postgres_fdw is reserved for the built-in catalog extension".into(),
+                    ));
+                }
                 let legacy = list_extensions(self.db_ref())?
                     .into_iter()
                     .find(|extension| extension.name.eq_ignore_ascii_case(&name));

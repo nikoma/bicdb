@@ -9,6 +9,7 @@ pub(crate) use alter_column_identity::{parse_alter_sequence_parameters, Sequence
 mod collation_ddl;
 mod create_schema_elements;
 mod create_table_as;
+pub use create_table_as::PreparedCreateTableAs;
 pub(crate) mod deferred_constraints;
 mod domain_types;
 mod event_triggers;
@@ -25,6 +26,7 @@ mod foreign_data_ddl;
 #[doc(hidden)]
 pub use concurrent_index_drop::{PreparedConcurrentIndexDrop, PreparedOrdinaryConcurrentIndexDrop};
 mod index_drop;
+pub(crate) use index_drop::unsupported_reindex_index_scope;
 mod inheritance_dml;
 pub(crate) mod insert_overriding;
 mod instead_of_triggers;
@@ -64,7 +66,9 @@ mod conflict_scope;
 #[cfg(test)]
 mod driver_metadata_tests;
 pub(crate) mod functions_insert;
+pub(crate) mod insert_targets;
 mod join_lookup_tests;
+pub(crate) mod legacy_insert_targets;
 mod operator_ddl;
 pub(crate) mod partition_admission;
 mod partition_exec;
@@ -76,7 +80,8 @@ pub use partition_admission::{
     PartitionUpgradeInspection, PartitionUpgradePlan,
 };
 mod explain_statement;
-mod exported_snapshots;
+pub use explain_statement::describe_postgres_explain;
+pub(crate) mod exported_snapshots;
 mod partition_triggers;
 pub(crate) mod planner_gucs;
 #[cfg(test)]
@@ -1275,6 +1280,8 @@ pub struct SqlSession<'db> {
     /// `read_tx`.
     pub(crate) parent_tx: Option<&'db Transaction>,
     pub(crate) savepoints: Vec<SavepointMark>,
+    active_subtransaction: bool,
+    pub(crate) implicit_simple_batch: bool,
     pub(crate) ddl_undo: Vec<DdlUndo>,
     /// Relations this transaction created or truncated, in order (COPY
     /// FREEZE's condition). Carried with the DDL undo log.
@@ -2777,6 +2784,8 @@ impl<'db> SqlSession<'db> {
             latest_independent_sequence: 0,
             parent_tx: None,
             savepoints: Vec::new(),
+            active_subtransaction: false,
+            implicit_simple_batch: false,
             ddl_undo: Vec::new(),
             fresh_relations: Vec::new(),
             settings: SqlSettings::default(),
@@ -3056,6 +3065,24 @@ impl<'db> SqlSession<'db> {
     /// exclusive guard could never be released.
     pub(crate) fn blocking_row_wait_token(&self) -> Option<CancellationToken> {
         (!self.exclusive).then(|| self.cancellation.clone())
+    }
+
+    /// Carry the transport's active savepoint into the statement session.
+    pub fn with_host_subtransaction(mut self, active: bool) -> Self {
+        self.active_subtransaction = active;
+        self
+    }
+
+    /// Set only for a host-owned PostgreSQL simple-query batch. Explicit
+    /// transaction blocks and extended-query execution use their own scope.
+    #[doc(hidden)]
+    pub fn with_implicit_simple_batch(mut self, active: bool) -> Self {
+        self.implicit_simple_batch = active;
+        self
+    }
+
+    pub(crate) fn in_subtransaction(&self) -> bool {
+        self.active_subtransaction || !self.savepoints.is_empty()
     }
 
     /// The transaction this session reads through: its own, or for a per-row
@@ -5619,6 +5646,23 @@ impl<'db> SqlSession<'db> {
 
     pub(crate) fn create_session_collection(&mut self, name: &str) -> Result<()> {
         require_user_relation_name(name)?;
+        if self
+            .db_ref()
+            .has_collection(crate::foreign_data::FOREIGN_DATA_COLLECTION)
+        {
+            crate::foreign_data::require_unclaimed_relation_name(
+                self.db_ref(),
+                self.read_tx(),
+                name,
+            )?;
+            let namespace = relation_catalog_namespace(self.db_ref(), name)?;
+            crate::foreign_data::require_unclaimed_type_names(
+                self.db_ref(),
+                self.read_tx(),
+                &namespace,
+                &catalog_display_name(name),
+            )?;
+        }
         let existed = self
             .db_ref()
             .collections()
@@ -6208,6 +6252,11 @@ impl<'db> SqlSession<'db> {
         if_not_exists: bool,
     ) -> Result<()> {
         sequence.owner = current_user_from_gucs(&self.session_gucs);
+        crate::foreign_data::require_unclaimed_relation_name(
+            self.db_ref(),
+            self.read_tx(),
+            &sequence.name,
+        )?;
         let existed = load_sequence(self.db_ref(), &sequence.name)?.is_some();
         create_sequence_if_missing(self.db_mut()?, sequence.clone(), if_not_exists)?;
         if self.tx.is_some() && !existed {
@@ -6275,6 +6324,23 @@ impl<'db> SqlSession<'db> {
     }
 
     pub(crate) fn save_session_view(&mut self, view: &ViewSchema) -> Result<()> {
+        crate::foreign_data::require_unclaimed_relation_name(
+            self.db_ref(),
+            self.read_tx(),
+            &view.name,
+        )?;
+        if self
+            .db_ref()
+            .has_collection(crate::foreign_data::FOREIGN_DATA_COLLECTION)
+        {
+            let namespace = relation_catalog_namespace(self.db_ref(), &view.name)?;
+            crate::foreign_data::require_unclaimed_type_names(
+                self.db_ref(),
+                self.read_tx(),
+                &namespace,
+                &catalog_display_name(&view.name),
+            )?;
+        }
         let previous = load_view(self.db_ref(), &view.name)?;
         let created = previous.is_none();
         save_view(self.db_mut()?, view)?;

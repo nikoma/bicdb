@@ -204,6 +204,70 @@ fn float_arg(name: &str, value: &SqlValue) -> Result<f64> {
         })
 }
 
+fn float_power(base: f64, exponent: f64, postgres: bool) -> Result<f64> {
+    if postgres {
+        if base.is_nan() {
+            return Ok(if exponent == 0.0 { 1.0 } else { base });
+        }
+        if exponent.is_nan() {
+            return Ok(if base == 1.0 { 1.0 } else { exponent });
+        }
+    }
+    if base == 0.0 && exponent < 0.0 {
+        return Err(SqlError::data_exception(
+            "2201F",
+            "zero raised to a negative power is undefined",
+            None,
+        ));
+    }
+    let exponent_is_nonintegral = if postgres {
+        exponent.floor() != exponent
+    } else {
+        exponent.fract() != 0.0
+    };
+    if base < 0.0 && exponent_is_nonintegral {
+        return Err(SqlError::data_exception(
+            "2201F",
+            "a negative number raised to a non-integer power yields a complex result",
+            None,
+        ));
+    }
+    if !postgres {
+        return Ok(base.powf(exponent));
+    }
+
+    // The infinity cases include a signed zero for negative infinity raised
+    // to a negative odd exponent.
+    let magnitude = base.abs();
+    if exponent.is_infinite() {
+        return Ok(if magnitude == 1.0 {
+            1.0
+        } else if (magnitude > 1.0) == exponent.is_sign_positive() {
+            f64::INFINITY
+        } else {
+            0.0
+        });
+    }
+    if base.is_infinite() {
+        if exponent == 0.0 {
+            return Ok(1.0);
+        }
+        let half = exponent / 2.0;
+        let negative = base.is_sign_negative() && half.floor() != half;
+        let magnitude = if exponent > 0.0 { f64::INFINITY } else { 0.0 };
+        return Ok(if negative { -magnitude } else { magnitude });
+    }
+
+    let result = base.powf(exponent);
+    if result.is_infinite() {
+        return Err(crate::eval::float_arithmetic_out_of_range("overflow"));
+    }
+    if result == 0.0 && base != 0.0 {
+        return Err(crate::eval::float_arithmetic_out_of_range("underflow"));
+    }
+    Ok(result)
+}
+
 fn arity(name: &str, args: &[SqlValue], allowed: std::ops::RangeInclusive<usize>) -> Result<()> {
     if allowed.contains(&args.len()) {
         Ok(())
@@ -867,8 +931,9 @@ pub(crate) fn eval_pg_scalar_extra(name: &str, args: &[SqlValue]) -> Result<Opti
                 return Ok(Some(SqlValue::Null));
             }
             // power(numeric, numeric) is NUMERIC (NUMERIC travels as text).
-            let prefer_float = !oracle::simple_case::enabled()
-                && args.iter().any(|value| matches!(value, SqlValue::Float(_)));
+            let postgres = !oracle::simple_case::enabled();
+            let prefer_float =
+                postgres && args.iter().any(|value| matches!(value, SqlValue::Float(_)));
             if !prefer_float
                 && (crate::eval::numeric_operand(&args[0])
                     || crate::eval::numeric_operand(&args[1]))
@@ -876,21 +941,7 @@ pub(crate) fn eval_pg_scalar_extra(name: &str, args: &[SqlValue]) -> Result<Opti
                 return crate::eval::numeric_power_value(&args[0], &args[1]).map(Some);
             }
             let (base, exponent) = (float_arg(name, &args[0])?, float_arg(name, &args[1])?);
-            if base == 0.0 && exponent < 0.0 {
-                return Err(SqlError::data_exception(
-                    "2201F",
-                    "zero raised to a negative power is undefined",
-                    None,
-                ));
-            }
-            if base < 0.0 && exponent.fract() != 0.0 {
-                return Err(SqlError::data_exception(
-                    "2201F",
-                    "a negative number raised to a non-integer power yields a complex result",
-                    None,
-                ));
-            }
-            SqlValue::Float(base.powf(exponent))
+            SqlValue::Float(float_power(base, exponent, postgres)?)
         }
         "sqrt" => {
             arity(name, args, 1..=1)?;

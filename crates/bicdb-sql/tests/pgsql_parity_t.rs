@@ -1727,3 +1727,437 @@ fn aliased_conflict_targets_are_hidden_before_arbitration() {
                  ON CONFLICT(id) DO NOTHING RETURNING excluded.value";
     assert_eq!(sql.execute(query).unwrap_err().sqlstate(), "42P01");
 }
+
+#[test]
+fn insert_indirection_binds_select_and_cte_sources_once() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = open(root.path());
+    let mut session = SqlSession::new(&mut db);
+    exec(
+        &mut session,
+        "CREATE TYPE target_record AS (n int, words text[]);
+         CREATE TABLE targets (id int DEFAULT 20, a int[], r target_record, rs target_record[]);
+         CREATE SEQUENCE target_eval;
+         INSERT INTO targets (id, a[0], a[2]) SELECT 1, 7, 8;
+         INSERT INTO targets (id, r.words[1], r.words[2]) SELECT 2, 'bear', 'beer';
+         INSERT INTO targets (id, rs[1].words[1], rs[1].words[2]) SELECT 3, 'bear', 'beer';
+         INSERT INTO targets (id, rs[1].n, rs[1].words[2])
+         WITH src(id, n, word) AS (VALUES (4, 24, 'beer')) SELECT * FROM src;
+         WITH src(id, x) AS (VALUES (5, 8)) INSERT INTO targets (id, a[1]) SELECT * FROM src;
+         INSERT INTO targets (id, a[1], a[1]) VALUES (DEFAULT, 4, 5);
+         INSERT INTO targets (id, r.n, r.words[2])
+         SELECT g, nextval('target_eval'), nextval('target_eval')::text
+         FROM generate_series(10, 12) AS g;
+         CREATE TABLE quirky (\"with.dot\" target_record, \"with[bracket]\" int[]);
+         INSERT INTO quirky (\"with.dot\".n, \"with[bracket]\"[1]) SELECT 7, 8;",
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT id, a::text FROM targets WHERE a IS NOT NULL ORDER BY id"
+        ),
+        ["1|[0:2]={7,NULL,8}", "5|{8}", "20|{5}"],
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT (r).words[1], (r).words[2] FROM targets WHERE id = 2"
+        ),
+        ["bear|beer"],
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT (rs[1]).n, (rs[1]).words[2] FROM targets WHERE id IN (3,4) ORDER BY id"
+        ),
+        ["NULL|beer", "24|beer"],
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT id, (r).n, (r).words[2] FROM targets WHERE id BETWEEN 10 AND 12 ORDER BY id"
+        ),
+        ["10|1|2", "11|3|4", "12|5|6"],
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT (\"with.dot\").n, \"with[bracket]\"[1] FROM quirky"
+        ),
+        ["7|8"],
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT (q.\"with.dot\").n FROM quirky AS q"),
+        ["7"],
+    );
+    for (sql, expected) in [
+        ("INSERT INTO targets (a[1]) VALUES (DEFAULT)", "0A000"),
+        (
+            "INSERT INTO targets (a, a[1]) SELECT ARRAY[1,2], 3",
+            "42701",
+        ),
+        ("INSERT INTO targets (r.missing) SELECT 1", "42703"),
+        ("INSERT INTO targets (a[1], a[2]) SELECT 1", "42601"),
+        ("INSERT INTO targets (a[1]) SELECT 1, 2", "42601"),
+    ] {
+        assert_eq!(sqlstate(&mut session, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn insert_indirection_rejects_select_width_without_running_the_source() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = open(root.path());
+    let mut session = SqlSession::new(&mut db);
+    exec(
+        &mut session,
+        "CREATE TABLE width_targets (a bigint[]);
+         CREATE SEQUENCE width_seq START WITH 42;",
+    );
+    for sql in [
+        "INSERT INTO width_targets (a[1]) SELECT nextval('width_seq'), 1",
+        "INSERT INTO width_targets (a[1], a[2]) SELECT nextval('width_seq')",
+        "INSERT INTO width_targets (a[1])
+         SELECT * FROM (SELECT nextval('width_seq') AS n, 1 AS extra) src",
+        "WITH src AS (SELECT nextval('width_seq') AS n)
+         INSERT INTO width_targets (a[1]) SELECT n, 1 FROM src",
+    ] {
+        assert_eq!(sqlstate(&mut session, sql), "42601", "{sql}");
+        assert_eq!(
+            session
+                .execute("SELECT last_value, is_called FROM width_seq")
+                .unwrap()
+                .rows,
+            [[SqlValue::Int(42), SqlValue::Bool(false)]],
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        rows(&mut session, "SELECT count(*) FROM width_targets"),
+        ["0"]
+    );
+}
+
+#[test]
+fn insert_indirection_keeps_existing_shallow_values_slices() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = open(root.path());
+    let mut session = SqlSession::new(&mut db);
+    exec(
+        &mut session,
+        "CREATE TABLE slice_targets (id int, a int[]);
+         INSERT INTO slice_targets (id, a[2], a[2:3]) VALUES (1, 4, ARRAY[7,8]);",
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT id, a::text FROM slice_targets"),
+        ["1|[2:3]={7,8}"]
+    );
+}
+
+#[test]
+fn insert_indirection_validates_root_and_nested_domains_at_their_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = open(root.path());
+    let mut session = SqlSession::new(&mut db);
+    exec(
+        &mut session,
+        "CREATE TYPE target_record AS (n int, words text[]);
+         CREATE DOMAIN positive_first AS int[] CHECK (VALUE[1] > 0);
+         CREATE DOMAIN first_word AS target_record CHECK ((VALUE).words[1] IS NOT NULL);
+         CREATE TABLE root_array (a positive_first);
+         CREATE TABLE root_record (r first_word);
+         CREATE TABLE nested_record (rs first_word[]);
+         INSERT INTO root_array (a[2], a[1]) SELECT 9, 7;
+         INSERT INTO root_record (r.n, r.words[2], r.words[1]) SELECT 11, 'bar', 'foo';
+         INSERT INTO nested_record (rs[1].words[1], rs[1].words[2]) SELECT 'foo', 'bar';",
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT a::text FROM root_array"),
+        ["{7,9}"]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT a::text, pg_typeof(a) FROM root_array WHERE a IS NOT NULL"
+        ),
+        ["{7,9}|positive_first"],
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT ('[0:1]={8,9}'::positive_first)::text"),
+        ["[0:1]={8,9}"],
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT (r).n, (r).words[1], (r).words[2] FROM root_record"
+        ),
+        ["11|foo|bar"],
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT (rs[1]).words[1], (rs[1]).words[2] FROM nested_record"
+        ),
+        ["foo|bar"],
+    );
+    for sql in [
+        "INSERT INTO root_array (a[2], a[1]) SELECT 9, 0",
+        "INSERT INTO nested_record (rs[1].n, rs[1].words[1]) SELECT 11, 'foo'",
+        "INSERT INTO nested_record (rs[1].words[2], rs[1].words[1]) SELECT 'bar', 'foo'",
+    ] {
+        assert_eq!(sqlstate(&mut session, sql), "23514", "{sql}");
+    }
+}
+
+#[test]
+fn insert_indirection_keeps_jsonb_string_key_assignments() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = open(root.path());
+    let mut session = SqlSession::new(&mut db);
+    exec(
+        &mut session,
+        r#"CREATE TABLE target_docs (id int, body jsonb);
+           INSERT INTO target_docs (id, body['title'], body['settings']['enabled'])
+           VALUES (1, '"draft"'::jsonb, 'true'::jsonb);
+           INSERT INTO target_docs (id, body['title'], body['settings']['enabled'])
+           SELECT 2, '"posted"'::jsonb, 'false'::jsonb;"#,
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT id, body->>'title', body #>> '{settings,enabled}' FROM target_docs ORDER BY id"
+        ),
+        ["1|draft|true", "2|posted|false"],
+    );
+    assert_eq!(
+        sqlstate(
+            &mut session,
+            "INSERT INTO target_docs (body['items'], body['items']['1048576']) \
+             VALUES ('[]'::jsonb, '1'::jsonb)"
+        ),
+        "54000"
+    );
+}
+
+#[test]
+fn insert_indirection_respects_writable_view_projection_and_checks() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = open(root.path());
+    let mut session = SqlSession::new(&mut db);
+    exec(
+        &mut session,
+        r#"CREATE TABLE base_targets (id int, "base.items" int[]);
+           CREATE VIEW filtered_targets AS
+               SELECT id, "base.items" AS "view.items", "base.items"[1] AS derived
+               FROM base_targets WHERE "base.items"[1] > 0 WITH LOCAL CHECK OPTION;
+           CREATE VIEW outer_targets AS
+               SELECT id, "view.items" AS items, derived FROM filtered_targets;
+           CREATE ROLE target_writer;
+           CREATE ROLE target_no_writer;
+           GRANT INSERT, SELECT ON outer_targets TO target_writer;
+           SET ROLE target_writer;
+           INSERT INTO outer_targets (id, items[1], items[3]) VALUES (1, 4, 8);"#,
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "INSERT INTO outer_targets (id, items[1]) SELECT 2, 5 RETURNING id, items[1]"
+        ),
+        ["2|5"]
+    );
+    assert_eq!(
+        sqlstate(
+            &mut session,
+            "INSERT INTO outer_targets (id, items[1]) VALUES (3, -1)"
+        ),
+        "44000"
+    );
+    assert_eq!(
+        sqlstate(
+            &mut session,
+            "INSERT INTO outer_targets (derived[1]) VALUES (8)"
+        ),
+        "0A000"
+    );
+    exec(&mut session, "RESET ROLE; SET ROLE target_no_writer");
+    assert_eq!(
+        sqlstate(
+            &mut session,
+            "INSERT INTO outer_targets (id, items[1]) VALUES (4, 9)"
+        ),
+        "42501"
+    );
+    exec(
+        &mut session,
+        "RESET ROLE;
+         CREATE RULE swallow_insert AS ON INSERT TO base_targets DO INSTEAD NOTHING;",
+    );
+    assert_eq!(
+        sqlstate(
+            &mut session,
+            "INSERT INTO outer_targets (id, items[1]) VALUES (5, 9)"
+        ),
+        "0A000"
+    );
+    exec(
+        &mut session,
+        r#"INSERT INTO base_targets (id, "base.items"[1]) VALUES (6, 9)"#,
+    );
+    assert_eq!(
+        sqlstate(
+            &mut session,
+            r#"WITH src(id, n) AS (VALUES (7, 9))
+               INSERT INTO base_targets (id, "base.items"[1]) SELECT * FROM src"#
+        ),
+        "0A000"
+    );
+    exec(&mut session, "INSERT INTO base_targets (id) VALUES (8)");
+    assert_eq!(
+        rows(
+            &mut session,
+            r#"SELECT id, "base.items"::text FROM base_targets ORDER BY id"#,
+        ),
+        ["1|{4,NULL,8}", "2|{5}"],
+    );
+}
+
+#[test]
+fn insert_indirection_preserves_direct_shallow_values_for_rules_and_view_triggers() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = open(root.path());
+    let mut session = SqlSession::new(&mut db);
+    exec(
+        &mut session,
+        "CREATE TABLE rule_requests (id int, parts int[]);
+         CREATE TABLE rule_events (id int, parts int[]);
+         CREATE RULE copy_request AS ON INSERT TO rule_requests
+           DO ALSO INSERT INTO rule_events VALUES (NEW.id, NEW.parts);
+         INSERT INTO rule_requests (id, parts[1], parts[3]) VALUES (1, 4, 8);
+         CREATE TABLE trigger_events (id int, parts int[]);
+         CREATE VIEW trigger_requests AS SELECT id, parts FROM trigger_events;",
+    );
+    session
+        .execute(
+            "CREATE FUNCTION save_indirect_request() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               INSERT INTO trigger_events VALUES (NEW.id, NEW.parts);
+               RETURN NEW;
+             END
+             $$",
+        )
+        .unwrap();
+    exec(
+        &mut session,
+        "CREATE TRIGGER save_request INSTEAD OF INSERT ON trigger_requests
+           FOR EACH ROW EXECUTE FUNCTION save_indirect_request();
+         INSERT INTO trigger_requests (id, parts[1], parts[3]) VALUES (2, 5, 9);
+         CREATE ROLE no_rule_write;
+         SET ROLE no_rule_write;",
+    );
+    assert_eq!(
+        sqlstate(
+            &mut session,
+            "INSERT INTO rule_requests (id, parts[1]) VALUES (3, 6)"
+        ),
+        "42501"
+    );
+    exec(&mut session, "RESET ROLE");
+    assert_eq!(
+        rows(&mut session, "SELECT id, parts::text FROM rule_requests"),
+        ["1|{4,NULL,8}"],
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT id, parts::text FROM rule_events"),
+        ["1|{4,NULL,8}"],
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT id, parts::text FROM trigger_events"),
+        ["2|{5,NULL,9}"],
+    );
+}
+
+#[test]
+fn insert_array_slices_match_upstream_arrtest() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = open(root.path());
+    let mut session = SqlSession::new(&mut db);
+    exec(
+        &mut session,
+        "CREATE TABLE arrtest (
+           a int2[], b int4[][][], c name[], d text[][],
+           e float8[], f char(5)[], g varchar(5)[]
+         );
+         INSERT INTO arrtest (a[1:5], b[1:1][1:2][1:2], c, d, f, g)
+           VALUES ('{1,2,3,4,5}', '{{{0,0},{1,2}}}', '{}', '{}', '{}', '{}');
+         INSERT INTO arrtest (a, b[1:2][1:2], c, d, e, f, g)
+           VALUES ('{11,12,23}', '{{3,4},{4,5}}', '{\"foobar\"}',
+                   '{{\"elt1\", \"elt2\"}}', '{\"3.4\", \"6.7\"}',
+                   '{\"abc\",\"abcde\"}', '{\"abc\",\"abcde\"}');
+         INSERT INTO arrtest (a, b[1:2], c, d[1:2])
+           VALUES ('{}', '{3,4}', '{foo,bar}', '{bar,foo}');",
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT a::text, b::text, d::text, array_dims(b)
+             FROM arrtest ORDER BY array_ndims(b) DESC",
+        ),
+        [
+            "{1,2,3,4,5}|{{{0,0},{1,2}}}|{}|[1:1][1:2][1:2]",
+            "{11,12,23}|{{3,4},{4,5}}|{{elt1,elt2}}|[1:2][1:2]",
+            "{}|{3,4}|{bar,foo}|[1:2]",
+        ],
+    );
+    for (sql, target_type) in [
+        ("INSERT INTO arrtest (b[2]) VALUES(now())", "integer"),
+        ("INSERT INTO arrtest (b[1:2]) VALUES(now())", "integer[]"),
+    ] {
+        let error = session.execute(sql).unwrap_err();
+        assert_eq!(error.sqlstate(), "42804");
+        assert!(error.to_string().contains(&format!(
+            "subscripted assignment to \"b\" requires type {target_type} but expression is of type timestamp with time zone"
+        )));
+    }
+    assert_eq!(rows(&mut session, "SELECT count(*) FROM arrtest"), ["3"]);
+}
+
+#[test]
+fn insert_array_slices_preserve_bounds_and_distinguish_omitted_endpoints() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = open(root.path());
+    let mut session = SqlSession::new(&mut db);
+    exec(
+        &mut session,
+        "CREATE TABLE mixed_slice (id int, a int[]);
+         INSERT INTO mixed_slice (id, a[0:1][2]) VALUES (1, '{1,2,3,4,5}');
+         INSERT INTO mixed_slice (id, a[0:1]) VALUES (2, NULL);
+         INSERT INTO mixed_slice (id, a[3], a[:4]) VALUES (3, 0, '{7,8,9}');
+         INSERT INTO mixed_slice (id, a[1:2]) SELECT 4, ARRAY[4,5];",
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT id, a::text FROM mixed_slice ORDER BY id"
+        ),
+        [
+            "1|[0:1][1:2]={{1,2},{3,4}}",
+            "2|{}",
+            "3|[3:4]={7,8}",
+            "4|{4,5}"
+        ],
+    );
+    for (sql, expected) in [
+        ("INSERT INTO mixed_slice (a[:2]) VALUES ('{1,2}')", "2202E"),
+        (
+            "INSERT INTO mixed_slice (a[NULL:2]) VALUES ('{1,2}')",
+            "22004",
+        ),
+        ("INSERT INTO mixed_slice (a[1:2]) VALUES ('{1}')", "2202E"),
+        (
+            "INSERT INTO mixed_slice (a[2147483647:2147483647]) VALUES ('{1}')",
+            "54000",
+        ),
+    ] {
+        assert_eq!(sqlstate(&mut session, sql), expected, "{sql}");
+    }
+}

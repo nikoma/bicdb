@@ -1061,32 +1061,49 @@ pub(crate) fn collect_window_functions_subscript(subscript: &Subscript, out: &mu
     }
 }
 
+pub(crate) fn is_statistical_window_aggregate(name: &str) -> bool {
+    matches!(
+        name,
+        "var_pop" | "var_samp" | "variance" | "stddev" | "stddev_pop" | "stddev_samp"
+    )
+}
+
+pub(crate) fn is_window_aggregate(name: &str) -> bool {
+    is_statistical_window_aggregate(name)
+        || matches!(
+            name,
+            "count"
+                | "sum"
+                | "avg"
+                | "min"
+                | "max"
+                | "bool_and"
+                | "bool_or"
+                | "every"
+                | "array_agg"
+        )
+}
+
 pub(crate) fn validate_window_function(function: &Function, select: &Select) -> Result<()> {
     let name = object_name(&function.name)?.to_ascii_lowercase();
     let name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
-    if !matches!(
-        name,
-        "row_number"
-            | "rank"
-            | "dense_rank"
-            | "percent_rank"
-            | "cume_dist"
-            | "ntile"
-            | "count"
-            | "sum"
-            | "avg"
-            | "min"
-            | "max"
-            | "bool_and"
-            | "bool_or"
-            | "every"
-            | "array_agg"
-            | "lag"
-            | "lead"
-            | "first_value"
-            | "last_value"
-            | "nth_value"
-    ) {
+    let aggregate = is_window_aggregate(name);
+    if !aggregate
+        && !matches!(
+            name,
+            "row_number"
+                | "rank"
+                | "dense_rank"
+                | "percent_rank"
+                | "cume_dist"
+                | "ntile"
+                | "lag"
+                | "lead"
+                | "first_value"
+                | "last_value"
+                | "nth_value"
+        )
+    {
         return Err(SqlError::Unsupported(format!(
             "window function {} is not supported",
             name.to_ascii_uppercase()
@@ -1108,24 +1125,29 @@ pub(crate) fn validate_window_function(function: &Function, select: &Select) -> 
             "WITHIN GROUP is not supported for window functions".to_string(),
         ));
     }
-    if function.filter.is_some()
-        && !matches!(
-            name,
-            "count"
-                | "sum"
-                | "avg"
-                | "min"
-                | "max"
-                | "bool_and"
-                | "bool_or"
-                | "every"
-                | "array_agg"
-        )
-    {
+    if function.filter.is_some() && !aggregate {
         return Err(SqlError::InvalidSql(format!(
             "FILTER is not valid for {}",
             name.to_ascii_uppercase()
         )));
+    }
+    if is_statistical_window_aggregate(name) {
+        if function_args_are_distinct(function) {
+            return Err(SqlError::Unsupported(
+                "DISTINCT is not implemented for window functions".into(),
+            ));
+        }
+        if let FunctionArguments::List(args) = &function.args {
+            if args
+                .clauses
+                .iter()
+                .any(|clause| matches!(clause, sqlparser::ast::FunctionArgumentClause::OrderBy(_)))
+            {
+                return Err(SqlError::Unsupported(
+                    "aggregate ORDER BY is not implemented for window functions".into(),
+                ));
+            }
+        }
     }
     let arg_count = function_args(function).len();
     let valid_arguments = match name {
@@ -1134,10 +1156,7 @@ pub(crate) fn validate_window_function(function: &Function, select: &Select) -> 
         "nth_value" => arg_count == 2,
         "lag" | "lead" => (1..=3).contains(&arg_count),
         "count" => is_count_star(function) || arg_count == 1,
-        "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every" | "array_agg" => {
-            arg_count == 1
-        }
-        _ => false,
+        _ => aggregate && arg_count == 1,
     };
     if !valid_arguments {
         return Err(SqlError::InvalidSql(format!(
@@ -4138,11 +4157,11 @@ pub(crate) fn virtual_rows(
             }
             Ok(rows)
         }
-        "pg_extension" => pg_extension_rows(db),
+        "pg_extension" => pg_extension_rows(db, transaction),
         "pg_available_extensions" => pg_available_extension_rows(db),
-        "pg_class" => pg_class_rows(db),
-        "pg_attribute" => pg_attribute_rows(db),
-        "pg_type" => pg_type_rows_for_db(db),
+        "pg_class" => pg_class_rows_in_tx(db, transaction, None, None, None),
+        "pg_attribute" => pg_attribute_rows(db, transaction),
+        "pg_type" => pg_type_rows_for_db_in_tx(db, transaction),
         "pg_proc" => pg_proc_rows(db),
         "pg_language" => pg_language_rows(db),
         "pg_trigger" => pg_trigger_rows(db),
@@ -4198,7 +4217,11 @@ pub(crate) fn virtual_rows(
         "pg_conversion" => Ok(Vec::new()),
         "pg_cast" => pg_cast_rows(db),
         "pg_init_privs" | "pg_transform" => Ok(Vec::new()),
-        "pg_depend" => pg_depend_rows(db),
+        "pg_depend" => {
+            let mut rows = pg_depend_rows(db)?;
+            append_postgres_fdw_dependencies(db, transaction, &mut rows)?;
+            Ok(rows)
+        }
         "pg_db_role_setting" => pg_db_role_setting_rows(db, transaction),
         "pg_inherits" => pg_inherits_rows(db),
         "pg_largeobject_metadata" => {
@@ -6208,7 +6231,13 @@ pub(crate) fn virtual_rows_with_selection(
             merge_oid_filter(&mut oids, relid_join_oids);
         }
         if relnames.is_some() || relkinds.is_some() || oids.is_some() {
-            return pg_class_rows_filtered(db, relnames.as_ref(), relkinds.as_ref(), oids.as_ref());
+            return pg_class_rows_in_tx(
+                db,
+                transaction,
+                relnames.as_ref(),
+                relkinds.as_ref(),
+                oids.as_ref(),
+            );
         }
     }
     if stripped == "pg_attribute" {
@@ -6219,7 +6248,7 @@ pub(crate) fn virtual_rows_with_selection(
             stripped,
             &["attrelid"],
         )? {
-            return pg_attribute_rows_for_attrelids(db, &attrelids);
+            return pg_attribute_rows_for_attrelids(db, transaction, &attrelids);
         }
     }
     if stripped == "pg_attrdef" {

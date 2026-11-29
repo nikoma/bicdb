@@ -352,6 +352,10 @@ impl<'db> SqlSession<'db> {
             ));
         }
         let descendants = crate::inheritance::inheritance_descendants(self.db_ref(), &schema)?;
+        for descendant in &descendants {
+            self.db_ref()
+                .require_no_concurrent_sql_index_owner(&descendant.name)?;
+        }
         let _guard = ExpansionGuard::enter();
         let result = self.execute_alter_table(alter_table)?;
         for descendant in descendants {

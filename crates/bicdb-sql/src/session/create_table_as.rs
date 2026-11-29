@@ -296,7 +296,9 @@ impl SqlSession<'_> {
             .map_or(&request.definition.name, |placed| &placed.name);
         let table = relation_name(name)?;
         let schema_name = relation_schema_name(name);
-        let relation_exists = load_schema(self.db_ref(), &table)?.is_some()
+        let relation_exists = (!oracle::is_oracle_database(self.db_ref())?
+            && relation_namespace_occupied(self.db_ref(), &schema_name, &table)?)
+            || load_schema(self.db_ref(), &table)?.is_some()
             || load_sequence(self.db_ref(), &table)?.is_some()
             || load_view(self.db_ref(), &table)?.is_some()
             || load_user_type(self.db_ref(), &schema_name, &table)?.is_some()

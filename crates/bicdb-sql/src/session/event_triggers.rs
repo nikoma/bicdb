@@ -980,6 +980,19 @@ impl SqlSession<'_> {
             .collect())
     }
 
+    /// The host's managed index cuts cannot share a SQL statement
+    /// transaction with event trigger callbacks.
+    pub(crate) fn require_no_index_event_triggers(&self, tag: &str) -> Result<()> {
+        for event in ["ddl_command_start", "ddl_command_end", "sql_drop"] {
+            if !self.event_triggers_for(event, tag)?.is_empty() {
+                return Err(SqlError::Unsupported(format!(
+                    "{tag} CONCURRENTLY with active event triggers is not supported"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn fire_event_triggers(
         &mut self,
         event: &'static str,

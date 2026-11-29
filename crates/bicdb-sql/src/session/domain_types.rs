@@ -1198,8 +1198,7 @@ impl<'db> SqlSession<'db> {
                             )?;
                         }
                     }
-                    self.capture_role_undo(&role)?;
-                    delete_role_record(self.db_mut()?, &role)?;
+                    self.remove_session_role_record(&role)?;
                 }
                 Ok(SqlResult::command("DROP ROLE"))
             }

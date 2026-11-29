@@ -2554,6 +2554,9 @@ pub(crate) fn sql_value_to_literal_expr(value: &SqlValue) -> Expr {
         SqlValue::Bool(value) => Value::Boolean(*value),
         SqlValue::Int(value) => Value::Number(value.to_string(), false),
         SqlValue::Float(value) => Value::Number(value.to_string(), false),
+        SqlValue::PgGeometric(value) => {
+            Value::SingleQuotedString(value.to_postgres_roundtrip_text())
+        }
         other => Value::SingleQuotedString(other.to_cell()),
     };
     Expr::Value(literal.into())
@@ -2566,6 +2569,9 @@ pub(crate) fn sql_value_literal_expr(value: &SqlValue) -> Expr {
         SqlValue::Bool(value) => Value::Boolean(*value),
         SqlValue::Int(value) => Value::Number(value.to_string(), false),
         SqlValue::Float(value) => Value::Number(value.to_string(), false),
+        SqlValue::PgGeometric(value) => {
+            Value::SingleQuotedString(value.to_postgres_roundtrip_text())
+        }
         other => Value::SingleQuotedString(other.to_cell()),
     };
     Expr::Value(ValueWithSpan {

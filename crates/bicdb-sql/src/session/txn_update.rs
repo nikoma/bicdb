@@ -4247,7 +4247,7 @@ impl<'db> SqlSession<'db> {
         // PostgreSQL returns the setting's normalised value (`65536` -> `64MB`).
         if crate::session::planner_gucs::is_planner_guc(&setting)
             || crate::timeout_guc::is_timeout(&setting)
-            || setting == "xmloption"
+            || matches!(setting.as_str(), "application_name" | "xmloption")
         {
             if let Some(normalized) = self.session_gucs.get(&setting) {
                 return Ok(SqlValue::String(normalized.clone()));
@@ -4277,18 +4277,7 @@ impl<'db> SqlSession<'db> {
                 SqlValue::Null => String::new(),
                 value => value.to_cell(),
             };
-        if channel.is_empty() {
-            return Err(SqlError::invalid_parameter_value(
-                "channel name cannot be empty",
-            ));
-        }
-        // NAMEDATALEN - 1 bytes, and payloads under 8000 bytes.
-        if channel.len() >= 64 {
-            return Err(SqlError::invalid_parameter_value("channel name too long"));
-        }
-        if payload.len() >= 8000 {
-            return Err(SqlError::invalid_parameter_value("payload string too long"));
-        }
+        crate::pg_notification::validate_notification_values(&channel, &payload)?;
         self.pending_notifications.push((channel, payload));
         Ok(SqlValue::String(String::new()))
     }
@@ -5228,6 +5217,7 @@ impl<'db> SqlSession<'db> {
         let transaction = self.tx.as_ref().map(Transaction::rollback_mark);
         let ddl_undo_len = self.ddl_undo.len();
         let savepoint_len = self.savepoints.len();
+        let notifications_len = self.pending_notifications.len();
         match self.execute_routine_statements(frame, statements) {
             Ok(control) => Ok(control),
             Err(error) => self.execute_routine_exception_handler(
@@ -5237,6 +5227,7 @@ impl<'db> SqlSession<'db> {
                 transaction,
                 ddl_undo_len,
                 savepoint_len,
+                notifications_len,
             ),
         }
     }
@@ -5249,6 +5240,7 @@ impl<'db> SqlSession<'db> {
         transaction: Option<bicdb_core::TransactionRollbackMark>,
         ddl_undo_len: usize,
         savepoint_len: usize,
+        notifications_len: usize,
     ) -> Result<RoutineControl> {
         if error.requires_exclusive_database_access() {
             return Err(error);
@@ -5270,6 +5262,7 @@ impl<'db> SqlSession<'db> {
             0
         };
         if !frame.oracle_statement_rollback {
+            self.pending_notifications.truncate(notifications_len);
             if let (Some(tx), Some(transaction)) = (self.tx.as_mut(), transaction) {
                 tx.rollback_to_mark(transaction)?;
             }

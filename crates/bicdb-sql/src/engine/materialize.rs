@@ -2685,6 +2685,57 @@ impl<'db> SqlEngine<'db> {
                 Some(())
             }
 
+            TableFactor::Table {
+                name,
+                alias,
+                args: Some(TableFunctionArgs { args, .. }),
+                with_ordinality,
+                ..
+            }
+            | TableFactor::Function {
+                name,
+                alias,
+                args,
+                with_ordinality,
+                ..
+            } if args.is_empty()
+                && object_name(name).is_ok_and(|name| {
+                    crate::routine_srf_projection::builtin_table_columns(&name).is_some()
+                }) =>
+            {
+                let name = object_name(name).ok()?;
+                let definition = crate::routine_srf_projection::builtin_table_columns(&name)?;
+                let alias_name = alias
+                    .as_ref()
+                    .map(|alias| ident_value(&alias.name))
+                    .unwrap_or_else(|| name.rsplit('.').next().unwrap_or(&name).to_string());
+                let names = table_function_source_columns_for_alias(
+                    alias.as_ref(),
+                    &alias_name,
+                    definition
+                        .iter()
+                        .map(|(column, _)| (*column).into())
+                        .collect(),
+                );
+                let mut columns = names
+                    .into_iter()
+                    .zip(definition.iter().map(|(_, kind)| Some((*kind).into())))
+                    .collect::<Vec<_>>();
+                if *with_ordinality {
+                    columns.push(("ordinality".to_string(), Some("int8".to_string())));
+                }
+                let alias_columns = alias
+                    .as_ref()
+                    .map(|alias| alias.columns.as_slice())
+                    .unwrap_or(&[]);
+                env.push(RelationColumns {
+                    alias: alias_name.to_ascii_lowercase(),
+                    row_type: None,
+                    columns: rename_relation_columns(columns, alias_columns)?,
+                });
+                Some(())
+            }
+
             TableFactor::UNNEST {
                 alias,
                 array_exprs,
@@ -3679,6 +3730,18 @@ impl<'db> SqlEngine<'db> {
         }
         if bare_name == "pg_terminate_backend" && matches!(args.len(), 1 | 2) {
             return Some("bool".to_string());
+        }
+        if args.is_empty() {
+            if let Some(columns) = crate::routine_srf_projection::builtin_table_columns(&name) {
+                return Some(
+                    if columns.len() == 1 {
+                        columns[0].1
+                    } else {
+                        "record"
+                    }
+                    .to_string(),
+                );
+            }
         }
         if bare_name == "pg_backend_pid" && args.is_empty() {
             return Some("int4".to_string());

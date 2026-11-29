@@ -820,6 +820,13 @@ fn encode_value(value: &SqlValue, out: &mut Vec<u8>) -> Result<()> {
             out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
             out.extend_from_slice(&bytes);
         }
+        SqlValue::PgGeometric(value) => {
+            out.push(8);
+            let bytes = serde_json::to_vec(value.as_ref())
+                .map_err(|error| SqlError::InvalidSql(format!("sort spill encode: {error}")))?;
+            out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            out.extend_from_slice(&bytes);
+        }
         // TsQuery and Composite are rare in sorted projections and their
         // round-trip fidelity is the least certain — decline, fall back.
         SqlValue::TsQuery(_) | SqlValue::Composite(_) => {
@@ -871,6 +878,14 @@ fn decode_value(bytes: &[u8], cursor: &mut usize) -> Result<SqlValue> {
             SqlValue::Geometry(
                 serde_json::from_slice(take(len)?)
                     .map_err(|error| SqlError::InvalidSql(format!("sort spill decode: {error}")))?,
+            )
+        }
+        8 => {
+            let len = u32::from_be_bytes(take(4)?.try_into().unwrap()) as usize;
+            SqlValue::PgGeometric(
+                serde_json::from_slice::<crate::PgGeometric>(take(len)?)
+                    .map_err(|error| SqlError::InvalidSql(format!("sort spill decode: {error}")))?
+                    .into(),
             )
         }
         other => {

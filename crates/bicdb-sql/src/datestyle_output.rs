@@ -85,10 +85,6 @@ pub fn parse_datestyle(value: &str) -> (DateStyle, DateOrder) {
     (style, order)
 }
 
-/// Session GUC key prefix recording the connection-start value a `RESET`
-/// returns `DateStyle`, `TimeZone` and `IntervalStyle` to.
-pub const STARTUP_DEFAULT_PREFIX: &str = "bicdb_startup_default:";
-
 /// The canonical value of a date/time setting given at connection startup
 /// (`DateStyle`, `TimeZone`, `IntervalStyle`), or `None` when the name is not
 /// one of them or the value is invalid.

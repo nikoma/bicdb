@@ -2122,6 +2122,46 @@ fn exercise_release(
             None
         )
     );
+    // The outside coordinator must yield to an already admitted append on
+    // the target, even before that append has written a Pending record.
+    let mutation = factory
+        .database
+        .read()
+        .range_mutation_gate()
+        .try_enter(selected)
+        .unwrap();
+    let refused = exchange(
+        &all_clients[0],
+        &target,
+        data,
+        observe_operation(data, PhaseKind::Release),
+        ledger,
+    );
+    let error = refused.err().expect("active mutation must refuse RELEASE");
+    assert!(
+        error
+            .to_string()
+            .contains("released joint observation is busy"),
+        "{error}"
+    );
+    drop(mutation);
+    let observed = exchange(
+        &all_clients[0],
+        &target,
+        data,
+        observe_operation(data, PhaseKind::Release),
+        ledger,
+    )
+    .unwrap();
+    assert_eq!(observed.outcome().released, Some(true));
+    assert_eq!(
+        observed.outcome().released_generation,
+        Some(generations[&target])
+    );
+    assert_eq!(
+        observed.outcome().activation_sha256.as_ref(),
+        Some(&activations[&target])
+    );
     let planning = |parent: &CancellationToken| {
         let (fresh, business) = own(&all_clients[0], parent);
         let snapshot = crate::ClusterBootstrapSnapshot {

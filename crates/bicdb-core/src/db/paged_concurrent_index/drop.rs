@@ -11,6 +11,7 @@ const SQL_SCHEMA_COLLECTION: &str = "__bicdb_pg_schema";
 struct OrdinaryDropGeneration {
     physical: String,
     promote_binding: bool,
+    legacy_alias: Option<String>,
     completed_build: Option<PathBuf>,
 }
 
@@ -204,8 +205,6 @@ impl BicDb {
                 )
             })?
             .clone();
-        let generation = self.ordinary_drop_generation(&paged, definition)?;
-
         let collection = &definition.collection;
         let backing_id = self.local_namespace_identity(collection)?.ok_or_else(|| {
             BicDbError::Unsupported(
@@ -232,6 +231,7 @@ impl BicDb {
                 "ordinary concurrent index drop could not verify its exact SQL catalog row".into(),
             ));
         }
+        let generation = self.ordinary_drop_generation(&paged, definition, cancellation)?;
         format::enable_paged_ordinary_index_concurrent_drop(&self.path, &self.durability)?;
         self.prepare_ordinary_drop_generation(name, &generation)?;
         let page_snapshot_xmax = self.concurrent_drop_page_cut(cancellation)?;
@@ -289,6 +289,7 @@ impl BicDb {
         &self,
         paged: &PagedRecords,
         definition: &IndexDefinition,
+        cancellation: &CancellationToken,
     ) -> Result<OrdinaryDropGeneration> {
         let unavailable = || {
             BicDbError::Unsupported(
@@ -302,8 +303,30 @@ impl BicDb {
         if aliased {
             self.require_unreserved_paged_index_name(&physical)?;
         }
+        let build_path = self.paged_btree_build_path(name);
+        let completed = if build_path.try_exists()? {
+            let bytes =
+                read_paged_btree_state_file(&build_path, MAX_PAGED_BTREE_BUILD_STATE_BYTES)?;
+            let build: PagedBTreeBuildState = serde_json::from_slice(&bytes)?;
+            build.validate()?;
+            if !aliased
+                || build.format_version != PAGED_BTREE_BUILD_FORMAT_VERSION
+                || build.phase != PagedBTreeBuildPhase::Complete
+                || build.definition != *definition
+                || build.expected_entries != build.verified_entries
+                || build.expected_entries != build.physical_entries
+            {
+                return Err(unavailable());
+            }
+            Some(build.physical_name)
+        } else {
+            None
+        };
+        let retired = completed.as_deref().filter(|old| *old != physical.as_str());
         let claims = |candidate: &str| {
-            candidate.eq_ignore_ascii_case(name) || candidate.eq_ignore_ascii_case(&physical)
+            candidate.eq_ignore_ascii_case(name)
+                || candidate.eq_ignore_ascii_case(&physical)
+                || retired.is_some_and(|old| candidate.eq_ignore_ascii_case(old))
         };
         let conflicting_alias = |(logical, target): (&String, &String)| {
             (claims(logical) || claims(target))
@@ -311,6 +334,7 @@ impl BicDb {
         };
         let durable_legacy =
             load_fts_generation_catalog(&self.path.join(DEFAULT_FTS_GENERATION_CATALOG))?;
+        let legacy_alias = durable_legacy.indexes.get(name);
         let bindings = self.btree_bindings.lock();
         let authoritative = bindings.get(name) == Some(&physical);
         let live_aliases = self.fts_generations.lock();
@@ -329,39 +353,22 @@ impl BicDb {
             || paged.entry_format_cached(&physical)? != IndexEntryFormat::V2
             || bindings.iter().any(conflicting_alias)
             || live_aliases.indexes.iter().any(conflicting_alias)
-            || durable_legacy.indexes.iter().any(conflicting_alias)
+            || durable_legacy.indexes.iter().any(|(logical, target)| {
+                conflicting_alias((logical, target))
+                    && !(logical == name && retired == Some(target.as_str()))
+            })
             || (aliased && live_aliases.indexes.get(name) != Some(&physical))
             || (aliased && !authoritative && durable_legacy.indexes.get(name) != Some(&physical))
+            || (aliased && !authoritative && completed.as_deref() != Some(physical.as_str()))
         {
             return Err(unavailable());
         }
         drop(live_aliases);
         drop(bindings);
 
-        let build_path = self.paged_btree_build_path(name);
-        let completed_build = if build_path.try_exists()? {
-            let bytes =
-                read_paged_btree_state_file(&build_path, MAX_PAGED_BTREE_BUILD_STATE_BYTES)?;
-            let build: PagedBTreeBuildState = serde_json::from_slice(&bytes)?;
-            build.validate()?;
-            if !aliased
-                || build.format_version != PAGED_BTREE_BUILD_FORMAT_VERSION
-                || build.phase != PagedBTreeBuildPhase::Complete
-                || build.definition != *definition
-                || build.physical_name != physical
-                || build.expected_entries != build.verified_entries
-                || build.expected_entries != build.physical_entries
-            {
-                return Err(unavailable());
-            }
-            Some(build_path)
-        } else {
-            None
-        };
-        if aliased && !authoritative && completed_build.is_none() {
-            return Err(unavailable());
-        }
-        for candidate in std::iter::once(name.as_str()).chain(aliased.then_some(physical.as_str()))
+        for candidate in std::iter::once(name.as_str())
+            .chain(aliased.then_some(physical.as_str()))
+            .chain(retired)
         {
             if self.paged_btree_reindex_path(candidate).try_exists()?
                 || (candidate != name.as_str()
@@ -375,10 +382,27 @@ impl BicDb {
                 return Err(unavailable());
             }
         }
+        if let Some(retired) = retired {
+            self.require_unreserved_paged_index_name(retired)?;
+            let snapshot = paged.latest_snapshot();
+            // The old completed receipt names the same definition. Only an
+            // authoritative successor can make it obsolete. The REINDEX
+            // journal and other dependents were excluded above, and all
+            // retired bytes must be absent in the latest committed view.
+            if !authoritative
+                || paged.resolve_index_name(retired) != retired
+                || paged.fts_segments_root().join(retired).try_exists()?
+                || paged.has_physical_index_entry_format(&snapshot, retired)?
+                || paged.has_visible_physical_index_keys(&snapshot, retired, cancellation)?
+            {
+                return Err(unavailable());
+            }
+        }
         Ok(OrdinaryDropGeneration {
             physical,
             promote_binding: aliased && !authoritative,
-            completed_build,
+            legacy_alias: legacy_alias.cloned(),
+            completed_build: completed.is_some().then_some(build_path),
         })
     }
 
@@ -401,17 +425,23 @@ impl BicDb {
                 return Err(error);
             }
         }
+        if let Some(legacy) = &generation.legacy_alias {
+            // When REINDEX left a stale alias, keep its checkpoint proof
+            // until that obsolete mapping is durably gone.
+            self.scrub_managed_index_legacy_alias(
+                name,
+                legacy,
+                "ordinary_concurrent_index_drop.legacy_alias",
+            )?;
+        }
         if let Some(path) = &generation.completed_build {
             // This is the matching completed receipt only. Its page keys
-            // still belong to the authoritative live generation.
+            // either belong to the authoritative live generation or have
+            // already been retired by its verified REINDEX successor.
             fs::remove_file(path)?;
             storage::sync_parent_directory(path)?;
         }
-        self.scrub_managed_index_legacy_alias(
-            name,
-            &generation.physical,
-            "ordinary_concurrent_index_drop.legacy_alias",
-        )
+        Ok(())
     }
 
     /// Publish invalidation, transferring writer and replay maintenance
@@ -1158,6 +1188,20 @@ pub(super) mod tests {
     fn ordinary_online_drop_child() {
         let root = std::env::var_os("BICDB_TEST_PRIVATE_DROP_ROOT").unwrap();
         let mut db = BicDb::open_with_config(Path::new(&root), config()).unwrap();
+        let (definition, identity, digest) = ordinary_drop_test_target(&db);
+        eprintln!("entering ordinary online drop");
+        let _ = db.adopt_paged_ordinary_sql_index_for_concurrent_drop(
+            &definition,
+            identity,
+            digest,
+            &CancellationToken::uncancelable(),
+        );
+        panic!("missed ordinary online drop crash cut");
+    }
+
+    fn ordinary_drop_test_target(
+        db: &BicDb,
+    ) -> (IndexDefinition, PagedConcurrentSqlIndexIdentity, [u8; 32]) {
         let definition = definition("ordinary");
         let identity = PagedConcurrentSqlIndexIdentity {
             schema_name: "public".into(),
@@ -1169,14 +1213,173 @@ pub(super) mod tests {
             .committed_ordinary_drop_catalog_index(&definition, &identity)
             .unwrap()
             .unwrap();
-        eprintln!("entering ordinary online drop");
-        let _ = db.adopt_paged_ordinary_sql_index_for_concurrent_drop(
-            &definition,
-            identity,
-            digest,
-            &CancellationToken::uncancelable(),
+        (definition, identity, digest)
+    }
+
+    #[test]
+    fn ordinary_online_drop_after_reindex_proves_and_scrubs_only_the_old_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "db::paged_concurrent_index::drop::tests::ordinary_reindex_seed_child",
+                "--nocapture",
+            ])
+            .current_dir(root.path())
+            .env("BICDB_TEST_PRIVATE_DROP_ROOT", root.path())
+            .env("BICDB_PAGED_V3_ENTRIES", "0")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
         );
-        panic!("missed ordinary online drop crash cut");
+
+        let mut db = BicDb::open_with_config(root.path(), config()).unwrap();
+        let (definition, identity, digest) = ordinary_drop_test_target(&db);
+        let token = CancellationToken::uncancelable();
+        let retired = db
+            .load_paged_btree_build("ordinary", db.paged_btree_build_limits())
+            .unwrap()
+            .physical_name;
+        let replacement = db.btree_bindings.lock()["ordinary"].clone();
+        assert_ne!(retired, replacement);
+        let legacy_path = root.path().join(DEFAULT_FTS_GENERATION_CATALOG);
+        let legacy = load_fts_generation_catalog(&legacy_path).unwrap();
+        assert_eq!(legacy.indexes.get("ordinary"), Some(&retired));
+        assert!(!db.paged_btree_reindex_path("ordinary").exists());
+        let mut conflicting = legacy.clone();
+        conflicting.indexes.insert("other".into(), retired.clone());
+        storage::write_atomic(
+            &legacy_path,
+            &serde_json::to_vec(&conflicting).unwrap(),
+            true,
+        )
+        .unwrap();
+        assert!(db
+            .adopt_paged_ordinary_sql_index_for_concurrent_drop(
+                &definition,
+                identity.clone(),
+                digest,
+                &token,
+            )
+            .is_err());
+        storage::write_atomic(&legacy_path, &serde_json::to_vec(&legacy).unwrap(), true).unwrap();
+        db.in_paged_transaction(|paged, xid| {
+            paged.set_index_entry_format(xid, &retired, "items", IndexEntryFormat::V2)
+        })
+        .unwrap();
+        assert!(db
+            .adopt_paged_ordinary_sql_index_for_concurrent_drop(
+                &definition,
+                identity.clone(),
+                digest,
+                &token,
+            )
+            .is_err());
+        let stale_key = encode_index_key(&[IndexValue::from(9)]);
+        db.in_paged_transaction(|paged, xid| {
+            assert!(paged.delete_raw(xid, &crate::paged_collection::entry_format_key(&retired))?);
+            // A visible key in another index-key family is still a conflict.
+            paged.put_index_entry_v2(xid, &retired, &stale_key, 1, "stale", b"")
+        })
+        .unwrap();
+        assert!(db
+            .adopt_paged_ordinary_sql_index_for_concurrent_drop(
+                &definition,
+                identity.clone(),
+                digest,
+                &token,
+            )
+            .is_err());
+        db.in_paged_transaction(|paged, xid| {
+            assert!(paged.delete_index_entry_v2(xid, &retired, &stale_key, 1, "stale")?);
+            Ok(())
+        })
+        .unwrap();
+        assert!(db.paged_btree_build_path("ordinary").exists());
+        drop(db);
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "db::paged_concurrent_index::drop::tests::ordinary_online_drop_child",
+                "--nocapture",
+            ])
+            .current_dir(root.path())
+            .env("BICDB_TEST_PRIVATE_DROP_ROOT", root.path())
+            .env(
+                "BICDB_TEST_CRASH_AT",
+                "ordinary_concurrent_index_drop.legacy_alias.after_dir_sync",
+            )
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("entering ordinary online drop"), "{stderr}");
+        assert!(
+            !stderr.contains("missed ordinary online drop crash cut"),
+            "{stderr}"
+        );
+        assert!(!output.status.success(), "{stderr}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{stderr}");
+        }
+
+        let mut db = BicDb::open_with_config(root.path(), config()).unwrap();
+        assert!(db.paged_btree_build_path("ordinary").exists());
+        assert!(!load_fts_generation_catalog(&legacy_path)
+            .unwrap()
+            .indexes
+            .contains_key("ordinary"));
+        assert_eq!(
+            db.lookup_index("ordinary", &[IndexValue::from(2)]).unwrap(),
+            vec!["updated"],
+        );
+        let (owner, ticket) = db
+            .adopt_paged_ordinary_sql_index_for_concurrent_drop(
+                &definition,
+                identity,
+                digest,
+                &token,
+            )
+            .unwrap();
+        assert_eq!(owner.physical_index, replacement);
+        assert!(!db.paged_btree_build_path("ordinary").exists());
+        db.insert("items", row("updated", 3)).unwrap();
+        assert!(private_entry(&db, &owner, "updated", 3));
+        assert!(db
+            .try_mark_paged_concurrent_sql_index_drop_dead(&ticket, &token)
+            .unwrap());
+        while !db
+            .reclaim_paged_ordinary_sql_index_drop_step(&owner, &token)
+            .unwrap()
+        {}
+        save_ordinary_catalog(&mut db, Vec::new());
+        db.finish_paged_ordinary_sql_index_drop(&owner, &token)
+            .unwrap();
+        assert!(db.paged_concurrent_sql_index_oids().unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "subprocess V2 fixture"]
+    fn ordinary_reindex_seed_child() {
+        let root = std::env::var_os("BICDB_TEST_PRIVATE_DROP_ROOT").unwrap();
+        let ((mut db, _, _, _), original) = ordinary_online_fixture(Path::new(&root));
+        let report = db.rebuild_paged_btree_index("ordinary", None).unwrap();
+        assert!(report.verification.valid);
+        let paged = db.paged_records.as_ref().unwrap();
+        let replacement = paged.resolve_index_name("ordinary");
+        assert_ne!(replacement, original);
+        assert_eq!(
+            paged.entry_format_cached(&replacement).unwrap(),
+            IndexEntryFormat::V2
+        );
     }
 
     #[test]

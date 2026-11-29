@@ -76,6 +76,7 @@ pub use partition_admission::{
     PartitionUpgradeInspection, PartitionUpgradePlan,
 };
 mod explain_statement;
+pub use explain_statement::describe_postgres_explain;
 pub(crate) mod exported_snapshots;
 mod partition_triggers;
 pub(crate) mod planner_gucs;

@@ -30,6 +30,8 @@ mod concurrent_index;
 pub mod connectors;
 mod distribution_controller;
 mod embedded_ha;
+mod postgres_fdw_route;
+pub mod postgres_fdw_transport;
 pub use distribution_controller::BalancedDistributionHostService;
 mod high_availability;
 pub use embedded_ha::{EmbeddedHaDatabase, HaWriterLease};
@@ -995,6 +997,7 @@ pub struct PgWireServer {
     auth_path: PathBuf,
     config: PgWireConfig,
     db: Arc<RwLock<BicDb>>,
+    postgres_fdw: OnceLock<Arc<postgres_fdw_transport::PgForeignRead>>,
     /// Optional distributed point router shared by all sessions on this
     /// gateway. Generic transport execution lives in `ClusterPointGateway`;
     /// pgwire sessions use these hooks to route and destination-fence work.
@@ -3967,7 +3970,7 @@ fn execute_server_query(
             )?;
         } else {
             let result =
-                execute_server_sql_with_options_normalized(server, state, sql, &normalized, true)?;
+                execute_server_sql_normalized(server, state, sql, &normalized, true, true)?;
             write_session_parameter_status(stream, state)?;
             let source_sql = normalized.starts_with("select ").then_some(sql);
             write_query_result(
@@ -5934,6 +5937,24 @@ fn execute_server_sql_with_options_normalized(
     normalized: &str,
     enforce_max_result_rows: bool,
 ) -> Result<SqlResult> {
+    execute_server_sql_normalized(
+        server,
+        state,
+        sql,
+        normalized,
+        enforce_max_result_rows,
+        false,
+    )
+}
+
+fn execute_server_sql_normalized(
+    server: &Arc<PgWireServer>,
+    state: &mut ConnectionState,
+    sql: &str,
+    normalized: &str,
+    enforce_max_result_rows: bool,
+    standalone_simple_query: bool,
+) -> Result<SqlResult> {
     let _prepared_catalog = PreparedStatementCatalogScope::enter(&state.prepared_catalog);
     if [
         "create role ",
@@ -6285,6 +6306,15 @@ fn execute_server_sql_with_options_normalized(
         } else if let Some(result) =
             concurrent_index::try_execute(server, state, sql, &cancellation)?
         {
+            Ok(result)
+        } else if let Some(result) = postgres_fdw_route::try_execute(
+            server,
+            state,
+            sql,
+            normalized,
+            standalone_simple_query,
+            &cancellation,
+        )? {
             Ok(result)
         } else if state.in_transaction {
             if let Some(result) = execute_server_virtual_query_cancellable(

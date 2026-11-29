@@ -235,6 +235,8 @@ mod fetch_ties;
 mod foreign_data;
 mod grouping_sets;
 mod join_budget;
+#[doc(hidden)]
+pub mod postgres_fdw;
 mod rows_from;
 mod statement_context;
 mod window_exclusion;

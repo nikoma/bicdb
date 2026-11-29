@@ -1314,6 +1314,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-postgres",
+ "tokio-postgres-rustls",
  "uuid",
  "x509-parser",
 ]

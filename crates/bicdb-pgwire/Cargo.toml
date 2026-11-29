@@ -19,6 +19,7 @@ default = ["bicdb-sql/default"]
 
 [dependencies]
 futures-core = "0.3"
+futures-util = "0.3"
 lapin = { version = "4.12", default-features = false, features = ["tokio", "rustls--ring", "rustls-webpki-roots-certs"] }
 redis.workspace = true
 axum.workspace = true
@@ -43,18 +44,18 @@ sqlparser.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-postgres = "0.7.18"
+tokio-postgres-rustls = "0.14"
 uuid.workspace = true
 
 x509-parser.workspace = true
 
 [dev-dependencies]
 bicdb-page = { path = "../bicdb-page", version = "=1.0.637" }
-futures-util = "0.3"
 openssl = "0.10"
 postgres-openssl = "0.5.3"
 serde_json.workspace = true
 sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio", "postgres"] }
 tempfile.workspace = true
 tokio.workspace = true
-tokio-postgres = "0.7.18"
 uuid.workspace = true

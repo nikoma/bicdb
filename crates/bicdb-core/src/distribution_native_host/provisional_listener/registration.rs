@@ -64,7 +64,7 @@ const MAX_QUEUE_BYTES: usize = 1024 * 1024;
 pub(crate) struct NativeMetadataRegistrationController {
     backend: Arc<NativeMetadataControlBackend>,
     config: DistributionConfig,
-    store_open_id: Uuid,
+    store_slot: crate::distribution_data::RangeWriteServiceSlotGuard,
     actual_open: crate::distribution_data::ClusterServiceOpenGuard,
     queue: Mutex<BTreeMap<ClusterNodeId, Arc<NativeMetadataRegistrationIngress>>>,
     driving: AtomicBool,
@@ -85,17 +85,18 @@ impl NativeMetadataRegistrationController {
         parent: &CancellationToken,
     ) -> Result<Self> {
         config.validate()?;
-        let (actual_open, store_open_id) = {
+        let (actual_open, store_slot) = {
             let service = backend
                 .service
                 .try_lock()
                 .ok_or_else(|| invalid("native control service busy before construction"))?;
             (
                 service.listener_open_guard(),
-                service.native_initial_listener_store_open_id(),
+                service.native_replica_listener_store_open_guard(),
             )
         };
         let store = backend.lock_metadata(parent)?;
+        store_slot.require_live()?;
         store.require_listener_database(&actual_open)?;
         let topology = store.committed_topology();
         let member = topology
@@ -120,7 +121,7 @@ impl NativeMetadataRegistrationController {
         Ok(Self {
             backend,
             config,
-            store_open_id,
+            store_slot,
             actual_open,
             queue: Mutex::new(BTreeMap::new()),
             driving: AtomicBool::new(false),
@@ -134,7 +135,8 @@ impl NativeMetadataRegistrationController {
         actual: &Arc<Mutex<ClusterDataNodeService>>,
         store_open_id: Uuid,
     ) -> Result<()> {
-        if !Arc::ptr_eq(actual, &self.backend.service) || store_open_id != self.store_open_id {
+        self.store_slot.require_live()?;
+        if !Arc::ptr_eq(actual, &self.backend.service) || store_open_id != self.store_slot.id() {
             return Err(invalid(
                 "native controller belongs to another actual service/store open",
             ));
@@ -143,14 +145,12 @@ impl NativeMetadataRegistrationController {
     }
     pub(crate) fn bootstrap(&self, parent: &CancellationToken) -> Result<ClusterBootstrapSnapshot> {
         parent.check()?;
-        let actual = self
-            .backend
-            .service
-            .try_lock()
-            .ok_or_else(|| invalid("native bootstrap service busy"))?
-            .listener_open_guard();
+        // CONFIG is a read of committed metadata. Use the actual binding
+        // captured with this controller so DATA work cannot delay discovery.
+        self.store_slot.require_live()?;
+        self.actual_open.require_live()?;
         let store = self.backend.lock_metadata(parent)?;
-        store.require_listener_database(&actual)?;
+        store.require_listener_database(&self.actual_open)?;
         let status = store.status();
         let snapshot = ClusterBootstrapSnapshot {
             topology: store.committed_topology().clone(),
@@ -162,6 +162,8 @@ impl NativeMetadataRegistrationController {
             },
         };
         snapshot.validate()?;
+        self.store_slot.require_live()?;
+        store.require_listener_database(&self.actual_open)?;
         parent.check()?;
         Ok(snapshot)
     }
@@ -186,7 +188,7 @@ impl NativeMetadataRegistrationController {
         parent: &CancellationToken,
     ) -> Result<ClusterBootstrapSnapshot> {
         parent.check()?;
-        admission.require_routing_service(&self.backend.service, self.store_open_id)?;
+        admission.require_routing_service(&self.backend.service, self.store_slot.id())?;
         self.actual_open.require_live()?;
         let store = self.backend.lock_metadata(parent)?;
         store.require_listener_database(&self.actual_open)?;
@@ -205,7 +207,7 @@ impl NativeMetadataRegistrationController {
         // alive across the read. Same metadata lock, no service/DB reborrow.
         store.require_listener_database(&self.actual_open)?;
         self.actual_open.require_live()?;
-        admission.require_routing_service(&self.backend.service, self.store_open_id)?;
+        admission.require_routing_service(&self.backend.service, self.store_slot.id())?;
         parent.check()?;
         Ok(snapshot)
     }

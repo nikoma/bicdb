@@ -1506,6 +1506,7 @@ pub(crate) fn rewrite_insert_element_targets(sql: &str) -> Option<String> {
 pub(crate) enum InsertTargetPart {
     Field(String),
     Index(sqlparser::ast::Expr),
+    Slice,
 }
 
 fn invalid_insert_target() -> crate::SqlError {
@@ -1563,6 +1564,7 @@ pub(crate) fn parse_insert_target(
             "[" => {
                 let start = tokens[order[i]].end;
                 let mut depth = 1;
+                let mut slice = false;
                 i += 1;
                 let end = loop {
                     let token = &tokens[*order.get(i).ok_or_else(invalid)?];
@@ -1578,9 +1580,7 @@ pub(crate) fn parse_insert_target(
                                 .and_then(|at| target.as_bytes().get(at))
                                 != Some(&b':') =>
                         {
-                            return Err(crate::SqlError::Unsupported(
-                                "INSERT array slice targets are unsupported".into(),
-                            ))
+                            slice = true;
                         }
                         _ => {}
                     }
@@ -1588,9 +1588,11 @@ pub(crate) fn parse_insert_target(
                         break token.start;
                     }
                 };
-                parts.push(InsertTargetPart::Index(crate::parse_routine_expr(
-                    target[start..end].trim(),
-                )?));
+                parts.push(if slice {
+                    InsertTargetPart::Slice
+                } else {
+                    InsertTargetPart::Index(crate::parse_routine_expr(target[start..end].trim())?)
+                });
             }
             _ => return Err(invalid()),
         }

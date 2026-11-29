@@ -20,4 +20,3 @@ frappe.tests.test_db.TestPostgresSchemaQueryIndependence.test_table_count_cache_
 # Fail the same way on PostgreSQL 17 with the same bench and test command
 # ("DocType Test WebViewDocType not found"): not a database difference.
 frappe.tests.test_document.TestDocumentWebView.test_base_class_set_correctly_on_has_web_view_change
-frappe.tests.test_document.TestDocumentWebView.test_web_view_link_authentication

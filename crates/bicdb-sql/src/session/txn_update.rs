@@ -3010,13 +3010,16 @@ impl<'db> SqlSession<'db> {
                 // COPY FREEZE needs to know what this transaction truncated.
                 self.fresh_relations.push(target.name.clone());
             }
-            let records =
-                self.scan_session_records_for_action(&target.name, PolicyAction::Delete)?;
-            for (idx, record) in records.into_iter().enumerate() {
-                if idx % 1024 == 0 {
-                    self.cancellation.check()?;
-                }
-                self.delete_session_record(&target.name, &record.id)?;
+            let ids: Vec<_> = self
+                .scan_session_records_for_action(&target.name, PolicyAction::Delete)?
+                .into_iter()
+                .map(|record| record.id)
+                .collect();
+            // Keep cancellation responsive and amortize delete preparation
+            // across the same bounded set of rows.
+            for batch in ids.chunks(1024) {
+                self.cancellation.check()?;
+                self.delete_session_records(&target.name, batch)?;
             }
             if matches!(truncate.identity, Some(TruncateIdentityOption::Restart)) {
                 restart_owned_sequences(self.db_mut()?, &target.schema)?;

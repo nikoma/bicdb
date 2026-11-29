@@ -768,6 +768,7 @@ pub(crate) fn cast_value_to_pg_type(value: SqlValue, pg_type: &str) -> Result<Sq
                     );
                 }
                 SqlValue::JsonText(value) => {
+                    require_jsonb_unicode_escapes(value.raw())?;
                     if value.has_invalid_unicode_escape() {
                         return Err(SqlError::invalid_text_representation(
                             "jsonb",
@@ -778,16 +779,19 @@ pub(crate) fn cast_value_to_pg_type(value: SqlValue, pg_type: &str) -> Result<Sq
                 }
                 SqlValue::Json(value) => SqlValue::into_json_value(value),
                 SqlValue::Geometry(value) => value.to_geojson_value(),
-                SqlValue::String(value) => serde_json::from_str(&value).map_err(|_| {
-                    super::json_input_errors::json_input_error_or(
-                        &value,
-                        true,
-                        SqlError::invalid_text_representation(
-                            "jsonb",
-                            format!("invalid input syntax for type jsonb: \"{value}\""),
-                        ),
-                    )
-                })?,
+                SqlValue::String(value) => {
+                    require_jsonb_unicode_escapes(&value)?;
+                    serde_json::from_str(&value).map_err(|_| {
+                        super::json_input_errors::json_input_error_or(
+                            &value,
+                            true,
+                            SqlError::invalid_text_representation(
+                                "jsonb",
+                                format!("invalid input syntax for type jsonb: \"{value}\""),
+                            ),
+                        )
+                    })?
+                }
                 other => sql_value_to_json(other),
             };
             validate_jsonb_numeric_range(&value)?;
@@ -2461,6 +2465,18 @@ pub(crate) const JSONB_NUMERIC_MAX_FRACTIONAL_DIGITS: i64 = 16_383;
 // PostgreSQL's numeric parser rejects exponents outside PG_INT32_MAX / 2
 // before inspecting whether the mantissa is zero.
 pub(crate) const JSONB_NUMERIC_MAX_EXPONENT: i64 = 1_073_741_823;
+
+fn require_jsonb_unicode_escapes(input: &str) -> Result<()> {
+    // JSON text can preserve an escaped zero. JSONB decodes it into text,
+    // which PostgreSQL cannot represent. The lexer distinguishes a real
+    // escape from a literal backslash and preserves the input diagnostics.
+    if input.contains(r"\u0000") {
+        if let Some(error) = super::json_input_errors::pg_json_input_error(input, true) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_jsonb_numeric_range(value: &JsonValue) -> Result<()> {
     match value {

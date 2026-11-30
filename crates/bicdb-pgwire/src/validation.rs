@@ -34,6 +34,25 @@ fn startup_custom_settings_preserve_values_and_libpq_backslash_escapes() {
 }
 
 #[test]
+fn startup_timezone_canonicalizes_the_setting_and_its_reset_value() {
+    let params = HashMap::from([("TimeZone".into(), "america/new_york".into())]);
+    let settings = startup_session_gucs(&params).unwrap();
+    assert_eq!(
+        settings.get("timezone").map(String::as_str),
+        Some("America/New_York")
+    );
+    assert_eq!(
+        settings
+            .get(&format!(
+                "{}timezone",
+                bicdb_sql::datestyle_output::STARTUP_DEFAULT_PREFIX
+            ))
+            .map(String::as_str),
+        Some("America/New_York")
+    );
+}
+
+#[test]
 fn startup_custom_settings_never_import_native_or_carrier_authority() {
     let params = HashMap::from([
         ("options".into(),

@@ -4318,6 +4318,8 @@ impl<'db> SqlSession<'db> {
         {
             return Ok(SqlValue::String(value));
         }
+        let returns_canonical_timezone =
+            setting == "timezone" && !oracle::is_oracle_database(self.db_ref())?;
         let targets = GucAssignmentTargets::setting(&setting);
         self.apply_scoped_guc_change(local, targets, |session| {
             session.apply_setting_value(setting.clone(), SqlValue::String(value.clone()))
@@ -4326,6 +4328,7 @@ impl<'db> SqlSession<'db> {
         if crate::session::planner_gucs::is_planner_guc(&setting)
             || crate::timeout_guc::is_timeout(&setting)
             || matches!(setting.as_str(), "application_name" | "xmloption")
+            || returns_canonical_timezone
         {
             if let Some(normalized) = self.session_gucs.get(&setting) {
                 return Ok(SqlValue::String(normalized.clone()));

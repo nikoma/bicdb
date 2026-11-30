@@ -95,20 +95,21 @@ pub(super) fn discover(
                 continue;
             }
         };
-        let probe_business = Uuid::now_v7();
-        let probe_budget = parent.child_with_deadline(Instant::now() + Duration::from_secs(1));
-        let probe = match transport.acquire_host_metadata_observation(
-            &leader,
-            probe_business,
-            Duration::from_secs(5),
-            &probe_budget,
-        ) {
-            Ok(observed) => observed,
-            Err(error) => {
-                last = error.to_string();
-                continue;
-            }
-        };
+        let (probe, probe_business) =
+            match acquire_discovery_probe(&leader, parent, |business, budget| {
+                transport.acquire_host_metadata_observation(
+                    &leader,
+                    business,
+                    Duration::from_secs(5),
+                    budget,
+                )
+            }) {
+                Ok(probe) => probe,
+                Err(error) => {
+                    last = error.to_string();
+                    continue;
+                }
+            };
         probe.require_live_request(probe_business)?;
         parent.check()?;
         // Re-attest with a distinct actual MQ under the SAME original parent,
@@ -132,6 +133,39 @@ pub(super) fn discover(
     Err(invalid(&format!(
         "fresh learner current metadata unavailable: {last}"
     )))
+}
+
+fn acquire_discovery_probe(
+    leader: &ClusterNodeId,
+    parent: &CancellationToken,
+    mut acquire: impl FnMut(Uuid, &CancellationToken) -> Result<HostMetadataReadObservation>,
+) -> Result<(HostMetadataReadObservation, Uuid)> {
+    let budget = parent.child_with_deadline(Instant::now() + Duration::from_secs(1));
+    let deadline = budget.deadline().expect("bounded metadata discovery probe");
+    let caller_not_member = format!(
+        "cluster node {leader} rejected RPC cluster_data_operation_failed: \
+         cluster error: cluster data caller is not a member"
+    );
+    loop {
+        budget.check()?;
+        let business = Uuid::now_v7();
+        match acquire(business, &budget) {
+            Ok(probe) => return Ok((probe, business)),
+            Err(BicDbError::Cluster(message)) if message == caller_not_member => {
+                // Bootstrap reads committed metadata directly. Registered RPC
+                // ingress can still hold the preceding routing topology.
+                // Keep retrying the same authenticated destination and caller
+                // under this probe's original deadline, with a fresh challenge.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let pause = Duration::from_millis(40);
+                if remaining <= pause {
+                    return Err(BicDbError::Cluster(message));
+                }
+                std::thread::sleep(pause);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 pub(super) fn require_requester(
@@ -232,4 +266,33 @@ pub(super) fn schema(
     Err(invalid(&format!(
         "fresh learner current schema unavailable: {last}"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn learner_discovery_retries_only_same_leader_membership_refusal() -> Result<()> {
+        let leader = ClusterNodeId::new("n1")?;
+        let parent = CancellationToken::default()
+            .child_with_deadline(Instant::now() + Duration::from_millis(750));
+        let mut attempts = Vec::new();
+        let result = acquire_discovery_probe(&leader, &parent, |business, budget| {
+            attempts.push((business, budget.deadline()));
+            let member = if attempts.len() == 1 { "n1" } else { "n2" };
+            Err(BicDbError::Cluster(format!(
+                "cluster node {member} rejected RPC cluster_data_operation_failed: \
+                 cluster error: cluster data caller is not a member"
+            )))
+        });
+        assert!(
+            matches!(result, Err(BicDbError::Cluster(message)) if message.starts_with("cluster node n2 "))
+        );
+        assert_eq!(attempts.len(), 2);
+        assert_ne!(attempts[0].0, attempts[1].0);
+        assert_eq!(attempts[0].1, parent.deadline());
+        assert_eq!(attempts[1].1, parent.deadline());
+        Ok(())
+    }
 }

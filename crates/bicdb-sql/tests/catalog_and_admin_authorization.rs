@@ -113,7 +113,7 @@ fn pg_stats_follow_renamed_backing_without_crossing_drop_recreate() {
             let mut sql = SqlSession::new(&mut db);
             sql.execute("CREATE TABLE analyzed_source (note TEXT)")
                 .unwrap();
-            sql.execute("INSERT INTO analyzed_source VALUES ('old_sample')")
+            sql.execute("INSERT INTO analyzed_source VALUES ('old_sample'), ('old_sample')")
                 .unwrap();
             sql.execute("ANALYZE analyzed_source").unwrap();
             sql.execute("ALTER TABLE analyzed_source RENAME TO analyzed_target")
@@ -129,7 +129,7 @@ fn pg_stats_follow_renamed_backing_without_crossing_drop_recreate() {
             sql.execute("DROP TABLE analyzed_target").unwrap();
             sql.execute("CREATE TABLE analyzed_target (note TEXT)")
                 .unwrap();
-            sql.execute("INSERT INTO analyzed_target VALUES ('new_sample')")
+            sql.execute("INSERT INTO analyzed_target VALUES ('new_sample'), ('new_sample')")
                 .unwrap();
             assert!(sql.execute(STATS).unwrap().rows.is_empty());
         }

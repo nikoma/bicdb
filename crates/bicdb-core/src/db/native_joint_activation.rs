@@ -169,9 +169,9 @@ impl BicDb {
         store: &RangeWriteStore,
         receipt: &NativeJointCatalogueActivationReceipt,
         frozen: &FrozenRangeMutationPermit,
-        certain_recovery_only: bool,
+        reuse_protected_closed_lineage: bool,
     ) -> Result<NativeJointActivatedOpenGuard> {
-        receipt.with_current_open_install(self, store, certain_recovery_only, || {
+        receipt.with_current_open_install(self, store, reuse_protected_closed_lineage, || {
             let gate = self.range_mutation_gate();
             let generation = gate.bind_serving_generation(receipt.range().id, frozen)?;
             Ok(NativeJointActivatedOpenGuard {

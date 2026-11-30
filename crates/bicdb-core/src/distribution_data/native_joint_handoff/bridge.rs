@@ -957,6 +957,13 @@ impl ClusterDataNodeService {
                 parent,
             )?;
         traced("recovery check and activation write");
+        // The certain protected remote write completed its own post-write
+        // proofs under this service and database guard. The installer still
+        // reacquires the native journal and can reuse that fresh scope's
+        // lineage for its terminal CLOSED writer proof.
+        let reuse_protected_closed_lineage = skip_refsync
+            && admission.has_protected_remote_open_window()
+            && admission.passed_commit_point();
         let installed = self
             .range_writes
             .current_mut()
@@ -964,7 +971,7 @@ impl ClusterDataNodeService {
                 &database,
                 &receipt,
                 actual.lease.try_frozen()?,
-                false,
+                reuse_protected_closed_lineage,
             );
         traced(if installed.is_ok() {
             "activated open installed"

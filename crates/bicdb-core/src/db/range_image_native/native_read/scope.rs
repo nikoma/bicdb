@@ -193,13 +193,13 @@ impl<'a> NativeServingObservationScope<'a> {
                 return Err(invalid("legacy observation has no enforced serving scope"))
             }
         }
-        catalogue.require_current(
-            self.store,
-            self.request,
-            self.point.range_index,
-            self.database.data_path(),
-            self.native,
-        )?;
+        // Enter already read the actual catalogue under this service scope.
+        // Compare every field of the retained catalogue to that observation.
+        // The uninterrupted journal and read stamp still bind this scope,
+        // and require_exit rereads the actual catalogue after the action.
+        if catalogue != &self.catalogue {
+            return Err(invalid("native read catalogue changed"));
+        }
         self.parent.check()
     }
     pub(crate) fn require_ancestor(&self, peer: &NativeRangeReadFacts) -> Result<()> {

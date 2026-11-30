@@ -81,15 +81,22 @@ fn cured_by_repetition(text: &str) -> bool {
     .any(|word| text.contains(word))
 }
 
-/// The transport wraps remote errors in Cluster. Match the exact OLD closure
-/// latch refusal from this member, leaving authentication and scope failures
+/// The transport wraps remote errors in Cluster. Match either exact OLD
+/// observation latch refusal from this member, leaving authentication and scope failures
 /// to the existing missing-member handling.
 fn old_closure_observation_busy(member: &ClusterNodeId, error: &BicDbError) -> bool {
+    let BicDbError::Cluster(message) = error else {
+        return false;
+    };
+    let prefix = format!(
+        "cluster node {member} rejected RPC cluster_data_operation_failed: \
+         cluster error: native joint data handoff: "
+    );
     matches!(
-        error,
-        BicDbError::Cluster(message) if message == &format!(
-            "cluster node {member} rejected RPC cluster_data_operation_failed: \
-             cluster error: native joint data handoff: old closure service busy during revalidation"
+        message.strip_prefix(&prefix),
+        Some(
+            "old closure service busy during revalidation"
+                | "remote OLD decision observation service busy"
         )
     )
 }
@@ -473,19 +480,30 @@ mod tests {
     #[test]
     fn busy_observation_retry_matches_only_the_exact_member_refusal() {
         let member = ClusterNodeId::new("n1").unwrap();
-        let busy_message = "cluster node n1 rejected RPC cluster_data_operation_failed: cluster error: native joint data handoff: old closure service busy during revalidation";
-        assert!(old_closure_observation_busy(
-            &member,
-            &BicDbError::Cluster(busy_message.into())
-        ));
-        assert!(!old_closure_observation_busy(
-            &ClusterNodeId::new("n2").unwrap(),
-            &BicDbError::Cluster(busy_message.into())
-        ));
-        assert!(!old_closure_observation_busy(
-            &member,
-            &BicDbError::Authorization(busy_message.into())
-        ));
+        for refusal in [
+            "old closure service busy during revalidation",
+            "remote OLD decision observation service busy",
+        ] {
+            let busy_message = format!(
+                "cluster node n1 rejected RPC cluster_data_operation_failed: cluster error: native joint data handoff: {refusal}"
+            );
+            assert!(old_closure_observation_busy(
+                &member,
+                &BicDbError::Cluster(busy_message.clone())
+            ));
+            assert!(!old_closure_observation_busy(
+                &ClusterNodeId::new("n2").unwrap(),
+                &BicDbError::Cluster(busy_message.clone())
+            ));
+            assert!(!old_closure_observation_busy(
+                &member,
+                &BicDbError::Cluster(format!("{busy_message}: different scope"))
+            ));
+            assert!(!old_closure_observation_busy(
+                &member,
+                &BicDbError::Authorization(busy_message)
+            ));
+        }
         assert!(!old_closure_observation_busy(
             &member,
             &BicDbError::Cluster(

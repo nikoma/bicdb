@@ -20,12 +20,16 @@ pub(crate) struct StatsObject {
     pub(crate) schema: String,
     /// Physical relation name.
     pub(crate) table: String,
-    /// A durably reserved row-type identity protects new column-only objects
-    /// from following a different relation that reuses the same spelling.
+    /// A durably reserved row-type identity prevents an object from following
+    /// a different relation that reuses the same spelling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     relation_row_type_oid: Option<i64>,
     pub(crate) columns: Vec<String>,
     pub(crate) expressions: Vec<String>,
+    /// Exact column references in expressions which were bound in the known
+    /// single-table scope. None denotes historical or unclassified provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expression_columns: Option<BTreeSet<String>>,
     /// 'd' ndistinct, 'f' dependencies, 'm' mcv, 'e' expressions.
     pub(crate) kinds: Vec<char>,
     pub(crate) owner: String,
@@ -63,6 +67,9 @@ pub(crate) fn list_stats(db: &BicDb) -> Result<Vec<StatsObject>> {
         }
     }
     objects.retain_mut(|object| {
+        if object.expression_columns.is_some() && object.relation_row_type_oid.is_none() {
+            return false;
+        }
         if let Some(oid) = object.relation_row_type_oid {
             let Some(Some(name)) = relations.get(&oid) else {
                 return false;
@@ -87,17 +94,79 @@ pub(crate) fn directly_dependent_statistics(
 ) -> Result<Vec<Record>> {
     list_stats(db)?
         .into_iter()
-        .filter(|object| {
-            object.table == table && object.columns.iter().any(|target| target == column)
-        })
-        .map(|object| {
-            db.get(STATS_COLLECTION, &key(&object.schema, &object.name))?
-                .map(|record| (*record).clone())
-                .ok_or_else(|| {
-                    SqlError::InvalidSql("dependent statistics record disappeared".into())
-                })
-        })
+        .filter(|object| object.table == table && object.depends_on_column(column))
+        .map(|object| object.raw_record(db))
         .collect()
+}
+
+impl StatsObject {
+    fn depends_on_column(&self, column: &str) -> bool {
+        self.columns.iter().any(|target| target == column)
+            || self
+                .expression_columns
+                .as_ref()
+                .is_some_and(|targets| targets.contains(column))
+    }
+
+    fn raw_record(&self, db: &BicDb) -> Result<Record> {
+        db.get(STATS_COLLECTION, &key(&self.schema, &self.name))?
+            .map(|record| (*record).clone())
+            .ok_or_else(|| SqlError::InvalidSql("dependent statistics record disappeared".into()))
+    }
+}
+
+/// The schema change and these catalog replacements must be published
+/// together. Keep the raw prior records for rollback.
+pub(crate) fn rename_expression_statistics_column(
+    db: &BicDb,
+    schema: &TableSchema,
+    old_column: &str,
+    new_column: &str,
+) -> Result<Vec<(Record, Record)>> {
+    let mut changes = Vec::new();
+    for mut object in list_stats(db)?
+        .into_iter()
+        .filter(|object| object.table == schema.name && object.depends_on_column(old_column))
+    {
+        let Some(ref mut recorded) = object.expression_columns else {
+            continue;
+        };
+        let mut columns = BTreeSet::new();
+        for expression in &mut object.expressions {
+            let mut expr = parse_statistics_expression(expression)?;
+            if !bind_statistics_expression(
+                &mut expr,
+                schema,
+                &mut columns,
+                Some((old_column, new_column)),
+            ) {
+                return Err(unsupported(
+                    "recorded statistics expression binding changed",
+                ));
+            }
+            *expression = crate::sql_text::sql_text(&expr);
+        }
+        if columns != *recorded {
+            return Err(unsupported(
+                "recorded statistics expression binding changed",
+            ));
+        }
+        if recorded.remove(old_column) {
+            recorded.insert(new_column.to_string());
+        }
+        for column in &mut object.columns {
+            if column == old_column {
+                *column = new_column.to_string();
+            }
+        }
+        let previous = object.raw_record(db)?;
+        let mut updated = previous.clone();
+        updated.metadata["columns"] = serde_json::to_value(&object.columns)?;
+        updated.metadata["expressions"] = serde_json::to_value(&object.expressions)?;
+        updated.metadata["expression_columns"] = serde_json::to_value(&object.expression_columns)?;
+        changes.push((previous, updated));
+    }
+    Ok(changes)
 }
 
 fn reserved_table_identity(db: &BicDb, schema: &TableSchema) -> Result<Option<i64>> {
@@ -169,7 +238,7 @@ fn statistics_relation(text: &str) -> Result<ObjectName> {
     }
 }
 
-fn statistics_target(item: &str) -> Result<Expr> {
+fn parse_statistics_expression(item: &str) -> Result<Expr> {
     let mut parser = sqlparser::parser::Parser::new(&PostgreSqlDialect {})
         .try_with_sql(item)
         .map_err(|error| syntax(error.to_string()))?;
@@ -179,6 +248,11 @@ fn statistics_target(item: &str) -> Result<Expr> {
     if parser.peek_token().token != Token::EOF {
         return Err(syntax("unexpected token in statistics target"));
     }
+    Ok(expr)
+}
+
+fn statistics_target(item: &str) -> Result<Expr> {
+    let expr = parse_statistics_expression(item)?;
     let parenthesized = matches!(expr, Expr::Nested(_));
     let expr = unwrap_nested_expr(&expr);
     if matches!(expr, Expr::Tuple(_))
@@ -225,6 +299,46 @@ fn statistics_column_name(expr: &Expr, schema: &TableSchema) -> Option<String> {
             }
         }
         _ => None,
+    }
+}
+
+/// Recognize the expression nodes whose references can be identified and
+/// renamed without relying on generic name checking or reparsing legacy
+/// text against a potentially different schema. Compound field access and
+/// other scoped syntax retain their historical provenance.
+fn bind_statistics_expression(
+    expr: &mut Expr,
+    schema: &TableSchema,
+    columns: &mut BTreeSet<String>,
+    rename: Option<(&str, &str)>,
+) -> bool {
+    match expr {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+            let Some(name) = statistics_column_name(expr, schema) else {
+                return false;
+            };
+            if schema.column(&name).is_none_or(|column| column.hidden) {
+                return false;
+            }
+            if let Some((_, new_column)) = rename.filter(|(old, _)| *old == name) {
+                *expr = Expr::Identifier(Ident::with_quote('"', new_column));
+            } else if matches!(expr, Expr::CompoundIdentifier(_)) {
+                // The relation is separately bound by its OID. A local
+                // name keeps the same binding across a table rename.
+                *expr = Expr::Identifier(Ident::with_quote('"', name.as_str()));
+            }
+            columns.insert(name);
+            true
+        }
+        Expr::Value(_) => true,
+        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => {
+            bind_statistics_expression(inner, schema, columns, rename)
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            bind_statistics_expression(left, schema, columns, rename)
+                && bind_statistics_expression(right, schema, columns, rename)
+        }
+        _ => false,
     }
 }
 
@@ -414,6 +528,7 @@ impl SqlSession<'_> {
         }
         let mut columns = Vec::new();
         let mut expressions = Vec::new();
+        let mut expression_defs = Vec::new();
         let mut expression_keys = BTreeSet::new();
         for item in &items {
             let expr = statistics_target(item.trim())?;
@@ -433,6 +548,7 @@ impl SqlSession<'_> {
                     ));
                 }
                 expressions.push(text);
+                expression_defs.push(expr);
                 continue;
             };
             check_statistics_column(&schema, &column)?;
@@ -532,11 +648,27 @@ impl SqlSession<'_> {
                 None,
             ));
         }
-        let relation_row_type_oid = if expressions.is_empty() {
-            reserved_table_identity(self.db_ref(), &schema)?
-        } else {
-            None
-        };
+        let mut relation_row_type_oid = reserved_table_identity(self.db_ref(), &schema)?;
+        let mut expression_columns = None;
+        if !expressions.is_empty() {
+            if relation_row_type_oid.is_some() {
+                let mut bound = BTreeSet::new();
+                let mut resolved = Vec::with_capacity(expressions.len());
+                for mut expr in expression_defs {
+                    if !bind_statistics_expression(&mut expr, &schema, &mut bound, None) {
+                        break;
+                    }
+                    resolved.push(crate::sql_text::sql_text(&expr));
+                }
+                if resolved.len() == expressions.len() {
+                    expression_columns = Some(bound);
+                    expressions = resolved;
+                }
+            }
+            if expression_columns.is_none() {
+                relation_row_type_oid = None;
+            }
+        }
         let object = StatsObject {
             name,
             schema: stats_schema,
@@ -544,6 +676,7 @@ impl SqlSession<'_> {
             relation_row_type_oid,
             columns,
             expressions,
+            expression_columns,
             kinds,
             owner: current_user_from_gucs(&self.session_gucs),
             stattarget: None,

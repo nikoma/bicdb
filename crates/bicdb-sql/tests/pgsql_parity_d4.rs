@@ -855,6 +855,81 @@ fn drop_column_removes_persisted_named_statistics_and_rollback_restores_them() {
 }
 
 #[test]
+fn resolved_statistics_expressions_follow_column_rename_and_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = DbConfig::default().with_fsync(false);
+    let named = "SELECT stxname FROM pg_catalog.pg_statistic_ext WHERE stxrelid = 'ab1'::regclass ORDER BY stxname";
+    let original = strings(&[
+        &["ab1_exprstat_1"],
+        &["ab1_exprstat_3"],
+        &["constant_only"],
+        &["independent_expr"],
+        &["mixed_expr"],
+    ]);
+    let surviving = strings(&[&["constant_only"], &["independent_expr"]]);
+    {
+        let mut db = BicDb::open_with_config(dir.path(), config.clone()).unwrap();
+        let mut session = SqlSession::new(&mut db);
+        // The expression-only and mixed forms come from PostgreSQL 18.4
+        // stats_ext.sql. Constants depend on the table as a whole.
+        for statement in [
+            "CREATE TABLE ab1 (a integer, b integer, c integer)",
+            "CREATE STATISTICS ab1_exprstat_1 ON (a+b) FROM ab1",
+            "CREATE STATISTICS ab1_exprstat_3 ON (a+b), a FROM ab1",
+            "CREATE STATISTICS independent_expr ON (b+1) FROM ab1",
+            "CREATE STATISTICS constant_only ON (1+2) FROM ab1",
+            "CREATE STATISTICS mixed_expr ON c, (ab1.a+2) FROM ab1",
+        ] {
+            session.execute(statement).unwrap();
+        }
+        assert_eq!(rows(&mut session, named), original);
+        session.execute("BEGIN").unwrap();
+        session
+            .execute("ALTER TABLE ab1 RENAME COLUMN a TO renamed")
+            .unwrap();
+        assert_eq!(
+            rows(
+                &mut session,
+                "SELECT stxkeys FROM pg_catalog.pg_statistic_ext WHERE stxname = 'ab1_exprstat_3'"
+            ),
+            strings(&[&["1"]])
+        );
+        assert!(rows(
+            &mut session,
+            "SELECT stxexprs FROM pg_catalog.pg_statistic_ext WHERE stxname = 'ab1_exprstat_1'",
+        )[0][0]
+            .contains("\"renamed\""));
+        session
+            .execute("ALTER TABLE ab1 DROP COLUMN renamed")
+            .unwrap();
+        assert_eq!(rows(&mut session, named), surviving);
+        session.execute("ROLLBACK").unwrap();
+        assert_eq!(rows(&mut session, named), original);
+
+        session
+            .execute("ALTER TABLE ab1 RENAME COLUMN a TO renamed")
+            .unwrap();
+        session
+            .execute("ALTER TABLE ab1 ADD COLUMN a integer")
+            .unwrap();
+    }
+    let mut db = BicDb::open_with_config(dir.path(), config).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    assert_eq!(rows(&mut session, named), original);
+    session.execute("ALTER TABLE ab1 DROP COLUMN a").unwrap();
+    assert_eq!(rows(&mut session, named), original);
+    session
+        .execute("ALTER TABLE ab1 DROP COLUMN renamed")
+        .unwrap();
+    assert_eq!(rows(&mut session, named), surviving);
+    session.execute("DROP TABLE ab1").unwrap();
+    session
+        .execute("CREATE TABLE ab1 (a integer, b integer, c integer)")
+        .unwrap();
+    assert!(rows(&mut session, named).is_empty());
+}
+
+#[test]
 fn column_statistics_target_is_typed_and_durable() {
     let dir = tempfile::tempdir().unwrap();
     let config = DbConfig::default().with_fsync(false);

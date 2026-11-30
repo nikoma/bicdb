@@ -1,5 +1,7 @@
 //! The bundled PostgreSQL 18.4 legacy ISpell dictionary. Its old-format
 //! affixes use single-byte flags, conditions and controlled compounds.
+//! The bundled data is unchanged from PostgreSQL REL_18_4's tsearch/dicts.
+//! Its PostgreSQL License is reproduced in THIRD_PARTY_NOTICES.md.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 

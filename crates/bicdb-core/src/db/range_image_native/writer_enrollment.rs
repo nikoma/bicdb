@@ -342,15 +342,19 @@ impl NativeWriterHostState {
         database: &BicDb,
         binding: &crate::db::NativeCurrentJointBinding,
         frozen: &crate::distribution_range_mutation::FrozenRangeMutationPermit,
+        historical: Option<&crate::db::NativeJointBridgeReadScope<'_>>,
     ) -> Result<()> {
         let range = &binding.range;
         let gate = database.range_mutation_gate();
         gate.validate_quiescent_frozen(range.id, frozen)?;
         self.require_original_identity_database(database)?;
         #[cfg(feature = "tls-replication")]
-        self.require_fenced_joint_recovery_policy(database, binding)?;
+        self.require_fenced_joint_recovery_policy(database, binding, historical)?;
         #[cfg(not(feature = "tls-replication"))]
-        self.record.facts.require_range(range)?;
+        {
+            let _ = historical;
+            self.record.facts.require_range(range)?;
+        }
         self.require_verified_registry_database(database)?;
         gate.validate_quiescent_frozen(range.id, frozen)
     }

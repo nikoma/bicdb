@@ -476,7 +476,18 @@ fn require_serving_record_current_in_release_scope(
     writer: &NativeWriterHostState,
     record: &ServingDomainRecord,
 ) -> Result<()> {
-    require_serving_record_current_inner(scope.database(), writer, record, None, Some(scope))
+    require_serving_record_current_inner(
+        scope.database(),
+        writer,
+        record,
+        None,
+        Some(ServingAuditHistoryScope::Released(scope)),
+    )
+}
+
+enum ServingAuditHistoryScope<'a, 'journal> {
+    Released(&'a crate::db::NativeJointHistoricalCutScope<'journal>),
+    JointFence(&'a crate::db::NativeJointBridgeReadScope<'journal>),
 }
 /// `applying` is the command this writer's own commit callback is completing
 /// for this record's range, if any; see `native_range_source_lineage_applying`.
@@ -493,7 +504,7 @@ fn require_serving_record_current_inner(
     writer: &NativeWriterHostState,
     record: &ServingDomainRecord,
     applying: Option<&crate::db::NativeRangePendingApply>,
-    _scope: Option<&crate::db::NativeJointHistoricalCutScope<'_>>,
+    _scope: Option<ServingAuditHistoryScope<'_, '_>>,
 ) -> Result<()> {
     record.validate(&writer.record)?;
     if !crate::format::native_writer_data_domain_active(db.data_path())? {
@@ -531,12 +542,20 @@ fn require_serving_record_current_inner(
                 &facts.local_node_id,
                 facts.local_incarnation,
             )?;
-            scope.closed_writer_lineage(
-                db,
-                &native,
-                &closed.decision,
-                &closed.local.local_decision_sha256,
-            )
+            match scope {
+                ServingAuditHistoryScope::Released(scope) => scope.closed_writer_lineage(
+                    db,
+                    &native,
+                    &closed.decision,
+                    &closed.local.local_decision_sha256,
+                ),
+                ServingAuditHistoryScope::JointFence(scope) => scope.closed_writer_lineage(
+                    db,
+                    &native,
+                    &closed.decision,
+                    &closed.local.local_decision_sha256,
+                ),
+            }
         })
         .transpose()?;
     #[cfg(not(feature = "tls-replication"))]
@@ -706,7 +725,7 @@ impl NativeWriterHostState {
         guard: &Arc<crate::db::NativeActivatedOpenGuard>,
     ) -> Result<()> {
         self.require_store(database.data_path(), store_open)?;
-        self.require_fenced_joint_recovery_database(database, binding, frozen)?;
+        self.require_fenced_joint_recovery_database(database, binding, frozen, None)?;
         guard.require_current_joint_writer_binding(
             store_open,
             &binding.range,
@@ -751,6 +770,7 @@ impl NativeWriterHostState {
         &self,
         db: &BicDb,
         binding: &crate::db::NativeCurrentJointBinding,
+        historical: Option<&crate::db::NativeJointBridgeReadScope<'_>>,
     ) -> Result<()> {
         let range = &binding.range;
         let domains = self.data_domains.read();
@@ -775,7 +795,13 @@ impl NativeWriterHostState {
         }
         // Verify the original durable policy. The exact recovery freeze
         // intentionally invalidated its former ordinary serving generation.
-        require_serving_record_current(db, self, &verified.record)
+        require_serving_record_current_inner(
+            db,
+            self,
+            &verified.record,
+            None,
+            historical.map(ServingAuditHistoryScope::JointFence),
+        )
     }
 
     pub(super) fn effective_serving_data_range(

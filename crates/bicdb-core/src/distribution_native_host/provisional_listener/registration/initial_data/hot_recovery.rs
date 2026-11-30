@@ -544,6 +544,11 @@ impl NativeHotRecoveryMaintenance {
                 )
             })?
         };
+        if no_effect_sha256.is_none() && decision.is_some() {
+            return Err(invalid(
+                "protected joint Pending requires committed-prefix recovery",
+            ));
+        }
         let purpose =
             decision
                 .as_ref()
@@ -1939,6 +1944,14 @@ impl NativeHotRecoveryMaintenance {
                 Err(error) if node == origin => {
                     let message = error.to_string();
                     if message.contains("irreversible") {
+                        if matches!(
+                            job.scope.purpose,
+                            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+                        ) {
+                            return Err(invalid(&format!(
+                                "joint NoData refused by irreversible Commit evidence: {message}"
+                            )));
+                        }
                         // A member holds Commit evidence: never abort. Only
                         // the forward recovery may still decide this command.
                         job.abort = false;

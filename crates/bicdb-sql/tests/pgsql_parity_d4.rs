@@ -930,6 +930,57 @@ fn resolved_statistics_expressions_follow_column_rename_and_drop() {
 }
 
 #[test]
+fn statistics_expression_binding_requires_a_persisted_reader_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let catalog = "__bicdb_pg_statistic_ext";
+    let bound = "SELECT stxname FROM pg_catalog.pg_statistic_ext WHERE stxname = 'bound_stats'";
+    {
+        let mut session = SqlSession::new(&mut db);
+        for statement in [
+            "CREATE TABLE cap_stats (a int, b int)",
+            "CREATE STATISTICS plain_stats ON a, b FROM cap_stats",
+            "CREATE STATISTICS unbound_stats ON abs(a) FROM cap_stats",
+        ] {
+            session.execute(statement).unwrap();
+        }
+    }
+    assert!(db.require_sql_statistics_expression_binding_v1().is_err());
+
+    let original = db.get(catalog, "public.unbound_stats").unwrap().unwrap();
+    let mut unmarked = original.as_ref().clone();
+    unmarked.metadata["expression_columns"] = serde_json::json!(["a"]);
+    db.insert(catalog, unmarked).unwrap();
+    {
+        let mut session = SqlSession::new(&mut db);
+        let error = session.execute(bound).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("missing its required reader capability"));
+    }
+    db.insert(catalog, original.as_ref().clone()).unwrap();
+
+    {
+        let mut session = SqlSession::new(&mut db);
+        session
+            .execute("CREATE STATISTICS bound_stats ON (1+2) FROM cap_stats")
+            .unwrap();
+        assert_eq!(rows(&mut session, bound), strings(&[&["bound_stats"]]));
+    }
+    db.require_sql_statistics_expression_binding_v1().unwrap();
+    drop(db);
+
+    let mut db = BicDb::open(dir.path()).unwrap();
+    db.require_sql_statistics_expression_binding_v1().unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session.execute("BEGIN").unwrap();
+    session.execute("DROP STATISTICS bound_stats").unwrap();
+    assert!(rows(&mut session, bound).is_empty());
+    session.execute("ROLLBACK").unwrap();
+    assert_eq!(rows(&mut session, bound), strings(&[&["bound_stats"]]));
+}
+
+#[test]
 fn column_statistics_target_is_typed_and_durable() {
     let dir = tempfile::tempdir().unwrap();
     let config = DbConfig::default().with_fsync(false);

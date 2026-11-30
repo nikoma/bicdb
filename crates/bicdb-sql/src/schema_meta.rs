@@ -2136,13 +2136,18 @@ pub(crate) fn cache_saved_schema(db: &BicDb, schema: &TableSchema) {
     sql_schema_cache_set(db, &schema.name, Some(std::sync::Arc::new(schema.clone())));
 }
 pub(crate) fn save_schema(db: &mut BicDb, schema: &TableSchema) -> Result<()> {
+    save_schema_with_catalog_changes(db, schema, Vec::new())
+}
+
+pub(crate) fn save_schema_with_catalog_changes(
+    db: &mut BicDb,
+    schema: &TableSchema,
+    mut changes: Vec<(&'static str, String, Option<Record>)>,
+) -> Result<()> {
     let record = prepare_schema_record(db, schema)?;
     let saved: TableSchema = serde_json::from_value(record.metadata.clone())?;
-    crate::session::partition_admission::publish_schema_change(
-        db,
-        schema.name.clone(),
-        Some(record),
-    )?;
+    changes.push((SCHEMA_COLLECTION, schema.name.clone(), Some(record)));
+    crate::session::partition_admission::publish_catalog_changes(db, changes)?;
     cache_saved_schema(db, &saved);
     Ok(())
 }

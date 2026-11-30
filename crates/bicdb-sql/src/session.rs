@@ -2341,6 +2341,7 @@ pub(crate) enum DdlUndo {
         table: String,
         schema: TableSchema,
         records: Vec<Record>,
+        dependent_statistics: Vec<Record>,
     },
     RestoreRenameJournal {
         id: String,
@@ -6233,6 +6234,15 @@ impl<'db> SqlSession<'db> {
         table: &str,
         schema: &TableSchema,
     ) -> Result<()> {
+        self.capture_table_state_with_statistics_undo(table, schema, &[])
+    }
+
+    pub(crate) fn capture_table_state_with_statistics_undo(
+        &mut self,
+        table: &str,
+        schema: &TableSchema,
+        dependent_statistics: &[Record],
+    ) -> Result<()> {
         if self.tx.is_none() {
             return Ok(());
         }
@@ -6240,6 +6250,7 @@ impl<'db> SqlSession<'db> {
             table: table.to_string(),
             schema: schema.clone(),
             records: self.db_ref().scan_collection(table)?,
+            dependent_statistics: dependent_statistics.to_vec(),
         });
         Ok(())
     }
@@ -6662,12 +6673,19 @@ impl<'db> SqlSession<'db> {
                 table,
                 schema,
                 records,
+                dependent_statistics,
             } => {
                 // A rename this transaction left undecided still reserves the
                 // relation; restore inside that journal's own scope rather
                 // than as an unrelated writer it must refuse.
                 let _access = self.catalog_record_undo_access(SCHEMA_COLLECTION, &table)?;
-                restore_table_state(self.db_mut()?, &table, &schema, records)?;
+                restore_table_state(
+                    self.db_mut()?,
+                    &table,
+                    &schema,
+                    records,
+                    dependent_statistics,
+                )?;
             }
             DdlUndo::RestoreRenameJournal { id, .. } => {
                 rename_journal::undo_session(self, &id)?;

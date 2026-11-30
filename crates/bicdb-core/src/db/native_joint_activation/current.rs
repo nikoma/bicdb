@@ -10,6 +10,17 @@ pub(crate) struct NativeJointOpenContinuity {
     armed: bool,
 }
 impl NativeJointActivatedOpenGuard {
+    #[cfg(feature = "tls-replication")]
+    pub(crate) fn reserve_release_observation(
+        &self,
+        store_open: Uuid,
+        activation_sha: &str,
+        request: &CancellationToken,
+    ) -> Result<Option<crate::distribution_range_mutation::NativeReleaseObservationTurn>> {
+        self.require_current(store_open, activation_sha)?;
+        self.gate
+            .reserve_release_observation(&self.generation, request)
+    }
     pub(crate) fn observe_owned_frozen_generation(
         self: &Arc<Self>,
         store_open: Uuid,

@@ -218,6 +218,16 @@ impl ActualServiceNativeJointReleaseEvidence {
     }
 }
 impl ClusterDataNodeService {
+    #[cfg(feature = "tls-replication")]
+    pub(crate) fn reserve_released_joint_observation(
+        &self,
+        original: &crate::distribution_range_consensus::NativeJointCatalogueActivationReceipt,
+        token: &crate::CancellationToken,
+    ) -> Result<Option<crate::distribution_range_mutation::NativeReleaseObservationTurn>> {
+        self.range_writes
+            .reserve_joint_release_observation(original, token)
+    }
+
     pub(crate) fn observe_actual_joint_release_member(
         &self,
         host: HostMetadataReadObservation,

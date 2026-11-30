@@ -628,7 +628,7 @@ impl NativeJointMemberRelease {
             // phase facts. Its durable binding was checked under the service
             // guard, and the later guarded release checks it again.
             let local = self
-                .observe(host, business, phase, false)
+                .observe(host, business, phase, false, false)
                 .and_then(|evidence| {
                     // Legacy receipts still require the strict current-scope read.
                     if evidence

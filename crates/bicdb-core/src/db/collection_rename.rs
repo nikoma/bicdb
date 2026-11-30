@@ -464,6 +464,10 @@ impl BicDb {
         state.meta.storage_name = (storage != new).then(|| storage.clone());
         state.meta.renamed_from = Some(old.to_string());
         self.collections.insert(new.to_string(), RwLock::new(state));
+        if let Some(mut stats) = self.planner_stats.tables.remove(old) {
+            stats.collection = new.to_string();
+            self.planner_stats.tables.insert(new.to_string(), stats);
+        }
         {
             let mut aliases = self.storage_aliases.write();
             aliases.remove(old);
@@ -502,10 +506,6 @@ impl BicDb {
             Err(error) => return Err(error.into()),
         }
 
-        if let Some(stats) = self.planner_stats.tables.remove(old) {
-            self.planner_stats.tables.insert(new.to_string(), stats);
-            self.persist_planner_stats()?;
-        }
         Ok(())
     }
 }

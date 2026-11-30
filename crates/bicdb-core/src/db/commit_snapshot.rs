@@ -1750,7 +1750,15 @@ impl BicDb {
         // I9: a catalog change must not overtake a deferred commit whose
         // replay depends on the catalog before it.
         self.deferred_materialize_barrier()?;
-        let mut collections = self.collections();
+        let mut collections = Vec::with_capacity(self.collections.len());
+        let mut planner_stats_identities = BTreeMap::new();
+        for state in self.collections.values() {
+            let state = state.read();
+            if let Some(identity) = state.planner_stats_identity {
+                planner_stats_identities.insert(state.meta.name.clone(), identity);
+            }
+            collections.push(state.meta.clone());
+        }
         local_namespace_identity::validate_catalog(
             &collections,
             self.local_namespace_identity_active,
@@ -1770,7 +1778,10 @@ impl BicDb {
             self.native_imported_backing_origins_active,
         )?;
         collections.sort_by(|left, right| left.name.cmp(&right.name));
-        let catalog = CollectionCatalog { collections };
+        let catalog = CollectionCatalog {
+            collections,
+            planner_stats_identities,
+        };
         let bytes = serde_json::to_vec_pretty(&catalog)?;
         // Memory already holds the new catalog: any failure leaves it ahead
         // of the disk (a retried CREATE would find the collection and
@@ -1953,7 +1964,31 @@ impl BicDb {
     }
 
     pub(crate) fn persist_planner_stats(&self) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(&self.planner_stats)?;
+        #[derive(Serialize)]
+        struct Sidecar<'a> {
+            tables_by_identity: BTreeMap<Uuid, &'a TableStatistics>,
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            legacy_tables: &'a BTreeMap<String, Value>,
+        }
+
+        let tables_by_identity = self
+            .planner_stats
+            .tables
+            .iter()
+            .filter_map(|(name, stats)| {
+                self.collections
+                    .get(name)?
+                    .read()
+                    .planner_stats_identity
+                    .map(|identity| (identity, stats))
+            })
+            .collect();
+        // Omit the legacy "tables" key so older readers cannot attach either
+        // sample set to a potentially reused collection name.
+        let bytes = serde_json::to_vec_pretty(&Sidecar {
+            tables_by_identity,
+            legacy_tables: &self.legacy_planner_stats,
+        })?;
         // Not fatal: statistics only steer plans and ANALYZE rebuilds them.
         write_sidecar(
             &self.path.join(DEFAULT_PLANNER_STATS),

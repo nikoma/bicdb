@@ -96,6 +96,54 @@ fn pg_stats_does_not_leak_column_values() {
 }
 
 #[test]
+fn pg_stats_follow_renamed_backing_without_crossing_drop_recreate() {
+    const STATS: &str = "SELECT most_common_vals::text FROM pg_catalog.pg_stats
+                         WHERE schemaname = 'public' AND tablename = 'analyzed_target'
+                         AND attname = 'note'";
+    let assert_sample = |sql: &mut SqlSession<'_>, sample: &str| {
+        let rows = sql.execute(STATS).unwrap().rows;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0][0].to_cell().contains(sample), "{rows:?}");
+    };
+    for mode in [StorageMode::EmbeddedMemory, StorageMode::ServerPaged] {
+        let directory = tempfile::tempdir().unwrap();
+        let config = DbConfig::default().with_fsync(true).with_storage_mode(mode);
+        let mut db = BicDb::open_with_config(directory.path(), config.clone()).unwrap();
+        {
+            let mut sql = SqlSession::new(&mut db);
+            sql.execute("CREATE TABLE analyzed_source (note TEXT)")
+                .unwrap();
+            sql.execute("INSERT INTO analyzed_source VALUES ('old_sample')")
+                .unwrap();
+            sql.execute("ANALYZE analyzed_source").unwrap();
+            sql.execute("ALTER TABLE analyzed_source RENAME TO analyzed_target")
+                .unwrap();
+            assert_sample(&mut sql, "old_sample");
+
+            sql.execute("BEGIN").unwrap();
+            sql.execute("DROP TABLE analyzed_target").unwrap();
+            sql.execute("ROLLBACK").unwrap();
+            assert_sample(&mut sql, "old_sample");
+
+            sql.execute("SET bicdb.recyclebin = off").unwrap();
+            sql.execute("DROP TABLE analyzed_target").unwrap();
+            sql.execute("CREATE TABLE analyzed_target (note TEXT)")
+                .unwrap();
+            sql.execute("INSERT INTO analyzed_target VALUES ('new_sample')")
+                .unwrap();
+            assert!(sql.execute(STATS).unwrap().rows.is_empty());
+        }
+        db.close().unwrap();
+
+        let mut db = BicDb::open_with_config(directory.path(), config).unwrap();
+        let mut sql = SqlSession::new(&mut db);
+        assert!(sql.execute(STATS).unwrap().rows.is_empty());
+        sql.execute("ANALYZE analyzed_target").unwrap();
+        assert_sample(&mut sql, "new_sample");
+    }
+}
+
+#[test]
 fn pg_policies_does_not_leak_policy_expressions() {
     let (_directory, mut db) = seeded();
     let mut mallory = as_mallory(&mut db);

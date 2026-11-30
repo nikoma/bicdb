@@ -4254,6 +4254,7 @@ pub struct BicDb {
     index_generation: AtomicU64,
     unique_reservation_indexes: RwLock<Option<unique_reservations::UniqueIndexCache>>,
     planner_stats: PlannerStatsCatalog,
+    legacy_planner_stats: BTreeMap<String, Value>,
     model_registry: RwLock<FxHashMap<String, ModelRegistryEntry>>,
     memory_indexes: RwLock<FxHashMap<String, MemoryIndexDefinition>>,
     memory_index_jobs: RwLock<Vec<MemoryIndexJob>>,
@@ -4725,6 +4726,7 @@ struct CollectionState {
     // Runtime identity survives catalog-only moves, but a dropped/recreated
     // backing never inherits a checked row capability from its old name.
     incarnation: Arc<()>,
+    planner_stats_identity: Option<Uuid>,
     /// Per-key-hash stripes (see [`SHARD_COUNT`]). Box<[..]> so the count is fixed
     /// after construction. Each shard has its own lock; commits to disjoint keys
     /// take only their shards' write locks and proceed concurrently.
@@ -4775,6 +4777,7 @@ impl CollectionState {
         Self {
             meta,
             incarnation: Arc::new(()),
+            planner_stats_identity: None,
             shards,
             vector_store: RwLock::new(VectorStore::default()),
             generation: AtomicU64::new(0),
@@ -4799,6 +4802,7 @@ impl CollectionState {
         Self {
             meta,
             incarnation: Arc::new(()),
+            planner_stats_identity: None,
             shards,
             vector_store: RwLock::new(VectorStore::default()),
             generation: AtomicU64::new(0),
@@ -10021,9 +10025,23 @@ impl DbSnapshot {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct CollectionCatalog {
     collections: Vec<CollectionMeta>,
+    // Local, derived-statistics attachment for the exact backing. This never
+    // participates in portable collection metadata or recovery authorization.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    planner_stats_identities: BTreeMap<String, Uuid>,
+}
+
+#[derive(Default, Deserialize)]
+struct StoredPlannerStats {
+    #[serde(default)]
+    tables_by_identity: BTreeMap<Uuid, TableStatistics>,
+    // Keep pre-identity samples as opaque evidence. They cannot be safely
+    // associated with the current incarnation of a name.
+    #[serde(default, alias = "tables")]
+    legacy_tables: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -11136,7 +11154,10 @@ impl BicDb {
         let replication_state =
             load_replication_state(&path, &config.replication, tx_recovery.last_commit_seq)?;
         open_trace!("tx_recovery");
-        let mut metas = load_catalog(&path.join(DEFAULT_COLLECTION_CATALOG), &encryption)?;
+        let CollectionCatalog {
+            collections: mut metas,
+            planner_stats_identities,
+        } = load_collection_catalog(&path.join(DEFAULT_COLLECTION_CATALOG), &encryption)?;
         let local_namespace_identity_active =
             format_capabilities.contains(format::LOCAL_NAMESPACE_IDENTITY_FEATURE_FLAG);
         let native_collection_birth_active =
@@ -11222,6 +11243,7 @@ impl BicDb {
                 FrameKind::Index,
                 &serde_json::to_vec_pretty(&CollectionCatalog {
                     collections: metas.clone(),
+                    planner_stats_identities: planner_stats_identities.clone(),
                 })?,
                 true,
                 &encryption,
@@ -11846,7 +11868,31 @@ impl BicDb {
             FxHashMap::default()
         };
         open_trace!("build_indexes");
-        let planner_stats = load_planner_stats(&path.join(DEFAULT_PLANNER_STATS), &encryption)?;
+        let StoredPlannerStats {
+            mut tables_by_identity,
+            legacy_tables: legacy_planner_stats,
+        } = load_planner_stats(&path.join(DEFAULT_PLANNER_STATS), &encryption)?;
+        let mut seen = BTreeSet::new();
+        let mut ambiguous = BTreeSet::new();
+        for &identity in planner_stats_identities.values() {
+            if !seen.insert(identity) {
+                ambiguous.insert(identity);
+            }
+        }
+        let mut planner_stats = PlannerStatsCatalog::default();
+        for (name, state) in &mut collections {
+            let Some(&identity) = planner_stats_identities.get(name) else {
+                continue;
+            };
+            if identity.is_nil() || ambiguous.contains(&identity) {
+                continue;
+            }
+            state.get_mut().planner_stats_identity = Some(identity);
+            if let Some(mut stats) = tables_by_identity.remove(&identity) {
+                stats.collection.clone_from(name);
+                planner_stats.tables.insert(name.clone(), stats);
+            }
+        }
         let hnsw_indexes = RwLock::new(if config.load_secondary_indexes {
             load_hnsw_indexes(&path, &collections, paged_records.as_ref(), &encryption)?
         } else {
@@ -12059,6 +12105,7 @@ impl BicDb {
             mesh_signer,
             indexes,
             planner_stats,
+            legacy_planner_stats,
             model_registry,
             memory_indexes,
             memory_index_jobs,
@@ -14814,6 +14861,7 @@ impl BicDb {
             )?;
         }
         self.collections.remove(name);
+        self.planner_stats.tables.remove(name);
         let before_indexes = self.indexes.len();
         self.indexes
             .retain(|_, index| index.get_mut().definition.collection != name);
@@ -23955,18 +24003,25 @@ fn add_frame_verification(report: &mut IntegrityReport, verification: storage::F
 }
 
 fn load_catalog(path: &Path, encryption: &EncryptionRuntime) -> Result<Vec<CollectionMeta>> {
+    Ok(load_collection_catalog(path, encryption)?.collections)
+}
+
+fn load_collection_catalog(
+    path: &Path,
+    encryption: &EncryptionRuntime,
+) -> Result<CollectionCatalog> {
     let Some(bytes) = read_optional_sidecar(path, FrameKind::Index, encryption)? else {
-        return Ok(Vec::new());
+        return Ok(CollectionCatalog::default());
     };
     if bytes.is_empty() {
-        return Ok(Vec::new());
+        return Ok(CollectionCatalog::default());
     }
 
     let catalog: CollectionCatalog = serde_json::from_slice(&bytes)?;
     for collection in &catalog.collections {
         validate_collection_meta_namespaces(collection)?;
     }
-    Ok(catalog.collections)
+    Ok(catalog)
 }
 
 fn load_index_catalog(
@@ -24002,12 +24057,12 @@ fn load_fts_generation_catalog(path: &Path) -> Result<FtsGenerationCatalog> {
     }
 }
 
-fn load_planner_stats(path: &Path, encryption: &EncryptionRuntime) -> Result<PlannerStatsCatalog> {
+fn load_planner_stats(path: &Path, encryption: &EncryptionRuntime) -> Result<StoredPlannerStats> {
     let Some(bytes) = read_optional_sidecar(path, FrameKind::Index, encryption)? else {
-        return Ok(PlannerStatsCatalog::default());
+        return Ok(StoredPlannerStats::default());
     };
     if bytes.is_empty() {
-        return Ok(PlannerStatsCatalog::default());
+        return Ok(StoredPlannerStats::default());
     }
 
     Ok(serde_json::from_slice(&bytes)?)

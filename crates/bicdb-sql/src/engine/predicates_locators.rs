@@ -1491,6 +1491,204 @@ impl<'db> SqlEngine<'db> {
         Ok(RowSet { rows, columns })
     }
 
+    /// Integer restrictions on an unaliased outer partitioned table can
+    /// remove rows before a correlated anti query scans its inner partitions.
+    /// Keep the original WHERE and leave potentially throwing rows in place.
+    pub(super) fn filter_partitioned_anti_query_outer_rows(
+        &self,
+        select: &Select,
+        query: &Query,
+        row_set: &mut RowSet,
+    ) -> Result<()> {
+        if self.outer_row.is_some()
+            || self.security_context.is_some()
+            || self.heap_lock_identity
+            || query.with.is_some()
+            || !query.locks.is_empty()
+            || row_set.rows.is_empty()
+        {
+            return Ok(());
+        }
+        let Some(selection) = select.selection.as_ref() else {
+            return Ok(());
+        };
+        let terms = and_terms(selection);
+        let [Expr::Exists {
+            subquery,
+            negated: true,
+        }, filters @ ..] = terms.as_slice()
+        else {
+            return Ok(());
+        };
+        if filters.is_empty() || oracle::is_oracle_database(self.db_ref())? {
+            return Ok(());
+        }
+
+        let partitioned_source = |select: &Select| -> Option<(String, TableSchema)> {
+            let [TableWithJoins {
+                relation:
+                    TableFactor::Table {
+                        name,
+                        alias: None,
+                        args: None,
+                        sample: None,
+                        version: None,
+                        partitions,
+                        with_hints,
+                        with_ordinality: false,
+                        json_path: None,
+                        index_hints,
+                    },
+                joins,
+            }] = select.from.as_slice()
+            else {
+                return None;
+            };
+            if !joins.is_empty()
+                || !partitions.is_empty()
+                || !with_hints.is_empty()
+                || !index_hints.is_empty()
+            {
+                return None;
+            }
+            let source = relation_name(name).ok()?;
+            if self.cte(&source).is_some() {
+                return None;
+            }
+            let table = resolve_session_relation_name_if_exists(self.db_ref(), &source);
+            let schema = load_schema(self.db_ref(), &table).ok()??;
+            if schema.partitioning.is_none()
+                || !schema.inheritance_children.is_empty()
+                || schema.rls_enabled
+                || !schema.policies.is_empty()
+            {
+                return None;
+            }
+            Some((relation_default_alias(name), schema))
+        };
+        let Some((outer_alias, outer)) = partitioned_source(select) else {
+            return Ok(());
+        };
+        let SetExpr::Select(inner_select) = subquery.body.as_ref() else {
+            return Ok(());
+        };
+        let Some((inner_alias, inner)) = partitioned_source(inner_select) else {
+            return Ok(());
+        };
+        if inner_alias.eq_ignore_ascii_case(&outer_alias)
+            || subquery.with.is_some()
+            || subquery.order_by.is_some()
+            || subquery.limit_clause.is_some()
+            || subquery.fetch.is_some()
+            || !subquery.locks.is_empty()
+            || inner_select.top.is_some()
+            || inner_select.exclude.is_some()
+            || inner_select.prewhere.is_some()
+            || inner_select.qualify.is_some()
+            || inner_select.value_table_mode.is_some()
+            || inner_select.select_modifiers.is_some()
+            || !inner_select.lateral_views.is_empty()
+            || !inner_select.connect_by.is_empty()
+            || !inner_select.named_window.is_empty()
+            || !inner_select.cluster_by.is_empty()
+            || !inner_select.distribute_by.is_empty()
+            || !inner_select.sort_by.is_empty()
+            || !inner_select.optimizer_hints.is_empty()
+            || inner_select.distinct.is_some()
+            || inner_select.having.is_some()
+            || !matches!(&inner_select.group_by, GroupByExpr::Expressions(groups, modifiers)
+                if groups.is_empty() && modifiers.is_empty())
+            || !matches!(inner_select.projection.as_slice(), [SelectItem::UnnamedExpr(value)]
+                if partition_probe_int_literal(value) == Some(1))
+            || !super::exists_probe::probe_query_safe(self.db_ref(), query)
+            || self.require_from_relations_readable(subquery).is_err()
+        {
+            return Ok(());
+        }
+
+        let slot = |column: &str| {
+            let qualified = format!("{outer_alias}.{column}");
+            row_set.columns.iter().position(|name| name == &qualified)
+        };
+        let Some(filters) = filters
+            .iter()
+            .map(|expr| {
+                let Expr::BinaryOp { left, op, right } = expr else {
+                    return None;
+                };
+                let Expr::Identifier(identifier) = left.as_ref() else {
+                    return None;
+                };
+                if !matches!(op, BinaryOperator::Eq | BinaryOperator::Lt) {
+                    return None;
+                }
+                let column = ident_value(identifier);
+                partition_probe_int_column(&outer, &column)?;
+                Some((
+                    slot(&column)?,
+                    *op == BinaryOperator::Eq,
+                    partition_probe_int_literal(right)?,
+                ))
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(());
+        };
+        let Some(inner_filter) = inner_select.selection.as_ref() else {
+            return Ok(());
+        };
+        // Prove and collect every arithmetic operation in the inner filter.
+        // The ordinary executor still evaluates it for any row on which it
+        // could overflow. Qualified references cannot silently bind elsewhere.
+        let aliases = [(&outer_alias, &outer), (&inner_alias, &inner)];
+        let mut additions = Vec::new();
+        if !partition_probe_safe_inner_filter(inner_filter, &aliases, &mut additions) {
+            return Ok(());
+        }
+        let Some(additions) = additions
+            .into_iter()
+            .map(|(name, value)| Some((slot(&name)?, value)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(());
+        };
+
+        if !partition::physical_tables(self.db_ref(), &inner).is_ok_and(|sources| {
+            sources.iter().all(|schema| {
+                schema.inheritance_children.is_empty()
+                    && matches!(self.db_ref().collection_has_policy(&schema.name), Ok(false))
+            })
+        }) {
+            return Ok(());
+        }
+
+        let mut kept = Vec::new();
+        for (index, row) in row_set.rows.drain(..).enumerate() {
+            if index % 1024 == 0 {
+                self.check_cancellation()?;
+            }
+            let certainly_false = filters.iter().any(|&(slot, equality, expected)| {
+                matches!(row.get(slot), Some(SqlValue::Int(actual))
+                    if i32::try_from(*actual).is_ok() &&
+                        if equality { *actual != i64::from(expected) }
+                        else { *actual >= i64::from(expected) })
+            });
+            let arithmetic_is_safe = additions.iter().all(|&(slot, addend)| match row.get(slot) {
+                Some(SqlValue::Null) => true,
+                Some(SqlValue::Int(value)) => i32::try_from(*value)
+                    .ok()
+                    .and_then(|value| value.checked_add(addend))
+                    .is_some(),
+                _ => false,
+            });
+            if !certainly_false || !arithmetic_is_safe {
+                kept.push(row);
+            }
+        }
+        row_set.rows = kept;
+        Ok(())
+    }
+
     fn partition_row_set(
         &self,
         table: &str,
@@ -1508,6 +1706,10 @@ impl<'db> SqlEngine<'db> {
         }
         let prefix =
             self.leading_partition_correlation(table, alias, schema, &fields, &columns, selection);
+        #[cfg(test)]
+        if self.outer_row.is_some() {
+            PARTITION_CORRELATED_SCANS.with(|scans| scans.set(scans.get() + 1));
+        }
         let mut rows = Vec::new();
         for physical in partition::physical_tables(self.db_ref(), schema)? {
             self.check_cancellation()?;
@@ -10193,9 +10395,78 @@ pub(super) fn text_search_catalog_function_columns(
     }
 }
 
+fn partition_probe_int_column(schema: &TableSchema, name: &str) -> Option<()> {
+    let column = schema.column(name)?;
+    (column.name == name
+        && !column.hidden
+        && column.user_type.is_none()
+        && pg_type_oid_by_name(&column.pg_type) == Some(23))
+    .then_some(())
+}
+
+fn partition_probe_int_literal(expr: &Expr) -> Option<i32> {
+    match unwrap_nested_expr(expr) {
+        Expr::Value(value) => match &value.value {
+            Value::Number(value, false) => value.parse().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn partition_probe_safe_inner_filter(
+    expr: &Expr,
+    aliases: &[(&String, &TableSchema); 2],
+    additions: &mut Vec<(String, i32)>,
+) -> bool {
+    let column = |expr: &Expr| {
+        let Expr::CompoundIdentifier(parts) = unwrap_nested_expr(expr) else {
+            return None;
+        };
+        let [alias, name] = parts.as_slice() else {
+            return None;
+        };
+        let (alias, name) = (ident_value(alias), ident_value(name));
+        let role = aliases.iter().position(|(known, _)| known.as_str() == alias)?;
+        partition_probe_int_column(aliases[role].1, &name)?;
+        Some((role, name))
+    };
+    let Expr::BinaryOp { left, op, right } = unwrap_nested_expr(expr) else {
+        return false;
+    };
+    match op {
+        BinaryOperator::And | BinaryOperator::Or => {
+            partition_probe_safe_inner_filter(left, aliases, additions)
+                && partition_probe_safe_inner_filter(right, aliases, additions)
+        }
+        BinaryOperator::Eq if matches!(column(left), Some((1, _))) => {
+            if column(right).is_some() || partition_probe_int_literal(right).is_some() {
+                return true;
+            }
+            let Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Plus,
+                right,
+            } = unwrap_nested_expr(right)
+            else {
+                return false;
+            };
+            let (Some((0, column)), Some(literal)) =
+                (column(left), partition_probe_int_literal(right))
+            else {
+                return false;
+            };
+            additions.push((column, literal));
+            true
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static PARTITION_CORRELATION_REJECTED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PARTITION_CORRELATED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -10250,6 +10521,70 @@ mod partition_correlation_tests {
             rejected() >= 4,
             "inner copies with a definitely false prefix can be eliminated"
         );
+    }
+
+    #[test]
+    fn stock_partitioned_not_exists_probes_only_qualifying_outer_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db =
+            BicDb::open_with_config(dir.path(), DbConfig::default().with_fsync(false)).unwrap();
+        let mut session = SqlSession::new(&mut db);
+        for sql in [
+            "create temp table prtx1 (a integer, b integer, c integer) partition by range (a)",
+            "create temp table prtx1_1 partition of prtx1 for values from (1) to (11)",
+            "create temp table prtx1_2 partition of prtx1 for values from (11) to (21)",
+            "create temp table prtx1_3 partition of prtx1 for values from (21) to (31)",
+            "create temp table prtx2 (a integer, b integer, c integer) partition by range (a)",
+            "create temp table prtx2_1 partition of prtx2 for values from (1) to (11)",
+            "create temp table prtx2_2 partition of prtx2 for values from (11) to (21)",
+            "create temp table prtx2_3 partition of prtx2 for values from (21) to (31)",
+            "insert into prtx1 select 1 + i%30, i, i from generate_series(1,1000) i",
+            "insert into prtx2 select 1 + i%30, i, i from generate_series(1,500) i, generate_series(1,10) j",
+            "create index on prtx2 (b)",
+            "create index on prtx2 (c)",
+            "analyze prtx1",
+            "analyze prtx2",
+        ] {
+            session.execute(sql).unwrap();
+        }
+        const QUERY: &str = "select * from prtx1
+            where not exists (select 1 from prtx2
+                              where prtx2.a=prtx1.a and (prtx2.b=prtx1.b+1 or prtx2.c=99))
+              and a<20 and c=91";
+
+        PARTITION_CORRELATED_SCANS.with(|scans| scans.set(0));
+        let result = session.execute(QUERY).unwrap();
+        assert_eq!(
+            result.rows,
+            [vec![SqlValue::Int(2), SqlValue::Int(91), SqlValue::Int(91)]]
+        );
+        assert_eq!(PARTITION_CORRELATED_SCANS.with(|scans| scans.get()), 1);
+
+        // The inner predicate can still throw on a row rejected by the outer
+        // filters. Leave that row to the original executor.
+        session
+            .execute("insert into prtx1 values (2, 2147483647, 0)")
+            .unwrap();
+        assert_eq!(session.execute(QUERY).unwrap_err().sqlstate(), "22003");
+    }
+
+    #[test]
+    fn partitioned_anti_query_does_not_change_ambiguous_where_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db =
+            BicDb::open_with_config(dir.path(), DbConfig::default().with_fsync(false)).unwrap();
+        let mut session = SqlSession::new(&mut db);
+        set_up(&mut session);
+        session
+            .execute("INSERT INTO probe_outer VALUES (2,91,91)")
+            .unwrap();
+        session
+            .execute("INSERT INTO probe_inner VALUES (1,92,92)")
+            .unwrap();
+        let ambiguous = "select * from probe_outer cross join probe_inner
+            where not exists (select 1 from probe_inner i where i.a = probe_outer.a)
+              and a<20";
+        assert_eq!(session.execute(ambiguous).unwrap_err().sqlstate(), "42702");
     }
 
     #[test]

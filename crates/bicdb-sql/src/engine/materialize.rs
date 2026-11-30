@@ -1028,13 +1028,15 @@ impl<'db> SqlEngine<'db> {
             Some(row_set) => row_set,
             None => {
                 let needed_columns = self.referenced_column_names_cached(select, query);
-                self.row_set_from_table_with_joins_with_selection(
+                let mut row_set = self.row_set_from_table_with_joins_with_selection(
                     from,
                     select.selection.as_ref(),
                     Some(&select.projection),
                     query.order_by.as_ref(),
                     needed_columns.as_deref(),
-                )?
+                )?;
+                self.filter_partitioned_anti_query_outer_rows(select, query, &mut row_set)?;
+                row_set
             }
         };
         self.execute_materialized_row_query(select, query, from, row_set)

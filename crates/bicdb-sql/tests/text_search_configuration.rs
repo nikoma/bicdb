@@ -222,7 +222,7 @@ fn legacy_ispell_direct_lexize_matches_postgres_compounds_after_reopen() {
         assert_eq!(
             sql.execute(
                 "CREATE TEXT SEARCH DICTIONARY unavailable (
-                    Template=ispell, DictFile=ispell_sample, AffFile=hunspell_sample
+                    Template=ispell, DictFile=ispell_sample, AffFile=missing_ispell_affixes
                 )"
             )
             .unwrap_err()
@@ -230,6 +230,7 @@ fn legacy_ispell_direct_lexize_matches_postgres_compounds_after_reopen() {
             "F0000"
         );
         db.require_sql_text_search_ispell_v1().unwrap();
+        assert!(db.require_sql_text_search_hunspell_default_v1().is_err());
     }
 
     let mut db = BicDb::open(root.path()).unwrap();
@@ -288,6 +289,68 @@ fn legacy_ispell_direct_lexize_matches_postgres_compounds_after_reopen() {
         .unwrap()
         .rows;
     assert_eq!(rows, vec![vec![SqlValue::Null, SqlValue::Null]]);
+}
+
+#[test]
+fn default_hunspell_direct_lexize_matches_postgres_after_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    {
+        let mut db = BicDb::open(root.path()).unwrap();
+        let mut sql = SqlSession::new(&mut db);
+        sql.execute(
+            "CREATE TEXT SEARCH DICTIONARY hunspell (
+                Template=ispell, DictFile=ispell_sample, AffFile=hunspell_sample
+            )",
+        )
+        .unwrap();
+        sql.execute("CREATE TEXT SEARCH CONFIGURATION hunspell_tst (COPY=english)")
+            .unwrap();
+        assert_eq!(
+            sql.execute(
+                "ALTER TEXT SEARCH CONFIGURATION hunspell_tst ALTER MAPPING
+                 FOR asciiword WITH hunspell, english_stem",
+            )
+            .unwrap_err()
+            .sqlstate(),
+            "0A000"
+        );
+        db.require_sql_text_search_ispell_v1().unwrap();
+        db.require_sql_text_search_hunspell_default_v1().unwrap();
+    }
+
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut sql = SqlSession::new(&mut db);
+    // PostgreSQL 18.4 tsdicts.sql's original default-flag Hunspell block.
+    for (word, expected) in [
+        ("skies", Some("{sky}")),
+        ("bookings", Some("{booking,book}")),
+        ("booking", Some("{booking,book}")),
+        ("foot", Some("{foot}")),
+        ("foots", Some("{foot}")),
+        ("rebookings", Some("{booking,book}")),
+        ("rebooking", Some("{booking,book}")),
+        ("rebook", None),
+        ("unbookings", Some("{book}")),
+        ("unbooking", Some("{book}")),
+        ("unbook", Some("{book}")),
+        ("footklubber", Some("{foot,klubber}")),
+        (
+            "footballklubber",
+            Some("{footballklubber,foot,ball,klubber,football,klubber}"),
+        ),
+        ("ballyklubber", Some("{ball,klubber}")),
+        ("footballyklubber", Some("{foot,ball,klubber}")),
+    ] {
+        let rows = sql
+            .execute(&format!("SELECT ts_lexize('hunspell', '{word}')::text"))
+            .unwrap()
+            .rows;
+        if let Some(expected) = expected {
+            assert_eq!(rows[0][0].to_cell(), expected, "{word}");
+        } else {
+            assert_eq!(rows[0][0], SqlValue::Null, "{word}");
+        }
+    }
 }
 
 #[test]

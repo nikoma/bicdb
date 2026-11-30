@@ -223,7 +223,7 @@ pub(super) fn lexize_direct(
     token: &str,
 ) -> Result<Option<Vec<String>>> {
     if object.template == ISPELL_TEMPLATE {
-        return super::ispell::lexize(token, super::ispell::compile(object)?);
+        return super::ispell::lexize(token, &super::ispell::compile(object)?);
     }
     Ok(Dictionary::compile(object)?
         .lexize(token)

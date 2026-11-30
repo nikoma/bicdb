@@ -1,7 +1,7 @@
-//! The bundled PostgreSQL 18.4 legacy ISpell dictionary. Its old-format
-//! affixes use single-byte flags, conditions and controlled compounds.
+//! The bundled PostgreSQL 18.4 ISpell dictionary and its legacy and
+//! default-flag Hunspell affix files.
 //! The bundled data is unchanged from PostgreSQL REL_18_4's tsearch/dicts.
-//! Its PostgreSQL License is reproduced in THIRD_PARTY_NOTICES.md.
+//! Its PostgreSQL License ships with the assets.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
@@ -13,13 +13,28 @@ use crate::{fts::authored::AuthoredDictionary, Result, SqlError};
 
 const DICT: &str = include_str!("../../assets/postgresql-18-tsearch-data/ispell_sample.dict");
 const AFFIXES: &str = include_str!("../../assets/postgresql-18-tsearch-data/ispell_sample.affix");
+const HUNSPELL_AFFIXES: &str =
+    include_str!("../../assets/postgresql-18-tsearch-data/hunspell_sample.affix");
+const LEGACY_NAME: &str = "ispell_sample";
+const HUNSPELL_NAME: &str = "hunspell_sample";
 const MAX_STEM: usize = 256;
 const MAX_LEXEMES: usize = 1023;
 const MAX_COMPOUND_WORK: usize = 8192;
-static SAMPLE: LazyLock<Option<LegacyIspell>> =
-    LazyLock::new(|| LegacyIspell::parse(DICT, AFFIXES));
+static SAMPLE: LazyLock<Option<Ispell>> = LazyLock::new(|| Ispell::parse(DICT, AFFIXES));
+static HUNSPELL: LazyLock<Option<Ispell>> =
+    LazyLock::new(|| Ispell::parse_hunspell(DICT, HUNSPELL_AFFIXES));
 
-pub(super) fn compile(object: &AuthoredDictionary) -> Result<&'static str> {
+pub(super) fn uses_default_hunspell(object: &AuthoredDictionary) -> bool {
+    object.template == super::dictionary::ISPELL_TEMPLATE
+        && object.option("afffile") == Some(HUNSPELL_NAME)
+}
+
+pub(super) struct CompiledIspell {
+    dictionary: &'static Ispell,
+    stopwords: &'static str,
+}
+
+pub(super) fn compile(object: &AuthoredDictionary) -> Result<CompiledIspell> {
     for (option, _) in &object.options {
         if !matches!(option.as_str(), "dictfile" | "afffile" | "stopwords") {
             return Err(SqlError::invalid_parameter_value(format!(
@@ -39,7 +54,7 @@ pub(super) fn compile(object: &AuthoredDictionary) -> Result<&'static str> {
                 "invalid text search configuration file name \"{name}\""
             )));
         }
-        if name != "ispell_sample" {
+        if name != LEGACY_NAME && !(kind == "affix" && name == HUNSPELL_NAME) {
             return Err(SqlError::data_exception_public(
                 "F0000",
                 format!(
@@ -49,23 +64,31 @@ pub(super) fn compile(object: &AuthoredDictionary) -> Result<&'static str> {
             ));
         }
     }
-    sample()?;
-    stopwords(object)
-}
-
-fn sample() -> Result<&'static LegacyIspell> {
-    SAMPLE.as_ref().ok_or_else(|| {
-        SqlError::data_exception_public("F0000", "invalid bundled legacy Ispell rules", None)
+    let rules = if affix == HUNSPELL_NAME {
+        &HUNSPELL
+    } else {
+        &SAMPLE
+    };
+    let dictionary = rules.as_ref().ok_or_else(|| {
+        SqlError::data_exception_public(
+            "F0000",
+            format!("invalid bundled Ispell rules in \"{affix}.affix\""),
+            None,
+        )
+    })?;
+    Ok(CompiledIspell {
+        dictionary,
+        stopwords: stopwords(object)?,
     })
 }
 
-pub(super) fn lexize(token: &str, stopwords: &str) -> Result<Option<Vec<String>>> {
+pub(super) fn lexize(token: &str, compiled: &CompiledIspell) -> Result<Option<Vec<String>>> {
     let word = token.to_lowercase();
     // Every literal, flag and condition in the bundled rules is ASCII.
     if word.is_empty() || !word.is_ascii() {
         return Ok(None);
     }
-    let dictionary = sample()?;
+    let dictionary = compiled.dictionary;
     let mut forms = dictionary.normal_forms(&word, Position::Standalone);
     if dictionary.compound_flag.is_some() {
         let mut budget = ParseBudget::with_limits(
@@ -90,7 +113,7 @@ pub(super) fn lexize(token: &str, stopwords: &str) -> Result<Option<Vec<String>>
     Ok(Some(
         forms
             .into_iter()
-            .filter(|form| !is_stopword(stopwords, form))
+            .filter(|form| !is_stopword(compiled.stopwords, form))
             .map(str::to_owned)
             .collect(),
     ))
@@ -119,6 +142,43 @@ struct Affix {
 }
 
 impl Affix {
+    fn new(
+        flag: u8,
+        cross: bool,
+        compound_only: bool,
+        direction: Direction,
+        condition: &str,
+        remove: &str,
+        add: &str,
+    ) -> Option<Self> {
+        let condition = condition.to_ascii_lowercase();
+        let condition = if condition == "." {
+            None
+        } else {
+            let condition = match direction {
+                Direction::Prefix => format!("^(?:{condition})"),
+                Direction::Suffix => format!("(?:{condition})$"),
+            };
+            Some(Regex::new(&condition).ok()?)
+        };
+        let remove = remove.to_ascii_lowercase();
+        let add = add.to_ascii_lowercase();
+        if ![&remove, &add]
+            .into_iter()
+            .all(|part| part.bytes().all(|c| c.is_ascii_lowercase() || c == b'\''))
+        {
+            return None;
+        }
+        Some(Self {
+            flag,
+            cross,
+            compound_only,
+            condition,
+            remove,
+            add,
+        })
+    }
+
     fn reverse(
         &self,
         word: &str,
@@ -148,7 +208,7 @@ impl Affix {
     }
 }
 
-struct LegacyIspell {
+struct Ispell {
     words: BTreeMap<String, BTreeSet<u8>>,
     compound_flag: Option<u8>,
     prefixes: Vec<Affix>,
@@ -168,8 +228,8 @@ struct CompoundAlternative<'a> {
     linked_stems: Vec<&'a str>,
 }
 
-impl LegacyIspell {
-    fn parse(dict: &str, affixes: &str) -> Option<Self> {
+impl Ispell {
+    fn dictionary(dict: &str) -> Option<Self> {
         let mut result = Self {
             words: BTreeMap::new(),
             compound_flag: None,
@@ -187,7 +247,11 @@ impl LegacyIspell {
                 .or_default()
                 .extend(flags.bytes());
         }
+        Some(result)
+    }
 
+    fn parse(dict: &str, affixes: &str) -> Option<Self> {
+        let mut result = Self::dictionary(dict)?;
         let mut direction = None;
         let mut flag = None;
         for line in input_lines(affixes) {
@@ -211,51 +275,114 @@ impl LegacyIspell {
                 let (flag, cross, compound_only) = flag?;
                 let direction = direction?;
                 let (condition, replacement) = line.split_once('>')?;
-                let condition = condition.trim().to_ascii_lowercase();
-                let condition = if condition == "." {
-                    None
-                } else {
-                    let condition = match direction {
-                        Direction::Prefix => format!("^(?:{condition})"),
-                        Direction::Suffix => format!("(?:{condition})$"),
-                    };
-                    Some(Regex::new(&condition).ok()?)
-                };
-                let replacement = replacement.trim().to_ascii_lowercase();
+                let replacement = replacement.trim();
                 let (remove, add) = match replacement.strip_prefix('-') {
                     Some(replacement) => {
                         let (remove, add) = replacement.split_once(',')?;
                         (remove.trim(), add.trim())
                     }
-                    None => ("", replacement.as_str()),
+                    None => ("", replacement),
                 };
                 let add = if add == "-" { "" } else { add };
-                if ![remove, add]
-                    .into_iter()
-                    .all(|part| part.bytes().all(|c| c.is_ascii_lowercase() || c == b'\''))
-                {
-                    return None;
-                }
-                let rules = match direction {
-                    Direction::Prefix => &mut result.prefixes,
-                    Direction::Suffix => &mut result.suffixes,
-                };
-                rules.push(Affix {
+                result.affixes_mut(direction).push(Affix::new(
                     flag,
                     cross,
                     compound_only,
-                    condition,
-                    remove: remove.to_owned(),
-                    add: add.to_owned(),
-                });
+                    direction,
+                    condition.trim(),
+                    remove,
+                    add,
+                )?);
             }
         }
-        // A matching shorter prefix/suffix is visited before a longer one.
-        result.prefixes.sort_by(|a, b| a.add.cmp(&b.add));
-        result
-            .suffixes
-            .sort_by(|a, b| a.add.bytes().rev().cmp(b.add.bytes().rev()));
+        result.sort_affixes();
         Some(result)
+    }
+
+    fn parse_hunspell(dict: &str, affixes: &str) -> Option<Self> {
+        let mut result = Self::dictionary(dict)?;
+        let mut only_in_compound = None;
+        let mut default_flags = false;
+        let mut groups_started = false;
+        let mut lines = input_lines(affixes);
+        while let Some(line) = lines.next() {
+            let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+            match fields.as_slice() {
+                ["FLAG", "default"] if !groups_started && !default_flags => {
+                    default_flags = true;
+                }
+                ["COMPOUNDFLAG", flag] if !groups_started && result.compound_flag.is_none() => {
+                    result.compound_flag = Some(single_flag(flag)?);
+                }
+                ["ONLYINCOMPOUND", flag] if !groups_started && only_in_compound.is_none() => {
+                    only_in_compound = Some(single_flag(flag)?);
+                }
+                [kind @ ("PFX" | "SFX"), flag, cross @ ("Y" | "N"), count] => {
+                    groups_started = true;
+                    let direction = if *kind == "PFX" {
+                        Direction::Prefix
+                    } else {
+                        Direction::Suffix
+                    };
+                    let flag_byte = single_flag(flag)?;
+                    let count = count.parse::<usize>().ok().filter(|&count| count > 0)?;
+                    for _ in 0..count {
+                        let row = lines.next()?.split_ascii_whitespace().collect::<Vec<_>>();
+                        let [row_kind, row_flag, remove, add, condition] = row.as_slice() else {
+                            return None;
+                        };
+                        if row_kind != kind || row_flag != flag {
+                            return None;
+                        }
+                        let (add, compound_only) = match add.split_once('/') {
+                            Some((text, continuation))
+                                if direction == Direction::Suffix
+                                    && Some(single_flag(continuation)?) == only_in_compound =>
+                            {
+                                (text, true)
+                            }
+                            Some(_) => return None,
+                            None => (*add, false),
+                        };
+                        result.affixes_mut(direction).push(Affix::new(
+                            flag_byte,
+                            *cross == "Y",
+                            compound_only,
+                            direction,
+                            condition,
+                            if *remove == "0" { "" } else { *remove },
+                            if add == "0" { "" } else { add },
+                        )?);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        // This grammar supports ONLYINCOMPOUND on linking affixes. A
+        // dictionary flag on a whole word requires different matching.
+        if only_in_compound.is_some_and(|flag| {
+            Some(flag) == result.compound_flag
+                || result.compound_flag.is_none()
+                || result.words.values().any(|flags| flags.contains(&flag))
+        }) {
+            return None;
+        }
+        result.sort_affixes();
+        Some(result)
+    }
+
+    fn affixes_mut(&mut self, direction: Direction) -> &mut Vec<Affix> {
+        match direction {
+            Direction::Prefix => &mut self.prefixes,
+            Direction::Suffix => &mut self.suffixes,
+        }
+    }
+
+    fn sort_affixes(&mut self) {
+        // A matching shorter prefix/suffix is visited before a longer one.
+        self.prefixes.sort_by(|a, b| a.add.cmp(&b.add));
+        self.suffixes
+            .sort_by(|a, b| a.add.bytes().rev().cmp(b.add.bytes().rev()));
     }
 
     fn find(&self, word: &str, flag: Option<u8>, position: Position) -> Option<&str> {
@@ -434,11 +561,33 @@ mod tests {
 
     #[test]
     fn recognized_stop_lexemes_are_removed_after_normalization() {
-        assert_eq!(lexize("bookings", "book\nbooking\n").unwrap(), Some(vec![]));
-        assert_eq!(lexize("rebook", "book\n").unwrap(), None);
-        assert_eq!(
-            lexize("footballklubber", "klubber\n").unwrap().unwrap(),
-            ["footballklubber", "foot", "ball", "football"]
-        );
+        for rules in [&SAMPLE, &HUNSPELL] {
+            let dictionary = rules.as_ref().unwrap();
+            let compiled = CompiledIspell {
+                dictionary,
+                stopwords: "book\nbooking\nklubber\n",
+            };
+            assert_eq!(lexize("bookings", &compiled).unwrap(), Some(vec![]));
+            assert_eq!(lexize("rebook", &compiled).unwrap(), None);
+            assert_eq!(
+                lexize("footballklubber", &compiled).unwrap().unwrap(),
+                ["footballklubber", "foot", "ball", "football"]
+            );
+        }
+    }
+
+    #[test]
+    fn default_hunspell_parser_rejects_unsupported_or_inconsistent_groups() {
+        for affixes in [
+            "FLAG long",
+            "FLAG num",
+            "COMPOUNDBEGIN B",
+            "AF 1\nAF A",
+            "SFX A Y 2\nSFX A 0 S .",
+            "SFX A Y 1\nSFX B 0 S .",
+            "SFX A Y 1\nSFX A 0 S/Z .",
+        ] {
+            assert!(Ispell::parse_hunspell(DICT, affixes).is_none(), "{affixes}");
+        }
     }
 }

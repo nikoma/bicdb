@@ -81,6 +81,12 @@ pub(crate) fn list_dictionaries(db: &BicDb) -> Result<Arc<Vec<AuthoredDictionary
         {
             db.require_sql_text_search_ispell_v1()?;
         }
+        if dictionaries
+            .iter()
+            .any(super::ispell::uses_default_hunspell)
+        {
+            db.require_sql_text_search_hunspell_default_v1()?;
+        }
         Ok(())
     })
 }
@@ -127,7 +133,11 @@ pub(crate) fn store_dictionary(db: &mut BicDb, dictionary: &AuthoredDictionary) 
         db.enable_sql_text_search_synonym_v1()?;
     }
     if dictionary.template == super::dictionary::ISPELL_TEMPLATE {
-        db.enable_sql_text_search_ispell_v1()?;
+        if super::ispell::uses_default_hunspell(dictionary) {
+            db.enable_sql_text_search_hunspell_default_v1()?;
+        } else {
+            db.enable_sql_text_search_ispell_v1()?;
+        }
     }
     store_object(db, DICTIONARIES, dictionary.oid, dictionary)
 }

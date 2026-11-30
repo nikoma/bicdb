@@ -890,7 +890,7 @@ pub(crate) fn eval_pg_int8_shift(
         let base = if let Some(db) = db {
             common_type_base_name(db, source)?
         } else {
-            canonical_type(source)
+            crate::pg_operators::canonical_type(source)
         };
         allowed &= base == "unknown"
             || crate::pg_casts::pg_cast_allows(

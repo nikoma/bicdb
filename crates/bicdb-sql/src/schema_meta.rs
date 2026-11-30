@@ -1837,24 +1837,44 @@ pub(crate) fn allocate_primary_key_name(
     table: &str,
     constraints: &[ConstraintSchema],
 ) -> String {
+    available_primary_key_names(db, namespace, table, constraints)
+        .next()
+        .expect("a finite index catalog cannot exhaust generated names")
+}
+
+pub(crate) fn allocate_partition_primary_key_name(
+    db: &BicDb,
+    namespace: &str,
+    table: &str,
+    constraints: &[ConstraintSchema],
+) -> Result<String> {
+    for name in available_primary_key_names(db, namespace, table, constraints) {
+        if !relation_namespace_occupied(db, namespace, &catalog_display_name(&name))? {
+            return Ok(name);
+        }
+    }
+    unreachable!("a finite relation catalog cannot exhaust generated names")
+}
+
+fn available_primary_key_names<'a>(
+    db: &BicDb,
+    namespace: &'a str,
+    table: &str,
+    constraints: &'a [ConstraintSchema],
+) -> impl Iterator<Item = String> + 'a {
     let preferred = default_primary_key_name(table);
     let indexes = index_definitions_shared(db);
-    let available = |name: &str| {
-        let storage = sql_index_storage_name(namespace, name);
-        !indexes
-            .iter()
-            .any(|index| index.name.eq_ignore_ascii_case(&storage))
-            && !constraints.iter().any(|constraint| {
-                constraint_name(constraint).eq_ignore_ascii_case(&catalog_display_name(name))
-            })
-    };
-    if available(&preferred) {
-        return preferred;
-    }
-    (1..)
-        .map(|suffix| format!("{preferred}{suffix}"))
-        .find(|name| available(name))
-        .expect("a finite index catalog cannot exhaust generated names")
+    std::iter::once(preferred.clone())
+        .chain((1..).map(move |suffix| format!("{preferred}{suffix}")))
+        .filter(move |name| {
+            let storage = sql_index_storage_name(namespace, name);
+            !indexes
+                .iter()
+                .any(|index| index.name.eq_ignore_ascii_case(&storage))
+                && !constraints.iter().any(|constraint| {
+                    constraint_name(constraint).eq_ignore_ascii_case(&catalog_display_name(name))
+                })
+        })
 }
 
 pub(crate) fn primary_key_index_definition_for_schema(
@@ -7730,11 +7750,23 @@ pub(crate) fn ordinary_index_names_in_namespace(
         if schema_namespace != namespace {
             continue;
         }
+        let primary = schema.primary_key_constraint_name();
+        // Generated primary keys of encoded tables retain the encoded table
+        // and append the suffix. Encoding the whole SQL index name yields a
+        // different key, so resolve this legacy form through its exact owner.
+        let derived_primary_matches = primary != logical
+            && catalog_display_name(&primary) == logical
+            && primary
+                .strip_prefix(&default_primary_key_name(&schema.name))
+                .is_some_and(|suffix| suffix.bytes().all(|byte| byte.is_ascii_digit()));
+        if (derived_primary_matches || identities.contains(&primary))
+            && !primary_key_columns_for_schema(schema).is_empty()
+        {
+            candidates.insert((primary, schema.name.clone()));
+        }
         for identity in &identities {
             let storage = sql_index_storage_name(namespace, identity);
-            if (!primary_key_columns_for_schema(schema).is_empty()
-                && schema.primary_key_constraint_name() == *identity)
-                || schema.constraints.iter().any(|constraint| matches!(constraint,
+            if schema.constraints.iter().any(|constraint| matches!(constraint,
                     ConstraintSchema::Unique { name, .. } | ConstraintSchema::UniqueWithNullPolicy { name, .. } | ConstraintSchema::Exclusion { name, .. } if name == identity))
                 || schema.indexes.iter().any(|index| &index.name == identity)
                 || definitions.iter().any(|index| index.name == storage && index.collection == schema.name)

@@ -3777,7 +3777,7 @@ struct PartitionOfSchema {
     bound: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     execution_version: Option<u32>,
-    /// An explicit ATTACH PARTITION connected the constraint-owned indexes.
+    /// The child and parent constraint-owned indexes are attached.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     primary_index_attached: bool,
 }

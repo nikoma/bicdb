@@ -3366,6 +3366,54 @@ fn postgres_attach_partition_is_metadata_only() {
 }
 
 #[test]
+fn postgres_partition_of_creates_an_attached_primary_index_in_the_child_namespace() {
+    let (_dir, mut db) = empty_test_db();
+    let mut session = SqlSession::new(&mut db);
+    session.execute("CREATE SCHEMA child_ns").unwrap();
+    session
+        .execute("CREATE TABLE child_ns.events_00_pkey (id int)")
+        .unwrap();
+    session
+        .execute(
+            "CREATE TABLE events (partition_id bigint, id bigint, PRIMARY KEY (id, partition_id))
+         PARTITION BY HASH (partition_id)",
+        )
+        .unwrap();
+    session
+        .execute(
+            "CREATE TABLE child_ns.events_00 PARTITION OF events
+         FOR VALUES WITH (MODULUS 2, REMAINDER 0)",
+        )
+        .unwrap();
+
+    let attached = session
+        .execute(
+            "SELECT child.relname, child.relispartition, parent.relname
+         FROM pg_catalog.pg_inherits i
+         JOIN pg_catalog.pg_class child ON child.oid = i.inhrelid
+         JOIN pg_catalog.pg_class parent ON parent.oid = i.inhparent
+         JOIN pg_catalog.pg_namespace ns ON ns.oid = child.relnamespace
+         WHERE ns.nspname = 'child_ns' AND parent.relname = 'events_pkey'",
+        )
+        .unwrap();
+    assert_eq!(
+        attached.rows,
+        vec![vec![
+            SqlValue::String("events_00_pkey1".into()),
+            SqlValue::Bool(true),
+            SqlValue::String("events_pkey".into()),
+        ]],
+    );
+    assert_eq!(
+        session
+            .execute("ALTER INDEX events_pkey ATTACH PARTITION child_ns.events_00_pkey1",)
+            .unwrap()
+            .command_complete_tag(),
+        "ALTER INDEX",
+    );
+}
+
+#[test]
 fn postgres_pg_get_partkeydef_renders_partition_key_definition() {
     let (_dir, mut db) = empty_test_db();
     let mut session = SqlSession::new(&mut db);

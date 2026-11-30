@@ -650,8 +650,37 @@ impl<'db> SqlSession<'db> {
             namespace_oid(&partition.partition_schema),
             &partition.partition_table,
         );
-        let primary_key_name = (!parent.has_hidden_primary_key())
-            .then(|| default_primary_key_name(&partition.partition_table));
+        let oracle = oracle::is_oracle_database(self.db_ref())?;
+        let parent_primary_columns = primary_key_columns_for_schema(&parent);
+        let mut constraints = parent.constraints.clone();
+        let primary_key_name = if oracle {
+            (!parent.has_hidden_primary_key())
+                .then(|| default_primary_key_name(&partition.partition_table))
+        } else if parent_primary_columns.is_empty() {
+            None
+        } else {
+            let name = allocate_partition_primary_key_name(
+                self.db_ref(),
+                &partition.partition_schema,
+                &partition.partition_table,
+                &constraints,
+            )?;
+            let parent_primary_name = parent.primary_key_constraint_name();
+            for constraint in &mut constraints {
+                if let ConstraintSchema::Unique {
+                    name: key, columns, ..
+                }
+                | ConstraintSchema::UniqueWithNullPolicy {
+                    name: key, columns, ..
+                } = constraint
+                {
+                    if *key == parent_primary_name && *columns == parent_primary_columns {
+                        *key = name.clone();
+                    }
+                }
+            }
+            Some(name)
+        };
         let child = TableSchema {
             comment: None,
             name: partition.partition_table,
@@ -662,7 +691,7 @@ impl<'db> SqlSession<'db> {
             primary_key_name,
             implicit_primary_key_name: None,
             indexes: Vec::new(),
-            constraints: parent.constraints.clone(),
+            constraints,
             rls_enabled: false,
             rls_forced: false,
             referential_checks_disabled: false,
@@ -670,7 +699,7 @@ impl<'db> SqlSession<'db> {
             owner: Some(current_user_from_gucs(&self.session_gucs)),
             partitioning: partition.partitioning,
             partition_of: Some(PartitionOfSchema {
-                primary_index_attached: false,
+                primary_index_attached: !oracle && !parent_primary_columns.is_empty(),
                 parent_table: partition.parent_table,
                 parent_schema: if parent.schema_name.is_empty() {
                     partition.parent_schema

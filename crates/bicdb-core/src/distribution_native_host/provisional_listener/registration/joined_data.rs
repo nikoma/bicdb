@@ -733,6 +733,16 @@ impl NativeMetadataControlHost {
 
 #[cfg(test)]
 impl NativeMetadataControlHost {
+    pub(in crate::distribution_native_host) fn test_hold_joined_hot_controller(
+        &self,
+        parent: &CancellationToken,
+    ) -> Result<initial_data::hot_recovery::NativeHotControllerTestHold<'_>> {
+        self.joined
+            .as_ref()
+            .and_then(|owner| owner.hot_recovery.as_ref())
+            .ok_or_else(|| invalid("test needs the joined hot recovery owner"))?
+            .hold_controller_for_test(parent)
+    }
     #[allow(clippy::type_complexity)]
     pub(in crate::distribution_native_host) fn test_joined_data_bindings(
         &self,

@@ -2392,8 +2392,9 @@ fn exercise_release(
         assert!(slot.no_effect_sha256.is_some());
     }
 
-    let process = budget(30_000);
+    let process = budget(60_000);
     target_control.retain_data_process(&process).unwrap();
+    let abort_budget = process.child_with_deadline(Instant::now() + Duration::from_secs(30));
     loop {
         let advanced = factory.database.try_read().is_some_and(|db| {
             db.native_range_prefix_observation(selected)
@@ -2406,7 +2407,7 @@ fn exercise_release(
             break;
         }
         assert!(
-            process.check().is_ok(),
+            abort_budget.check().is_ok(),
             "joint NoData recovery did not resolve its native slot: {:?}",
             target_control.joined_data_status()
         );
@@ -2423,7 +2424,7 @@ fn exercise_release(
                 break;
             }
             Err(error) => assert!(
-                process.check().is_ok(),
+                abort_budget.check().is_ok(),
                 "joint NoData recovery did not restore Strong service: {error}, {:?}",
                 target_control.joined_data_status()
             ),
@@ -2443,5 +2444,74 @@ fn exercise_release(
         original_gateway.get_strong("items", &fresh_key).unwrap(),
         Some(payload)
     );
+
+    let pending_key = super::data_tests::new_key(&committed, selected, "joint-post-wal");
+    let pending_id = crate::cluster_event_record_id("items", &pending_key).unwrap();
+    let pending_payload = serde_json::json!({"committed_before_native_receipt": true});
+    let held = target_control
+        .test_hold_joined_hot_controller(&budget(1000))
+        .unwrap();
+    let pending_index = {
+        let db = factory.database.read();
+        let before = db.native_range_prefix_observation(selected).unwrap();
+        let mut transaction = db.begin_transaction().unwrap();
+        transaction
+            .insert(
+                crate::CLUSTER_EVENTS_COLLECTION,
+                crate::Record::new(pending_id).with_metadata(pending_payload.clone()),
+            )
+            .unwrap();
+        BicDb::test_reject_next_native_after_local_wal();
+        let error = transaction.commit().unwrap_err();
+        assert!(
+            error.to_string().contains("post-WAL/pre-native-prefix"),
+            "{error}"
+        );
+        let failed = db.native_range_prefix_observation(selected).unwrap();
+        assert_eq!(failed.native_applied_index, before.native_applied_index);
+        assert_eq!(failed.materialized_pending_index, None);
+        let index = failed
+            .pending_command_index
+            .expect("the committed command left an actual Pending");
+        assert_eq!(
+            Some(index),
+            before.native_applied_index.map(|index| index + 1)
+        );
+        index
+    };
+    drop(held);
+    let forward_budget = process.child_with_deadline(Instant::now() + Duration::from_secs(30));
+    loop {
+        let advanced = factory.database.try_read().is_some_and(|db| {
+            db.native_range_prefix_observation(selected)
+                .is_ok_and(|prefix| {
+                    prefix.native_applied_index == Some(pending_index)
+                        && prefix.pending_command_index.is_none()
+                })
+        });
+        if advanced {
+            break;
+        }
+        assert!(
+            forward_budget.check().is_ok(),
+            "joint forward recovery did not materialize the original command: {:?}",
+            target_control.joined_data_status()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    loop {
+        match original_gateway.get_strong("items", &pending_key) {
+            Ok(value) => {
+                assert_eq!(value, Some(pending_payload));
+                break;
+            }
+            Err(error) => assert!(
+                forward_budget.check().is_ok(),
+                "joint forward recovery did not restore Strong service: {error}, {:?}",
+                target_control.joined_data_status()
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
     process.cancel();
 }

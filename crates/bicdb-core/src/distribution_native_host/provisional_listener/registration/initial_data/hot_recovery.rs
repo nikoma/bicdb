@@ -544,11 +544,6 @@ impl NativeHotRecoveryMaintenance {
                 )
             })?
         };
-        if no_effect_sha256.is_none() && decision.is_some() {
-            return Err(invalid(
-                "protected joint Pending requires committed-prefix recovery",
-            ));
-        }
         let purpose =
             decision
                 .as_ref()
@@ -599,9 +594,20 @@ impl NativeHotRecoveryMaintenance {
             .database
             .try_read()
             .ok_or_else(|| invalid("hot candidate actual DB busy"))?;
-        self.host
-            .require_for_coordinator(&db, range, &self.coordinator)?;
         let prefix = db.native_range_prefix_observation(range.id)?;
+        if prefix.pending_command_index.is_some() && !self.source.reopened {
+            // A native Pending may coexist with the original enrolled route.
+            // This is candidate discovery and grants no range operation.
+            service.with_writer_data_domain_store(&db, |store| {
+                let writer = store.native_writer_host_state()?;
+                self.host
+                    .require_data_domain_origin(&db, &self.coordinator, &writer)?;
+                writer.require_range(range)
+            })?;
+        } else {
+            self.host
+                .require_for_coordinator(&db, range, &self.coordinator)?;
+        }
         if self.source.registered_joined {
             let reason = if prefix.invalidated {
                 Some("native_prefix_invalidated")
@@ -2022,7 +2028,7 @@ pub(crate) struct NativeHotControllerTestHold<'a> {
 }
 #[cfg(test)]
 impl NativeHotRecoveryMaintenance {
-    pub(super) fn hold_controller_for_test(
+    pub(in crate::distribution_native_host::provisional_listener::registration) fn hold_controller_for_test(
         &self,
         parent: &CancellationToken,
     ) -> Result<NativeHotControllerTestHold<'_>> {

@@ -649,6 +649,40 @@ fn split_operator_names_and_json_table_clauses() {
 }
 
 #[test]
+fn json_table_column_names_share_one_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db =
+        BicDb::open_with_config(dir.path(), DbConfig::default().with_fsync(false)).unwrap();
+    let cases = [
+        (
+            r#"SELECT * FROM JSON_TABLE(jsonb'"1.23"', '$.a' COLUMNS (js2 int path '$', js2 int path '$'))"#,
+            "js2",
+        ),
+        (
+            "SELECT * FROM JSON_TABLE('[9]', '$[*]' COLUMNS (item FOR ORDINALITY, NESTED PATH '$' COLUMNS (ITEM int PATH '$')))",
+            "item",
+        ),
+    ];
+    for (sql, name) in cases {
+        let diagnostic = format!("duplicate JSON_TABLE column or path name: {name}");
+        let (state, message) = error(&mut SqlSession::new(&mut db), sql);
+        assert_eq!(state, "42712");
+        assert!(message.contains(&diagnostic), "{message}");
+        let describe = bicdb_sql::infer_query_result_columns_for_describe(&db, sql).unwrap_err();
+        assert_eq!(describe.sqlstate(), "42712");
+        assert!(describe.to_string().contains(&diagnostic), "{describe}");
+    }
+    let mut session = SqlSession::new(&mut db);
+    assert_eq!(
+        rows(
+            &mut session,
+            r#"SELECT * FROM JSON_TABLE('[9]', '$[*]' COLUMNS (item FOR ORDINALITY, NESTED PATH '$' COLUMNS ("ITEM" int PATH '$')))"#,
+        ),
+        strings(&[&["1", "9"]])
+    );
+}
+
+#[test]
 fn datetime_special_values_zones_and_templates() {
     with_session(|s| {
         s.execute("SET timezone = 'America/Los_Angeles'").unwrap();

@@ -4318,7 +4318,7 @@ impl<'db> SqlSession<'db> {
         let parse_sql = options
             .as_ref()
             .map_or(sql, |(stripped, _)| stripped.as_str());
-        let statements = parse_session_statements(self.db_ref(), parse_sql)
+        let statements = parse_session_statements(self.db_ref(), parse_sql, false)
             .map_err(|_| read_only::violation())?;
         if statements.len() > 1 {
             return self.execute_statement_list(&statements);
@@ -4847,12 +4847,15 @@ impl<'db> SqlSession<'db> {
             self.apply_transaction_deferrability(deferrable)?;
             return Ok(result);
         }
-        if crate::statement_cache::statement_is_cacheable(sql) {
+        let authored = self.column_references_checkable();
+        if (authored || !crate::json_table::mentions_json_table(sql))
+            && crate::statement_cache::statement_is_cacheable(sql)
+        {
             if let Some(result) = self.execute_cached_statements(sql)? {
                 return Ok(result);
             }
         }
-        let statements = match parse_session_statements(self.db_ref(), sql) {
+        let statements = match parse_session_statements(self.db_ref(), sql, authored) {
             Ok(statements) => statements,
             Err(error) => return self.execute_split_statements_with_raw_fallback(sql, error),
         };

@@ -146,13 +146,17 @@ pub(crate) fn changed_parent_update_keys(
 }
 
 pub(crate) fn parse_profiled_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
-    let mut statements = parse_statements(sql)?;
+    let mut statements = parse_statements_with_session(sql, None, Some(db))?;
     fold_profiled_select_aliases(db, &mut statements)?;
     Ok(statements)
 }
 
-pub(crate) fn parse_session_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
-    let mut statements = parse_statements_with_session(sql, Some(db))?;
+pub(crate) fn parse_session_statements(
+    db: &BicDb,
+    sql: &str,
+    authored: bool,
+) -> Result<Vec<Statement>> {
+    let mut statements = parse_statements_with_session(sql, Some(db), authored.then_some(db))?;
     fold_profiled_select_aliases(db, &mut statements)?;
     Ok(statements)
 }
@@ -228,15 +232,20 @@ pub(crate) fn fold_profiled_select_aliases(
 }
 
 pub(crate) fn parse_statements(sql: &str) -> Result<Vec<Statement>> {
-    parse_statements_with_session(sql, None)
+    parse_statements_with_session(sql, None, None)
 }
 
-fn parse_statements_with_session(sql: &str, session_db: Option<&BicDb>) -> Result<Vec<Statement>> {
+fn parse_statements_with_session(
+    sql: &str,
+    session_db: Option<&BicDb>,
+    authored_db: Option<&BicDb>,
+) -> Result<Vec<Statement>> {
     #[cfg(test)]
     SQL_PARSE_STATEMENT_CALLS.with(|calls| *calls.borrow_mut() += 1);
 
     ensure_parser_stack_margin();
     reject_oversized_sql(sql)?;
+    let authored_db = authored_db.filter(|_| crate::json_table::mentions_json_table(sql));
     let atomic = crate::sql_atomic_body::lower(sql);
     let sql = atomic.as_ref().map_or(sql, |lowered| lowered.sql.as_str());
     let recursive = crate::recursive_search_cycle::lower(sql);
@@ -313,6 +322,10 @@ fn parse_statements_with_session(sql: &str, session_db: Option<&BicDb>) -> Resul
     crate::similar_to::rewrite_similar_to(&mut statements);
     resolve_pg_typeof_unknown_literals(&mut statements);
     crate::parse_compat_postfix::bind_jsonpath_named_args(&mut statements)?;
+    // Catalog and legacy routine text retain their original lowering behavior.
+    if let Some(db) = authored_db {
+        crate::json_table::validate_authored_columns(db, &statements)?;
+    }
     crate::json_table::rewrite_json_tables(&mut statements)?;
     Ok(statements)
 }

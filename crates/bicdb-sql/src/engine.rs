@@ -131,6 +131,9 @@ fn parse_inference_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
     if sql_for_parse.contains(crate::xml::XMLTABLE_DUPLICATE_NAMESPACE) {
         crate::xml::validate_xmltable_namespaces(&statements)?;
     }
+    if crate::json_table::mentions_json_table(sql) {
+        crate::json_table::validate_authored_columns(db, &statements)?;
+    }
     fold_profiled_select_aliases(db, &mut statements)?;
     oracle::lock_waits::validate(db, &statements)?;
     Ok(statements)

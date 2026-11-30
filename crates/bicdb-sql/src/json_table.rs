@@ -11,7 +11,7 @@
 use crate::*;
 use sqlparser::ast::{
     DataType, JsonTableColumn, JsonTableColumnErrorHandling, JsonTableNamedColumn, TableAlias,
-    TableFactor, VisitMut, VisitorMut,
+    TableFactor, Visit, VisitMut, Visitor, VisitorMut,
 };
 use std::ops::ControlFlow;
 
@@ -268,6 +268,67 @@ fn json_table_subquery(
     }
 }
 
+fn require_unique_columns(columns: &[JsonTableColumn], names: &mut BTreeSet<String>) -> Result<()> {
+    for column in columns {
+        let name = match column {
+            JsonTableColumn::Named(column) => &column.name,
+            JsonTableColumn::ForOrdinality(name) => name,
+            JsonTableColumn::Nested(nested) => {
+                require_unique_columns(&nested.columns, names)?;
+                continue;
+            }
+        };
+        let name = if name.quote_style.is_some() {
+            name.value.clone()
+        } else {
+            name.value.to_ascii_lowercase()
+        };
+        if !names.insert(name.clone()) {
+            return Err(SqlError::data_exception(
+                "42712",
+                format!("duplicate JSON_TABLE column or path name: {name}"),
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_authored_columns(db: &BicDb, statements: &[Statement]) -> Result<()> {
+    struct Columns<'a>(&'a BicDb);
+    impl Visitor for Columns<'_> {
+        type Break = SqlError;
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<SqlError> {
+            if let TableFactor::JsonTable { columns, .. } = factor {
+                match oracle::is_oracle_database(self.0) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if let Err(error) = require_unique_columns(columns, &mut BTreeSet::new()) {
+                            return ControlFlow::Break(error);
+                        }
+                    }
+                    Err(error) => return ControlFlow::Break(error),
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    for statement in statements {
+        if let ControlFlow::Break(error) = statement.visit(&mut Columns(db)) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn mentions_json_table(sql: &str) -> bool {
+    sql.as_bytes()
+        .windows(10)
+        .any(|part| part.eq_ignore_ascii_case(b"json_table"))
+}
+
 struct JsonTableRewriter {
     error: Option<SqlError>,
 }
@@ -434,4 +495,25 @@ pub(crate) fn rewrite_json_tables(statements: &mut [Statement]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn legacy_parser_still_lowers_raw_json_table_definitions() {
+        let statements = crate::parse_statements(
+            "SELECT first FROM JSON_TABLE('[9]', '$[*]' COLUMNS (first int PATH '$', x int PATH '$', x FOR ORDINALITY))",
+        )
+        .unwrap();
+        let [sqlparser::ast::Statement::Query(query)] = statements.as_slice() else {
+            panic!("expected query");
+        };
+        let sqlparser::ast::SetExpr::Select(select) = query.body.as_ref() else {
+            panic!("expected select");
+        };
+        assert!(matches!(
+            select.from[0].relation,
+            sqlparser::ast::TableFactor::Derived { .. }
+        ));
+    }
 }

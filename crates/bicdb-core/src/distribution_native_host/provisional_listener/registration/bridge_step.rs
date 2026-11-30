@@ -646,6 +646,45 @@ pub(super) fn require_committed_bridge_decision<'a>(
     Ok(range)
 }
 
+/// Scheduling only. The observer must still prove a fresh release from the
+/// target's actual open generation after the existing APP has drained.
+fn may_take_release_observation_turn(
+    fresh: &BridgeStepOwn,
+    peer: &MetadataReadParticipant,
+    request: &NativeJointHandoffStepRequestV1,
+    release: &NativeJointMemberRelease,
+) -> Result<bool> {
+    use crate::distribution::NativeJointHandoffStageV1::AwaitingActivation;
+    use crate::distribution_native_read::canonical_range;
+
+    let data = release.data();
+    let target = release.local_node_id();
+    if !fresh.coordinator
+        || fresh.own.metadata_leader_id() != peer.node_id()
+        || data.new_members().contains_key(peer.node_id())
+        || !release.bridge().uses_protected_release_observation()
+        || target != &data.activation_range().leader
+        || data.old_members().contains_key(target)
+    {
+        return Ok(false);
+    }
+    let topology = fresh.own.committed_topology(fresh.business)?;
+    let awaiting = topology
+        .relocations
+        .get(&request.relocation_id)
+        .is_some_and(|relocation| {
+            &relocation.target == target
+                && relocation
+                    .native_joint_handoff_v1
+                    .as_ref()
+                    .is_some_and(|record| record.stage() == AwaitingActivation)
+        });
+    Ok(awaiting
+        && topology.range_by_id(request.range_id).is_some_and(|range| {
+            canonical_range(range) == canonical_range(data.activation_range())
+        }))
+}
+
 /// Read-only PREPARATION phase observation of this member's retained custody.
 /// A member that retained nothing has nothing to attest and refuses.
 pub(super) fn observe_bridge_phase(
@@ -720,9 +759,12 @@ pub(super) fn observe_bridge_phase(
             "joint bridge phase observer is outside the committed NEW member set",
         ));
     }
-    let outside_coordinator = fresh.coordinator
-        && fresh.own.metadata_leader_id() == peer.node_id()
-        && !data.new_members().contains_key(peer.node_id());
+    let needs_origin_turn = match &retained {
+        Retained::Release(release, true) if kind == NativeJointBridgePhaseKindV1::Release => {
+            may_take_release_observation_turn(&fresh, peer, request, release)?
+        }
+        _ => false,
+    };
     let BridgeStepOwn { own, business, .. } = fresh;
     // The reported window counts from `served_from`, the instant this
     // member began serving the request. The observer adds it to the instant
@@ -750,43 +792,17 @@ pub(super) fn observe_bridge_phase(
             // holds (bridge and activation) and reports itself NOT released,
             // with no writer audit: its freeze may already be dropped and
             // armed, but no window of its own confirmed that yet.
-            let target = release.local_node_id();
-            let needs_origin_turn = kind == NativeJointBridgePhaseKindV1::Release
-                && outside_coordinator
+            let mut facts = if kind == NativeJointBridgePhaseKindV1::WriterAudit
                 && release_confirmed
-                && release.bridge().uses_protected_release_observation()
-                && target == &release.data().activation_range().leader
-                && !release.data().old_members().contains_key(target)
-                && {
-                    use crate::distribution::NativeJointHandoffStageV1::AwaitingActivation;
-                    let topology = own.committed_topology(business)?;
-                    let awaiting = topology
-                        .relocations
-                        .get(&request.relocation_id)
-                        .is_some_and(|relocation| {
-                            &relocation.target == target
-                                && relocation
-                                    .native_joint_handoff_v1
-                                    .as_ref()
-                                    .is_some_and(|record| record.stage() == AwaitingActivation)
-                        });
-                    awaiting
-                        && topology.range_by_id(request.range_id).is_some_and(|range| {
-                            use crate::distribution_native_read::canonical_range;
-                            canonical_range(range)
-                                == canonical_range(release.data().activation_range())
-                        })
-                };
-            let mut facts =
-                if kind == NativeJointBridgePhaseKindV1::WriterAudit && release_confirmed {
-                    // This member's own audit is DATA that the observing member
-                    // validates independently.
-                    release.observe_fresh_writer_audit_phase(own, business, token)?
-                } else if needs_origin_turn {
-                    release.observe_fresh_release_with_origin_handoff(own, business, token)?
-                } else {
-                    release.observe_fresh_release_phase(own, business, token, true)?
-                };
+            {
+                // This member's own audit is DATA that the observing member
+                // validates independently.
+                release.observe_fresh_writer_audit_phase(own, business, token)?
+            } else if needs_origin_turn {
+                release.observe_fresh_release_with_origin_handoff(own, business, token, false)?
+            } else {
+                release.observe_fresh_release_phase(own, business, token, true)?
+            };
             if !release_confirmed {
                 facts.released_generation = None;
                 facts.writer_audit = None;
@@ -2062,6 +2078,7 @@ impl NativeBridgeHostCommands {
 pub(super) fn accept_member_host_command(
     steps: &NativeBridgeMemberSteps,
     commands: &NativeBridgeHostCommands,
+    peer: &MetadataReadParticipant,
     request: &NativeJointHandoffStepRequestV1,
     fresh: BridgeStepOwn,
     token: &CancellationToken,
@@ -2089,10 +2106,17 @@ pub(super) fn accept_member_host_command(
                     "joint bridge host command retained another operation's outcome",
                 ));
             }
-            // An identical retry: this member's actual armed generation,
-            // re-read under its own lock by a fresh release observation.
+            // DATA can accept APPs before the coordinator receives this
+            // retained result. Give the exact held release one turn after
+            // an already admitted APP, then perform the same fresh proof.
+            let needs_origin_turn = request.operation.target_serve()
+                && may_take_release_observation_turn(&fresh, peer, request, &release)?;
             let BridgeStepOwn { own, business, .. } = fresh;
-            let facts = release.observe_fresh_release_phase(own, business, token, false)?;
+            let facts = if needs_origin_turn {
+                release.observe_fresh_release_with_origin_handoff(own, business, token, true)?
+            } else {
+                release.observe_fresh_release_phase(own, business, token, false)?
+            };
             if facts.released_generation != Some(generation) {
                 return Err(invalid(
                     "joint bridge host command retained generation is absent or changed",

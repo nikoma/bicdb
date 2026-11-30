@@ -572,6 +572,7 @@ impl NativeJointMemberRelease {
         metadata: crate::distribution_consensus::HostMetadataReadObservation,
         business: Uuid,
         parent: &crate::CancellationToken,
+        retained_target_serve: bool,
     ) -> Result<NativeJointReleasePhaseFacts> {
         let request = self.bound(parent).child_with_deadline(metadata.deadline());
         request.check()?;
@@ -590,12 +591,18 @@ impl NativeJointMemberRelease {
                 }
                 actual.reserve_released_joint_observation(original, &request)
             })?;
-        // The wait carries no owner, service, DB or journal latch. A miss
-        // falls through to the existing strict observation and its refusal.
-        let wait = request.child_with_deadline(Instant::now() + RELEASE_FACT_SERVICE_WAIT);
+        // The wait carries no owner, service, DB or journal latch. A status
+        // replay can use the remainder of its original request/metadata
+        // budget to drain an APP; ordinary phase observations retain their
+        // shorter bound and may still need to fit a remote all-member window.
+        let wait = if retained_target_serve {
+            request.clone()
+        } else {
+            request.child_with_deadline(Instant::now() + RELEASE_FACT_SERVICE_WAIT)
+        };
         let _turn = turn.filter(|turn| turn.wait_quiescent(&wait).is_ok());
         request.check()?;
-        self.observe_fresh_release_phase(metadata, business, &request, true)
+        self.observe_fresh_release_phase(metadata, business, &request, !retained_target_serve)
     }
 
     /// The same read-only RELEASE observation, additionally carrying this

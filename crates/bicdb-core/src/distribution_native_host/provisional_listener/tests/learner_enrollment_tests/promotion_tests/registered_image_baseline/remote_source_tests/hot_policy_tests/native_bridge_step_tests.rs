@@ -2181,12 +2181,8 @@ fn exercise_release(
     );
     // The outside coordinator must yield to an already admitted append on
     // the target, even before that append has written a Pending record.
-    let mutation = factory
-        .database
-        .read()
-        .range_mutation_gate()
-        .try_enter(selected)
-        .unwrap();
+    let gate = factory.database.read().range_mutation_gate();
+    let mutation = gate.try_enter(selected).unwrap();
     let refused = exchange(
         &all_clients[0],
         &target,
@@ -2201,7 +2197,49 @@ fn exercise_release(
             .contains("released joint observation is busy"),
         "{error}"
     );
-    drop(mutation);
+    // A retained TargetServe reply can use its remaining budget to drain the
+    // existing mutation. It must still prove the release after the real
+    // preexisting permit has been dropped.
+    std::thread::scope(|scope| {
+        let replay_budget = budget(5000);
+        let deadline = replay_budget.deadline().unwrap();
+        let replay = scope.spawn(|| {
+            exchange_with_parent(
+                &all_clients[0],
+                &target,
+                data,
+                target_serve_operation(data),
+                ledger,
+                replay_budget,
+            )
+        });
+        loop {
+            match gate.try_enter_native_origin(selected) {
+                Ok(newcomer) => drop(newcomer),
+                Err(error) => {
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("native origin must yield to a live release observation"),
+                        "{error}"
+                    );
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline && !replay.is_finished(),
+                "retained TargetServe did not reserve an observation turn"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !replay.is_finished(),
+            "an active mutation cannot certify release"
+        );
+        drop(mutation);
+        let outcome = replay.join().unwrap().unwrap();
+        assert_eq!(outcome.outcome(), &served);
+    });
     let observed = exchange(
         &all_clients[0],
         &target,

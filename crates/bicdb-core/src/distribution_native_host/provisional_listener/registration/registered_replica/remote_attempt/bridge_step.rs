@@ -80,7 +80,7 @@ impl NativeRegisteredReplicaAdmission {
                     .host_commands
                     .upgrade()
                     .ok_or_else(|| invalid("joint bridge step original host command slot ended"))?;
-                accept_member_host_command(&steps, &commands, request, fresh, token)?
+                accept_member_host_command(&steps, &commands, peer, request, fresh, token)?
             }
             StepOperation::BridgePrepare { .. } => {
                 self.prepare_registered_bridge(&backend, &steps, request, fresh, token)?

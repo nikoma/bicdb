@@ -1713,24 +1713,18 @@ impl ClusterDataNodeService {
             role.local_member_incarnation(),
         )?;
         native.require_current(&db)?;
-        let entry = self.range_writes.observe_fenced_recovery_history(
+        let history = self.range_writes.observe_fenced_history_with_freeze(
+            &db,
             role,
             &native,
             scope,
+            frozen,
             request.index,
         )?;
-        let sparse_decision = request
-            .index
-            .map(|index| {
-                self.range_writes
-                    .sparse_historical_projection(scope, index, &native)
-            })
-            .transpose()?
-            .flatten();
         // One complete body per bounded response. A raw irreversible entry is
         // already a durable decision; otherwise retain the independent sparse
         // decision instead of presenting a mere raw Prepared state.
-        let (entry, sparse_decision) = match (entry, sparse_decision) {
+        let (entry, sparse_decision) = match (history.entry, history.sparse) {
             (Some(entry), Some(sparse)) => {
                 if entry.command != *sparse.command() || entry.state == RangeWriteState::Aborted {
                     return Err(data_error(
@@ -1766,14 +1760,7 @@ impl ClusterDataNodeService {
             index: request.index,
             entry,
             sparse_decision,
-            current_certification: request
-                .index
-                .map(|index| {
-                    self.range_writes
-                        .historical_certification_observation(scope, index)
-                })
-                .transpose()?
-                .flatten(),
+            current_certification: history.certification,
         };
         cancellation.check()?;
         role.require_scope(scope)?;

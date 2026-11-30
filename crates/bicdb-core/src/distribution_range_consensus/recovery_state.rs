@@ -10,6 +10,12 @@ mod registered_closed;
 
 pub(super) const MAX_RECOVERY_FENCES: usize = 65_536;
 
+pub(crate) struct FencedRecoveryHistory {
+    pub(crate) entry: Option<RangeWriteLogEntry>,
+    pub(crate) sparse: Option<SparseHistoricalDecisionProjection>,
+    pub(crate) certification: Option<HistoricalRangeCertification>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecoveryFenceScope {
@@ -1260,8 +1266,60 @@ impl RangeWriteStore {
         scope: &RecoveryFenceScope,
         index: Option<u64>,
     ) -> Result<Option<RangeWriteLogEntry>> {
-        self.require_durable_recovery_catalog()?;
         self.require_no_image_install(scope.range_id)?;
+        self.read_active_recovery_history(role, native, scope, index)
+    }
+
+    pub(crate) fn observe_fenced_history_with_freeze(
+        &self,
+        db: &crate::BicDb,
+        role: &crate::distribution_range_recovery::RecoveryObservationRoleAdmission,
+        native: &NativeRecoveryAdmission,
+        scope: &RecoveryFenceScope,
+        frozen: &crate::distribution_range_mutation::FrozenRangeMutationPermit,
+        index: Option<u64>,
+    ) -> Result<FencedRecoveryHistory> {
+        self.require_recovery_scope_image_idle(scope, Some((db, frozen)))?;
+        if matches!(
+            scope.purpose,
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) && self
+            .selected_current_joint_scope(scope.range_id)?
+            .is_none_or(|current| !current.same_session(scope))
+        {
+            return Err(range_write_error(
+                "joint history observation changed the selected fence",
+            ));
+        }
+        let entry = self.read_active_recovery_history(role, native, scope, index)?;
+        let (sparse, certification) = if let Some(index) = index {
+            (
+                self.sparse_historical_projection_in_active_scope(scope, index, native)?,
+                self.catalog.recovery_fences[&scope.range_id]
+                    .historical_certifications
+                    .get(&index)
+                    .cloned(),
+            )
+        } else {
+            (None, None)
+        };
+        role.require_scope(scope)?;
+        self.require_recovery_scope_image_idle(scope, Some((db, frozen)))?;
+        Ok(FencedRecoveryHistory {
+            entry,
+            sparse,
+            certification,
+        })
+    }
+
+    fn read_active_recovery_history(
+        &self,
+        role: &crate::distribution_range_recovery::RecoveryObservationRoleAdmission,
+        native: &NativeRecoveryAdmission,
+        scope: &RecoveryFenceScope,
+        index: Option<u64>,
+    ) -> Result<Option<RangeWriteLogEntry>> {
+        self.require_durable_recovery_catalog()?;
         role.require_scope(scope)?;
         role.require_native_identity(native)?;
         if !self.fsync

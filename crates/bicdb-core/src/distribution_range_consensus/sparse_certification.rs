@@ -444,13 +444,12 @@ impl RangeWriteStore {
         self.persist_recovery_catalog_with(write)?;
         Ok(marker)
     }
-    pub(crate) fn sparse_historical_projection(
+    pub(super) fn sparse_historical_projection_in_active_scope(
         &self,
         scope: &RecoveryFenceScope,
         index: u64,
         native: &crate::db::NativeRecoveryAdmission,
     ) -> Result<Option<SparseHistoricalDecisionProjection>> {
-        self.require_persisted_recovery_scope(scope)?;
         validate_sparse_catalog(&self.catalog)?;
         let Some(record) = self
             .catalog

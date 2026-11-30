@@ -852,7 +852,12 @@ impl RangeRecoveryRuntime {
         let token = token.child_with_deadline(role.deadline());
         // This cannot create/refresh a durable fence; the service below must
         // find the exact already-persisted session and native DB incarnation.
-        {
+        let frozen = if matches!(
+            scope.purpose,
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            self.source_capture_freeze(scope)?
+        } else {
             let service = loop {
                 token.check()?;
                 if let Some(service) = self.service.try_lock_for(LATCH_POLL) {
@@ -860,8 +865,9 @@ impl RangeRecoveryRuntime {
                 }
             };
             service.require_persisted_recovery_scope(scope)?;
-        }
-        let frozen = self.frozen(scope, &token, false)?;
+            drop(service);
+            self.frozen(scope, &token, false)?
+        };
         let service = loop {
             token.check()?;
             if let Some(service) = self.service.try_lock_for(LATCH_POLL) {

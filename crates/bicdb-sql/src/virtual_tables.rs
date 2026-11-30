@@ -6608,9 +6608,8 @@ pub(crate) fn first_order_field(query: &Query) -> Result<Option<(IndexField, boo
         // the materialized multi-key sorter when secondary keys are present.
         return Ok(None);
     };
-    if VectorOrder::from_expr(&order.expr)?.is_some() {
-        return Ok(None);
-    }
+    // This matcher accepts B-tree fields only. Distance expressions go
+    // through their dedicated typed planner or the ordinary row evaluator.
     let Ok(field) = predicate_index_field_from_expr(&order.expr) else {
         return Ok(None);
     };

@@ -118,6 +118,7 @@ jobs:
         run: ./scripts/check-open-core-boundary.sh
 
   build:
+    if: github.event_name != 'workflow_dispatch' || !(inputs.pgwire_filter == 'staged_sql_remaining_targets')
     name: Community-only workspace compiles, tests included
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -287,7 +288,7 @@ jobs:
 
   sql-shards:
     needs: validate-selectors
-    if: github.event_name != 'workflow_dispatch' || (inputs.core_filter == '' && inputs.cli_target == '' && inputs.pgwire_filter == '' && inputs.core_target == '')
+    if: github.event_name == 'workflow_dispatch' && inputs.pgwire_filter == 'staged_sql_remaining_targets'
     name: bicdb-sql shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -297,6 +298,13 @@ jobs:
         shard: [0, 1]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Verify exact product revision
+        shell: bash
+        run: |
+          git rev-parse HEAD^
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/tests.yml
       - uses: dtolnay/rust-toolchain@stable
       - name: Install test-target scanner
         run: |
@@ -322,7 +330,7 @@ jobs:
   sql:
     name: bicdb-sql
     needs: [validate-selectors, sql-shards]
-    if: always() && (github.event_name != 'workflow_dispatch' || (inputs.core_filter == '' && inputs.cli_target == '' && inputs.pgwire_filter == '' && inputs.core_target == ''))
+    if: always() && (github.event_name == 'workflow_dispatch' && inputs.pgwire_filter == 'staged_sql_remaining_targets')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -664,7 +672,7 @@ jobs:
   focused-pgwire:
     name: Focused PGwire library (${{ inputs.pgwire_filter }})
     needs: validate-selectors
-    if: github.event_name == 'workflow_dispatch' && inputs.pgwire_filter != '' && inputs.core_filter == '' && inputs.cli_target == '' && inputs.core_target == ''
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:

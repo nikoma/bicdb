@@ -630,12 +630,12 @@ impl NativeJointOpenAdmission {
         }
         Ok(())
     }
-    /// Whether this admission's first window passed its commit point.
-    #[cfg(feature = "tls-replication")]
+    /// Whether this admission's remote first window passed its commit point.
     pub(crate) fn passed_commit_point(&self) -> bool {
         match &self.backing {
+            #[cfg(feature = "tls-replication")]
             OpenBacking::Remote(remote) => remote.passed_commit_point(),
-            _ => false,
+            OpenBacking::Local { .. } => false,
         }
     }
     pub(crate) fn has_fresh_open_phase(&self) -> bool {

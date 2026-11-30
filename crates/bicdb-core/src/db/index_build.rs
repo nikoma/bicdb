@@ -2,6 +2,70 @@
 //! unchanged — a separate `impl` block on the same type.
 use super::*;
 
+#[cfg(test)]
+mod planner_stats_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_planner_stats_stay_unbound_after_analyze_and_reopen() {
+        for mode in [StorageMode::EmbeddedMemory, StorageMode::ServerPaged] {
+            let directory = tempfile::tempdir().unwrap();
+            let config = DbConfig::default().with_fsync(true).with_storage_mode(mode);
+            let root = directory.path();
+            let mut db = BicDb::open_with_config(root, config.clone()).unwrap();
+            db.create_collection("items").unwrap();
+            db.create_collection("orphan").unwrap();
+            db.analyze_collection("orphan").unwrap();
+            db.drop_collection("orphan").unwrap();
+            db.close().unwrap();
+
+            let stats_path = root.join(DEFAULT_PLANNER_STATS);
+            let mut sidecar: Value =
+                serde_json::from_slice(&fs::read(&stats_path).unwrap()).unwrap();
+            let legacy = serde_json::json!({
+                "items": {
+                    "collection": "items",
+                    "row_count": 42,
+                    "analyzed_at_unix_ms": 0,
+                    "unknown_legacy_field": "preserved"
+                }
+            });
+            sidecar["tables"] = legacy.clone();
+            let original_bytes = serde_json::to_vec(&sidecar).unwrap();
+            fs::write(&stats_path, &original_bytes).unwrap();
+
+            let mut db = BicDb::open_with_config(root, config.clone()).unwrap();
+            assert!(db.planner_stats().tables.is_empty());
+            assert_eq!(fs::read(&stats_path).unwrap(), original_bytes);
+            db.create_collection("orphan").unwrap();
+            assert!(db.table_statistics("orphan").is_none());
+            db.analyze_collection("items").unwrap();
+            let bytes = fs::read(&stats_path).unwrap();
+            let sidecar: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(sidecar["legacy_tables"], legacy);
+            assert!(sidecar.get("tables").is_none());
+            assert!(serde_json::from_slice::<PlannerStatsCatalog>(&bytes)
+                .unwrap()
+                .tables
+                .is_empty());
+            db.rename_collection("items", "renamed").unwrap();
+            assert_eq!(
+                db.table_statistics("renamed").unwrap().collection,
+                "renamed"
+            );
+            db.close().unwrap();
+
+            let db = BicDb::open_with_config(root, config).unwrap();
+            assert!(db.table_statistics("orphan").is_none());
+            assert!(db.table_statistics("items").is_none());
+            assert_eq!(
+                db.table_statistics("renamed").unwrap().collection,
+                "renamed"
+            );
+        }
+    }
+}
+
 impl BicDb {
     pub(crate) fn remove_physical_block_namespace(
         &self,
@@ -1690,12 +1754,21 @@ impl BicDb {
 
     pub fn analyze(&mut self) -> Result<PlannerStatsCatalog> {
         self.ensure_writable("analyze")?;
-        let collections = self.collections.keys().cloned().collect::<Vec<_>>();
-        self.planner_stats.tables.clear();
-        for collection in collections {
-            let stats = self.collect_table_statistics(&collection)?;
-            self.planner_stats.tables.insert(collection, stats);
+        let mut tables = BTreeMap::new();
+        for collection in self.collections.keys() {
+            tables.insert(
+                collection.clone(),
+                self.collect_table_statistics(collection)?,
+            );
         }
+        let mut catalog_changed = false;
+        for collection in tables.keys() {
+            catalog_changed |= self.attach_planner_stats_identity(collection)?;
+        }
+        if catalog_changed {
+            self.persist_catalog()?;
+        }
+        self.planner_stats.tables = tables;
         self.persist_planner_stats()?;
         Ok(self.planner_stats.clone())
     }
@@ -1704,10 +1777,7 @@ impl BicDb {
         self.ensure_writable("analyze")?;
         self.ensure_collection(collection)?;
         let stats = self.collect_table_statistics(collection)?;
-        self.planner_stats
-            .tables
-            .insert(collection.to_string(), stats.clone());
-        self.persist_planner_stats()?;
+        self.replace_table_statistics(stats.clone())?;
         Ok(stats)
     }
 
@@ -1722,10 +1792,22 @@ impl BicDb {
     pub fn replace_table_statistics(&mut self, stats: TableStatistics) -> Result<()> {
         self.ensure_writable("replace table statistics")?;
         self.ensure_collection(&stats.collection)?;
+        if self.attach_planner_stats_identity(&stats.collection)? {
+            self.persist_catalog()?;
+        }
         self.planner_stats
             .tables
             .insert(stats.collection.clone(), stats);
         self.persist_planner_stats()
+    }
+
+    fn attach_planner_stats_identity(&mut self, collection: &str) -> Result<bool> {
+        let state = self.collection_state_mut(collection)?;
+        if state.planner_stats_identity.is_some() {
+            return Ok(false);
+        }
+        state.planner_stats_identity = Some(Uuid::new_v4());
+        Ok(true)
     }
 
     pub(crate) fn rebuild_vector_index_with_config(

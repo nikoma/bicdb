@@ -255,6 +255,39 @@ pub(super) fn read_paged_btree_state_file(path: &Path, max_state_bytes: u64) -> 
 }
 
 impl BicDb {
+    /// Verify an interrupted first build before SQL admits its own namespace
+    /// reservation as a resume. Inspection leaves the workspace untouched.
+    pub fn matches_unfinished_sql_full_text_build(
+        &self,
+        definition: &IndexDefinition,
+        source_signature: &str,
+    ) -> Result<bool> {
+        if !self.is_server_paged()
+            || definition.kind != IndexKind::FullText
+            || !self.indexes.get(&definition.name).is_some_and(|index| {
+                let index = index.read();
+                index.full_text_build_incomplete && index.definition == *definition
+            })
+        {
+            return Ok(false);
+        }
+        self.require_unreserved_paged_index_name(&definition.name)?;
+        self.check_recovery_state()?;
+        let root = self.path.join(DEFAULT_FTS_BUILD_DIR);
+        Ok(
+            crate::fts_build::FtsBuildWorkspace::inspect_existing(&root, &definition.name)?
+                .is_some_and(|workspace| {
+                    let checkpoint = workspace.checkpoint();
+                    checkpoint.collection == definition.collection
+                        && checkpoint.source_signature == source_signature
+                        && checkpoint
+                            .previous_published_generation
+                            .as_ref()
+                            .is_none_or(|previous| previous == &definition.name)
+                }),
+        )
+    }
+
     /// Continue an interrupted full-text build rather than refusing the retry.
     ///
     /// Returns `None` when this is not a resumable situation — no workspace, a
@@ -290,13 +323,16 @@ impl BicDb {
         // function deliberately adds no build logic of its own, so resume and
         // first-run cannot drift apart.
         self.backfill_paged_index_entries(definition)?;
-        if let Some(paged) = &self.paged_records {
+        let has_blocks = if let Some(paged) = &self.paged_records {
             let snapshot = paged.latest_snapshot();
-            if paged.index_has_any_posting_blocks(&snapshot, &definition.name)? {
-                if let Some(state) = self.indexes.get(&definition.name) {
-                    state.write().paged_read_through = true;
-                }
-            }
+            paged.index_has_any_posting_blocks(&snapshot, &definition.name)?
+        } else {
+            false
+        };
+        if let Some(state) = self.indexes.get(&definition.name) {
+            let mut state = state.write();
+            state.paged_read_through |= has_blocks;
+            state.full_text_build_incomplete = false;
         }
         self.schema_compatibility.invalidate();
         let verification = IndexVerifyReport {

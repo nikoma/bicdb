@@ -81,7 +81,93 @@ impl FullTextBuildContext {
     }
 }
 
+pub(super) fn sql_full_text_index_definition(table: &str, index_name: &str) -> IndexDefinition {
+    IndexDefinition {
+        nulls_not_distinct: false,
+        name: index_name.to_owned(),
+        collection: table.to_owned(),
+        fields: vec![IndexField::MetadataPath(vec![full_text_projection_field(
+            index_name,
+        )])],
+        unique: false,
+        kind: IndexKind::FullText,
+        predicate: None,
+        exclusion: None,
+    }
+}
+
 impl<'db> SqlSession<'db> {
+    pub(super) fn owned_pending_full_text_build(
+        &self,
+        create_index: &CreateIndex,
+        schema: &TableSchema,
+        table: &str,
+        index_name: &str,
+    ) -> Result<Option<(FullTextBuildContext, String)>> {
+        let db = self.db_ref();
+        if self.tx.is_some()
+            || !db.is_server_paged()
+            || create_index.if_not_exists
+            || create_index.name.is_none()
+            || create_index.predicate.is_some()
+            || !create_index.include.is_empty()
+            || !create_index.with.is_empty()
+            || !create_index.index_options.is_empty()
+            || !create_index.alter_options.is_empty()
+            || schema.name != table
+            || !is_executable_fts_index(create_index, schema)
+            || oracle::is_oracle_database(db)?
+        {
+            return Ok(None);
+        }
+        let namespace = if schema.schema_name.is_empty() {
+            "public"
+        } else {
+            &schema.schema_name
+        };
+        // The original builder keys its SQL workspace by the original name.
+        // Only adopt a workspace that also uses that exact Core storage key.
+        if logical_relation_name(index_name).is_some()
+            || sql_index_storage_name(namespace, index_name) != index_name
+            || schema.indexes.iter().any(|index| {
+                index.name == index_name
+                    || index
+                        .internal_index_names
+                        .iter()
+                        .any(|name| sql_index_storage_name(namespace, name) == index_name)
+            })
+            || (!primary_key_columns_for_schema(schema).is_empty()
+                && schema.primary_key_constraint_name() == index_name)
+            || schema.constraints.iter().any(|constraint| {
+                matches!(
+                    constraint,
+                    ConstraintSchema::Unique { name, .. }
+                        | ConstraintSchema::UniqueWithNullPolicy { name, .. }
+                        | ConstraintSchema::Exclusion { name, .. }
+                        if name == index_name
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let Some(RelationNamespaceOccupant::Indexes(candidates)) =
+            relation_namespace_occupant(db, namespace, index_name)?
+        else {
+            return Ok(None);
+        };
+        if candidates.len() != 1 || !candidates.contains(&(index_name.into(), table.into())) {
+            return Ok(None);
+        }
+        let definition = sql_full_text_index_definition(table, index_name);
+        let context = FullTextBuildContext::capture(self)?;
+        let signature = context.source_signature(&create_index.columns[0].column.expr)?;
+        if db.matches_unfinished_sql_full_text_build(&definition, &signature)? {
+            Ok(Some((context, signature)))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub(crate) fn execute_raw_create_memory_index(
         &mut self,
         sql: &str,

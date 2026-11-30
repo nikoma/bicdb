@@ -4237,19 +4237,28 @@ impl<'db> SqlSession<'db> {
                 },
                 Ok,
             )?;
-        if self.require_index_target_namespace(
-            &schema.schema_name,
-            &index_name,
-            create_index.if_not_exists,
-        )? {
+        let pending_full_text = if partition_only {
+            None
+        } else {
+            self.owned_pending_full_text_build(create_index, &schema, &table, &index_name)?
+        };
+        if pending_full_text.is_none()
+            && self.require_index_target_namespace(
+                &schema.schema_name,
+                &index_name,
+                create_index.if_not_exists,
+            )?
+        {
             return Ok(SqlResult::command("CREATE INDEX"));
         }
-        if !self
-            .db_ref()
-            .index_definitions()
-            .iter()
-            .any(|definition| definition.name == index_name)
-            && !schema.indexes.iter().any(|index| index.name == index_name)
+        // The unfinished Core definition does not yet have a SQL catalog OID.
+        if pending_full_text.is_some()
+            || (!self
+                .db_ref()
+                .index_definitions()
+                .iter()
+                .any(|definition| definition.name == index_name)
+                && !schema.indexes.iter().any(|index| index.name == index_name))
         {
             require_unused_relation_oid(
                 self.db_ref(),
@@ -4640,8 +4649,14 @@ impl<'db> SqlSession<'db> {
             // and compression are engine-owned and parallel; SQL only
             // evaluates the declared expression for each bounded row batch.
             if self.tx.is_none() && self.db_ref().is_server_paged() {
-                let context = super::raw_index_fts::FullTextBuildContext::capture(self)?;
-                let signature = context.source_signature(&expression_ast)?;
+                let (context, signature) = match pending_full_text {
+                    Some(build) => build,
+                    None => {
+                        let context = super::raw_index_fts::FullTextBuildContext::capture(self)?;
+                        let signature = context.source_signature(&expression_ast)?;
+                        (context, signature)
+                    }
+                };
                 let progress = self
                     .db_ref()
                     .prepare_sql_full_text_build(&index_name, &table, &signature)
@@ -4724,18 +4739,10 @@ impl<'db> SqlSession<'db> {
                     self.insert_session_records(&table, records)?;
                 }
             }
-            self.create_session_index(IndexDefinition {
-                nulls_not_distinct: false,
-                name: index_name.clone(),
-                collection: table.clone(),
-                fields: vec![IndexField::MetadataPath(vec![full_text_projection_field(
-                    &index_name,
-                )])],
-                unique: false,
-                kind: IndexKind::FullText,
-                predicate: None,
-                exclusion: None,
-            })?;
+            self.create_session_index(super::raw_index_fts::sql_full_text_index_definition(
+                &table,
+                &index_name,
+            ))?;
             schema.indexes.push(IndexSchema {
                 name: index_name,
                 expression,

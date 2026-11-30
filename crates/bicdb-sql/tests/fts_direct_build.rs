@@ -730,7 +730,21 @@ fn interrupted_external_build_resumes_checkpoint_and_removes_partial_files() {
     drop(sql);
     drop(db);
     let mut db = BicDb::open_with_config(dir.path(), tiny).unwrap();
+    assert!(!db.full_text_index_is_ready("idx_docs_resume").unwrap());
     let mut sql = SqlSession::new(&mut db);
+    sql.execute("CREATE TABLE other_docs (id text PRIMARY KEY, body text)")
+        .unwrap();
+    let checkpoint = build_dir.join("checkpoint.json");
+    let before = std::fs::read(&checkpoint).unwrap();
+    for conflicting in [
+        "CREATE INDEX idx_docs_resume ON docs USING GIN (to_tsvector('simple', COALESCE(body, '')))",
+        "CREATE INDEX idx_docs_resume ON other_docs USING GIN (to_tsvector('english', COALESCE(body, '')))",
+        "CREATE INDEX idx_docs_resume ON docs (body)",
+    ] {
+        let error = sql.execute(conflicting).unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error}");
+        assert_eq!(std::fs::read(&checkpoint).unwrap(), before);
+    }
     sql.execute(
         "CREATE INDEX idx_docs_resume ON docs USING GIN \
          (to_tsvector('english', COALESCE(body, '')))",
@@ -742,6 +756,7 @@ fn interrupted_external_build_resumes_checkpoint_and_removes_partial_files() {
     );
     drop(sql);
 
+    assert!(db.full_text_index_is_ready("idx_docs_resume").unwrap());
     let (tail, blocks, impact, sentinel) = db.full_text_index_layout("idx_docs_resume").unwrap();
     assert_eq!(tail, 0);
     assert!(blocks > 0 && impact > 0 && sentinel);

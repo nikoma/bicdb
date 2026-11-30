@@ -229,24 +229,28 @@ impl ActualServiceNativeJointPreparedEvidence {
     ) -> Result<crate::db::NativeJointPhaseOwner> {
         let database = checked_database_read(&service.db, &service.storage_policy)?;
         service.require_native_catalog_database(&database)?;
-        // In-memory binding of the FRESH range only. The full writer-domain
-        // re-read that used to run here was repeated, with nothing in
-        // between, by `require_original_phase_owner` on the next line under
-        // this same database read guard; the fresh/original decision
-        // equality below ties the two ranges together.
+        // Check the fresh range's in-memory binding. The fresh/original
+        // decision equality below ties the ranges together.
         self.writer_domain.require_lifetime(
             self.catalogue.database_root(),
             self.catalogue.store_open_id(),
             fresh.data().activation_range(),
         )?;
-        self.require_original_phase_owner(&database, &service.range_writes)?;
-        history.require_current(self, &database)?;
-        if matches!(&history, PreparedHistory::Custody(_))
+        let protected_custody = matches!(&history, PreparedHistory::Custody(_))
             && fresh
                 .native_receipt()
                 .native_metadata_initialization_version()
-                == 1
-        {
+                == 1;
+        if protected_custody {
+            // The intervening preparation and pin checks only read the same
+            // DB and Store. Bind the retained writer at entry and prove its
+            // current durable state once the entire observation is ready.
+            self.require_phase_writer_lifetime(&self.writer_domain.phase_owner())?;
+        } else {
+            self.require_original_phase_owner(&database, &service.range_writes)?;
+        }
+        history.require_current(self, &database)?;
+        if protected_custody {
             // The protected preparation readback below re-reads this exact
             // fresh decision pointer/archive. Keep the live MQ check here.
             fresh.require_current_metadata_only()?;

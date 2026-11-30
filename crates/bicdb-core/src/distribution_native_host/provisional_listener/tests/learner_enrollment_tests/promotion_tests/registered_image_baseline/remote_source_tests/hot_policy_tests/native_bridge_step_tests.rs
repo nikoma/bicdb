@@ -5,11 +5,11 @@
 //! memory-only observation of what each member itself retained.
 use super::*;
 use crate::distribution_range_handoff::{
-    test_arm_bridge_second_window_fault, NativeBridgeSecondWindowFault,
-    NativeJointBridgePhaseKindV1 as PhaseKind, NativeJointDecisionData,
-    NativeJointHandoffStepOperationV1 as StepOperation, NativeJointHandoffStepOutcomeV1,
-    NativeJointHandoffStepRequestV1, NativeJointHandoffStepStageV1 as StepStage,
-    NativeRemoteBridgePublicationCertificateRound,
+    test_arm_bridge_second_window_fault, test_take_second_window_fault,
+    NativeBridgeSecondWindowFault, NativeJointBridgePhaseKindV1 as PhaseKind,
+    NativeJointDecisionData, NativeJointHandoffStepOperationV1 as StepOperation,
+    NativeJointHandoffStepOutcomeV1, NativeJointHandoffStepRequestV1,
+    NativeJointHandoffStepStageV1 as StepStage, NativeRemoteBridgePublicationCertificateRound,
 };
 use crate::distribution_transport::AuthenticatedNativeJointBridgeStepFrame;
 
@@ -139,14 +139,33 @@ fn exchange(
     operation: StepOperation,
     ledger: &mut Ledger<'_>,
 ) -> Result<AuthenticatedNativeJointBridgeStepFrame> {
-    let parent = budget(5000);
+    exchange_with_parent(client, member, data, operation, ledger, budget(5000))
+}
+
+fn exchange_with_parent(
+    client: &TcpClusterRelocationTransport,
+    member: &ClusterNodeId,
+    data: &NativeJointDecisionData,
+    operation: StepOperation,
+    ledger: &mut Ledger<'_>,
+    parent: crate::CancellationToken,
+) -> Result<AuthenticatedNativeJointBridgeStepFrame> {
+    let remaining = || {
+        parent
+            .deadline()
+            .expect("test bridge request has an absolute deadline")
+            .saturating_duration_since(Instant::now())
+    };
+    parent.check()?;
     let business = Uuid::now_v7();
-    let own = client
-        .acquire_host_metadata_observation(&node(0), business, Duration::from_secs(5), &parent)
-        .unwrap();
-    let request =
-        NativeJointHandoffStepRequestV1::from_decision(data, operation.clone(), business, 5000)
-            .unwrap();
+    let own = client.acquire_host_metadata_observation(&node(0), business, remaining(), &parent)?;
+    parent.check()?;
+    let request = NativeJointHandoffStepRequestV1::from_decision(
+        data,
+        operation.clone(),
+        business,
+        (remaining().as_millis() as u64).max(1),
+    )?;
     let started = Instant::now();
     let result = match &operation {
         StepOperation::BridgePrepare { .. } => {
@@ -219,6 +238,16 @@ fn prepare(
     }
     panic!("member {member} did not retain its preparation in six bounded steps");
 }
+fn recipient_final_metadata_gate_busy(error: &BicDbError, member: &ClusterNodeId) -> bool {
+    matches!(
+        error,
+        BicDbError::Cluster(message)
+            if message == &format!(
+                "cluster node {member} rejected RPC cluster_data_operation_failed: cluster error: metadata consensus: metadata final version gate busy"
+            )
+    )
+}
+
 /// Repeats the same logical publish step until the member reports its own
 /// confirmed durable bridge. Every call is one bounded request.
 fn publish(
@@ -227,16 +256,15 @@ fn publish(
     data: &NativeJointDecisionData,
     ledger: &mut Ledger<'_>,
 ) -> AuthenticatedNativeJointBridgeStepFrame {
-    let busy = format!(
-        "cluster node {member} rejected RPC cluster_data_operation_failed: cluster error: metadata consensus: metadata final version gate busy"
-    );
     for attempt in 1..=4 {
         let frame = match exchange(client, member, data, publish_operation(data), ledger) {
             Ok(frame) => frame,
             // The receiver refuses immediately when its final version guard
             // is contended. A new exchange acquires a fresh proof, and the
             // failed exchange still counts against the same four attempts.
-            Err(BicDbError::Cluster(error)) if attempt < 4 && error == busy => continue,
+            Err(error) if attempt < 4 && recipient_final_metadata_gate_busy(&error, member) => {
+                continue
+            }
             Err(error) => {
                 panic!("member {member} refused bridge publication on step {attempt}/4: {error}")
             }
@@ -275,8 +303,14 @@ fn release(
     data: &NativeJointDecisionData,
     ledger: &mut Ledger<'_>,
 ) -> AuthenticatedNativeJointBridgeStepFrame {
-    for _ in 0..4 {
-        let frame = exchange(client, member, data, release_operation(data), ledger).unwrap();
+    for attempt in 1..=4 {
+        let frame = match exchange(client, member, data, release_operation(data), ledger) {
+            Ok(frame) => frame,
+            Err(error) if attempt < 4 && recipient_final_metadata_gate_busy(&error, member) => {
+                continue
+            }
+            Err(error) => panic!("member {member} refused release on step {attempt}/4: {error}"),
+        };
         if frame.outcome().complete {
             return frame;
         }
@@ -285,6 +319,43 @@ fn release(
     }
     panic!("member {member} did not confirm its release in four bounded steps");
 }
+/// Reach the injected second window even if the receiver refuses an earlier
+/// attempt because another task holds its final version latch. Each refusal
+/// is recorded, and each exchange acquires fresh metadata observations.
+fn release_with_injected_second_window(
+    client: &TcpClusterRelocationTransport,
+    member: &ClusterNodeId,
+    data: &NativeJointDecisionData,
+    ledger: &mut Ledger<'_>,
+) -> AuthenticatedNativeJointBridgeStepFrame {
+    let parent = budget(5000);
+    for attempt in 1..=4 {
+        match exchange_with_parent(
+            client,
+            member,
+            data,
+            release_operation(data),
+            ledger,
+            parent.clone(),
+        ) {
+            Ok(frame) => {
+                assert!(
+                    test_take_second_window_fault(member, data.checksum_sha256()).is_none(),
+                    "member {member} returned before reaching the injected second window"
+                );
+                return frame;
+            }
+            Err(error) if attempt < 4 && recipient_final_metadata_gate_busy(&error, member) => {
+                continue
+            }
+            Err(error) => {
+                panic!("member {member} refused the injected release on step {attempt}/4: {error}")
+            }
+        }
+    }
+    unreachable!("the final release attempt returns or panics")
+}
+
 /// What the member itself retained and durably holds of its publication.
 fn publication(
     controls: &[NativeMetadataControlHost],
@@ -1532,14 +1603,7 @@ fn exercise_release(
         data.checksum_sha256(),
         NativeBridgeSecondWindowFault::ChangedIdentity,
     );
-    let frame = exchange(
-        &clients[&target],
-        &target,
-        data,
-        release_operation(data),
-        ledger,
-    )
-    .unwrap();
+    let frame = release_with_injected_second_window(&clients[&target], &target, data, ledger);
     assert!(!frame.outcome().complete);
     assert_eq!(frame.outcome().stage, StepStage::BridgeRelease);
     assert!(frame.outcome().released.is_none());
@@ -1579,14 +1643,7 @@ fn exercise_release(
                 data.checksum_sha256(),
                 NativeBridgeSecondWindowFault::ChangedIdentity,
             );
-            let frame = exchange(
-                &clients[member],
-                member,
-                data,
-                release_operation(data),
-                ledger,
-            )
-            .unwrap();
+            let frame = release_with_injected_second_window(&clients[member], member, data, ledger);
             assert!(!frame.outcome().complete);
             let unconfirmed = evidence_of!(member).unwrap();
             assert_eq!(unconfirmed["release_pending"], true);

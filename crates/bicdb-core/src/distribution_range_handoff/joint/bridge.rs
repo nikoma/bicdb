@@ -34,7 +34,8 @@ pub(crate) use publication::{
 pub(crate) use publication::{NativeOpenFirstWindow, OPEN_RECOVERY_FOUND_NO_ACTIVATION};
 #[cfg(all(test, feature = "tls-replication"))]
 pub(crate) use remote_publication::{
-    test_arm_bridge_second_window_fault, NativeBridgeSecondWindowFault,
+    test_arm_bridge_second_window_fault, test_take_second_window_fault,
+    NativeBridgeSecondWindowFault,
 };
 #[cfg(feature = "tls-replication")]
 pub(crate) use remote_publication::{NativeBridgeFirstWindow, RECOVERY_ONLY_FOUND_NO_BRIDGE};

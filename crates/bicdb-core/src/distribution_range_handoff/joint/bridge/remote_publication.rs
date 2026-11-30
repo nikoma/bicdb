@@ -660,7 +660,7 @@ pub(crate) fn test_arm_bridge_second_window_fault(
         .push((member.clone(), decision_sha256.to_owned(), fault));
 }
 #[cfg(test)]
-pub(super) fn test_take_second_window_fault(
+pub(crate) fn test_take_second_window_fault(
     member: &ClusterNodeId,
     decision_sha256: &str,
 ) -> Option<NativeBridgeSecondWindowFault> {

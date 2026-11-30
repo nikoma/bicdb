@@ -780,23 +780,11 @@ impl<'db> SqlSession<'db> {
         } else {
             "int8".to_string()
         };
-        self.require_schema_create_privilege(&relation_schema_name(name))?;
+        let namespace = relation_schema_name(name);
+        self.require_schema_create_privilege(&namespace)?;
         let sequence_name = relation_name(name)?;
-        if !oracle::is_oracle_database(self.db_ref())?
-            && relation_namespace_occupied(
-                self.db_ref(),
-                &relation_schema_name(name),
-                &sequence_name,
-            )?
-        {
-            if if_not_exists {
-                crate::statement_context::relation_exists_skipping(&sequence_name);
-                return Ok(SqlResult::command("CREATE SEQUENCE"));
-            }
-            return Err(SqlError::InvalidSql(format!(
-                "relation \"{}\" already exists",
-                catalog_display_name(&sequence_name)
-            )));
+        if self.check_sequence_creation_namespace(&namespace, &sequence_name, if_not_exists)? {
+            return Ok(SqlResult::command("CREATE SEQUENCE"));
         }
         let mut sequence =
             sequence_from_options(sequence_name, &sequence_data_type, sequence_options)?;
@@ -808,6 +796,34 @@ impl<'db> SqlSession<'db> {
         self.set_sequence_owned_by(&mut sequence, owned_by)?;
         self.create_session_sequence_if_missing(sequence, if_not_exists)?;
         Ok(SqlResult::command("CREATE SEQUENCE"))
+    }
+
+    /// Check the exact PostgreSQL creation namespace before writing a sequence.
+    /// True means IF NOT EXISTS already found an occupied relation name.
+    pub(super) fn check_sequence_creation_namespace(
+        &self,
+        namespace: &str,
+        sequence: &str,
+        if_not_exists: bool,
+    ) -> Result<bool> {
+        if oracle::is_oracle_database(self.db_ref())?
+            || !relation_namespace_occupied(self.db_ref(), namespace, sequence)?
+        {
+            return Ok(false);
+        }
+        if if_not_exists {
+            crate::statement_context::relation_exists_skipping(sequence);
+            return Ok(true);
+        }
+        Err(SqlError::coded_public(
+            "42P07",
+            format!(
+                "relation \"{}\" already exists",
+                catalog_display_name(sequence)
+            ),
+            None,
+            None,
+        ))
     }
 
     pub(super) fn set_sequence_owned_by(

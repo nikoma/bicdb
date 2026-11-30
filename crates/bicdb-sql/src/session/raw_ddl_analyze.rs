@@ -41,6 +41,9 @@ impl<'db> SqlSession<'db> {
         }
         for (schema, sequence, if_not_exists) in sequences {
             self.require_schema_create_privilege(&schema)?;
+            if self.check_sequence_creation_namespace(&schema, &sequence.name, if_not_exists)? {
+                continue;
+            }
             if if_not_exists && load_sequence(self.db_ref(), &sequence.name)?.is_some() {
                 crate::statement_context::relation_exists_skipping(&sequence.name);
             }

@@ -634,6 +634,23 @@ mod concurrent_identity_tests {
             let error = sql.execute(statement).unwrap_err();
             assert_eq!(error.sqlstate(), "42P07", "{statement}: {error}");
         }
+        let error = sql
+            .execute(r#"CREATE SEQUENCE public."occupied""#)
+            .unwrap_err();
+        assert_eq!(error.sqlstate(), "42P07");
+        for statement in [
+            "CREATE SEQUENCE IF NOT EXISTS occupied",
+            r#"CREATE SEQUENCE IF NOT EXISTS public."occupied""#,
+        ] {
+            let result = sql.execute(statement).unwrap();
+            assert_eq!(result.notices.len(), 1, "{statement}");
+            assert_eq!(result.notices[0].sqlstate, "42P07", "{statement}");
+            assert_eq!(
+                result.notices[0].message, "relation \"occupied\" already exists, skipping",
+                "{statement}"
+            );
+            assert!(load_sequence(sql.db_ref(), "occupied").unwrap().is_none());
+        }
 
         sql.execute("SET search_path TO earlier, public").unwrap();
         let error = sql.execute("DROP INDEX occupied").unwrap_err();

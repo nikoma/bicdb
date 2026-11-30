@@ -576,26 +576,30 @@ jobs:
       RUST_TEST_THREADS: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           # Save reusable dependencies when the selected fixture fails after linking.
           cache-on-failure: true
       - name: Record exact source and list CLI integration tests
+        id: cli_test_listing
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/native-cli-evidence"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/tests.yml
+          git rev-parse HEAD^ > "$RUNNER_TEMP/native-cli-evidence/product-source.txt"
           git rev-parse HEAD > "$RUNNER_TEMP/native-cli-evidence/source-revision.txt"
           git show --no-patch --format=fuller HEAD > "$RUNNER_TEMP/native-cli-evidence/source-commit.txt"
-          git archive --format=tar.gz --output="$RUNNER_TEMP/native-cli-evidence/tracked-source.tar.gz" HEAD
           rustc --version --verbose > "$RUNNER_TEMP/native-cli-evidence/rustc.txt"
           if [[ ! "$BICDB_CLI_TEST_TARGET" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$ ]]; then
             echo 'CLI target must be a bounded Cargo integration-target name, not an option/path' >&2
             exit 2
           fi
           printf '%s\n' "$BICDB_CLI_TEST_TARGET" > "$RUNNER_TEMP/native-cli-evidence/cli-target.txt"
-          cargo test -p bicdb --test "$BICDB_CLI_TEST_TARGET" --locked -- --list \
+          python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/native-cli-evidence/build-pressure.jsonl" -- cargo test -p bicdb --test "$BICDB_CLI_TEST_TARGET" --locked -- --list \
             2>&1 | tee "$RUNNER_TEMP/native-cli-evidence/selected-tests.log"
           python3 - <<'PYCODE'
           import os, pathlib
@@ -618,7 +622,23 @@ jobs:
             mkdir -p "$BICDB_TEST_CLI_DB_EVIDENCE_ROOT"
           fi
           export BICDB_TEST_SOURCE_SHA="$GITHUB_SHA"
-          cargo test -p bicdb --test "$BICDB_CLI_TEST_TARGET" --locked -- --nocapture --test-threads=1 \
+          record_cpu() {
+            date -u +'%FT%TZ'
+            printf 'available logical CPUs: '
+            nproc
+            awk -F: '/^model name/ {print $2; exit}' /proc/cpuinfo
+            local path
+            for path in /proc/pressure/cpu /sys/fs/cgroup/cpu.max /sys/fs/cgroup/cpu.stat; do
+              if [[ -r "$path" ]]; then
+                printf '%s\n' "$path"
+                cat "$path"
+              fi
+            done
+          }
+          cpu_log="$RUNNER_TEMP/native-cli-evidence/test-cpu.txt"
+          record_cpu > "$cpu_log"
+          trap 'record_cpu >> "$cpu_log"' EXIT
+          python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/native-cli-evidence/run-pressure.jsonl" -- cargo test -p bicdb --test "$BICDB_CLI_TEST_TARGET" --locked -- --nocapture --test-threads=1 \
             2>&1 | tee "$RUNNER_TEMP/native-cli-evidence/tests.log"
           python3 - <<'PYCODE'
           import os, pathlib, re
@@ -627,7 +647,21 @@ jobs:
           if sum(int(passed) + int(failed) for passed, failed in results) == 0:
               raise SystemExit('CLI target ran no non-ignored tests')
           PYCODE
-      - name: Retain exact tracked source and full CLI logs only
+      - name: Check actual registered learner and fresh write after admission
+        if: always() && steps.cli_test_listing.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/native-cli-evidence"
+          export BICDB_TEST_CLI_EVIDENCE_ROOT="$evidence/learner-diagnostics"
+          export BICDB_TEST_CLI_RPC_EVIDENCE_ROOT="$evidence/learner-rpc-journals"
+          export BICDB_TEST_SOURCE_SHA="$GITHUB_SHA"
+          witness=writer_registry_refresh_baseline::native_metadata_registry_addition_actual_cli_requires_healthy_existing_read_and_fresh_ack
+          python3 scripts/qualification/guard-build-memory.py --log "$evidence/learner-pressure.jsonl" -- cargo test \
+            -p bicdb --test native_metadata_operator_cli --locked "$witness" -- --exact --nocapture --test-threads=1 \
+            2>&1 | tee "$evidence/learner-test.log"
+          grep -Eq '^test result: ok[.] 1 passed;' "$evidence/learner-test.log"
+      - name: Retain exact source identities and full CLI logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -704,3 +738,59 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           path: ${{ runner.temp }}/pgwire-library-evidence/
+
+  first-release-safety:
+    needs: validate-selectors
+    name: Bridge release, source publication and voter catch-up
+    if: github.event_name == 'workflow_dispatch' && inputs.core_filter == '' && inputs.cli_target == 'native_range_move_five_process' && inputs.pgwire_filter == '' && inputs.core_target == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: core-native-safety
+          cache-on-failure: true
+      - name: Execute retained-proof and actual catch-up fixtures serially
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/native-core-evidence"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/tests.yml
+          git rev-parse HEAD^ > "$RUNNER_TEMP/native-core-evidence/product-source.txt"
+          check() {
+            local filter=$1
+            local evidence="$RUNNER_TEMP/native-core-evidence"
+            python3 scripts/qualification/guard-build-memory.py --log "$evidence/$filter-pressure.jsonl" -- cargo test \
+              --config 'profile.dev.package."*".opt-level=2' --config profile.dev.opt-level=1 \
+              -p bicdb-core --lib --locked "$filter" -- --test-threads=1 --show-output 2>&1 | tee "$evidence/$filter.log" || return 1
+            grep -Eq '^test result: ok[.] [1-9][0-9]* passed;' "$evidence/$filter.log"
+          }
+          failure=0
+          check retries_only_known_outside_release_busy_once || failure=1
+          check busy_observation_retry_matches_only_the_exact_member_refusal || failure=1
+          check metadata_lock_respects_round_deadline_and_cancellation || failure=1
+          check native_bridge_step_release_retires_old_custody_then_every_member_releases_own_freeze || failure=1
+          check native_bridge_step_publish_refuses_unprepared_and_recovers_unconfirmed_second_window || failure=1
+          check native_bridge_step_open_every_member_activates_own_catalogue_and_recovers_unconfirmed || failure=1
+          check native_joint_open_post_fsync_ || failure=1
+          check actual_native_catchup_produces_prefix_one_before_next_prepare_and_ack || failure=1
+          check strong_served_window_reserves_reply_margin_and_obeys_short_parent || failure=1
+          check native_abort_actual_enforced_prepare_failure_canonical_metadata_history_then_next_ack || failure=1
+          check native_abort_reopened_prepared_only_tail_aborts_and_serves || failure=1
+          check source_pin_release_proof_refuses_even_drained_controlled_admission || failure=1
+          check native_metadata_leadership_transfer || failure=1
+          check native_initial_data_actual_rpc_post_admission_fault_requires_autonomous_tail_recovery || failure=1
+          check native_normal_actual_mtls_catchup_then_two_acks_and_old_duplicate_preserves_new_value || failure=1
+          exit "$failure"
+      - name: Retain exact test output and memory witness
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: focused-core-recovery-${{ github.sha }}-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/native-core-evidence/

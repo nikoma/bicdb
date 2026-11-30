@@ -257,7 +257,16 @@ impl BicDb {
                 "native ordinary status needs actual current same-voter/configuration proof",
             ));
         }
-        let result = self.native_replica_materialization(&actual, role.current_range(), None)?;
+        // Mint the actual birth/READY admission for the captured lineage.
+        // The service samples the raw progress and then rechecks this
+        // materialized point before returning the status observation.
+        let result =
+            self.materialization_receipt_from_lineage(&actual, role.current_range(), None)?;
+        if result.native.birth_id() != actual.birth.birth_id
+            || result.native.birth_sha256() != actual.birth.checksum_sha256.as_str()
+        {
+            return Err(invalid("native replica materialization changed its birth"));
+        }
         role.require_live_request()?;
         Ok(result)
     }

@@ -123,6 +123,9 @@ async fn activity_reports_authenticated_backends_across_databases_and_redacts_be
     ] {
         let result = reader.batch_execute(command).await;
         assert_eq!(result.is_err(), command == "SELECT 1 / 0");
+        if let Err(error) = result {
+            assert_eq!(error.code().unwrap().code(), "22012");
+        }
         let mut observed = String::new();
         for _ in 0..50 {
             observed = root
@@ -308,12 +311,13 @@ async fn immediate_backend_termination_closes_the_registered_transport_and_check
             target.batch_execute("INSERT INTO termination_probe VALUES (1)")
         )
     });
+    // Activity keeps the statement shape and redacts its literal lock key.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let active = root
                 .query_one(
                     "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1
-                                 AND state = 'active' AND query = 'SELECT pg_advisory_lock(91902)')",
+                                 AND state = 'active' AND query = 'SELECT pg_advisory_lock([REDACTED])')",
                     &[&pid],
                 )
                 .await

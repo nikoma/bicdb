@@ -2668,6 +2668,26 @@ fn handle_frontend_message(
     result
 }
 
+// ReadyForQuery is the transaction-state boundary for the client. Publish
+// the same state to activity readers before sending it: failures and implicit
+// transaction cleanup can change it after the executor cleared the active SQL.
+fn ready_for_connection(
+    stream: &mut ClientStream,
+    server: &PgWireServer,
+    state: &ConnectionState,
+) -> Result<()> {
+    if let Some(entry) = server
+        .connections
+        .lock()
+        .unwrap()
+        .get_mut(&state.connection_id)
+    {
+        entry.operational.in_transaction = state.in_transaction;
+        entry.failed_transaction = state.failed_transaction;
+    }
+    ready_for_query_status(stream, state.transaction_status())
+}
+
 fn handle_frontend_message_inner(
     stream: &mut ClientStream,
     server: &Arc<PgWireServer>,
@@ -2694,7 +2714,7 @@ fn handle_frontend_message_inner(
             b'd' | b'S' | b'H' => return Ok(true),
             b'c' | b'f' => {
                 state.copy_in_discarding = false;
-                ready_for_query_status(stream, state.transaction_status())?;
+                ready_for_connection(stream, server, state)?;
                 return Ok(true);
             }
             b'X' => return Ok(false),
@@ -2749,7 +2769,7 @@ fn handle_frontend_message_inner(
                         extended_transaction::finish(stream, server, state)?;
                         write_session_parameter_status(stream, state)?;
                         flush_notifications(stream, server, state)?;
-                        ready_for_query_status(stream, state.transaction_status())?;
+                        ready_for_connection(stream, server, state)?;
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -2771,7 +2791,7 @@ fn handle_frontend_message_inner(
                             extended_transaction::abort(server, state)?;
                         } else {
                             write_session_parameter_status(stream, state)?;
-                            ready_for_query_status(stream, state.transaction_status())?;
+                            ready_for_connection(stream, server, state)?;
                         }
                     }
                 }
@@ -2787,7 +2807,7 @@ fn handle_frontend_message_inner(
                     state.discard_until_sync = true;
                     extended_transaction::abort(server, state)?;
                 } else {
-                    ready_for_query_status(stream, state.transaction_status())?;
+                    ready_for_connection(stream, server, state)?;
                 }
             }
             // Drivers may pipeline Sync after Bind/Execute. PostgreSQL ignores
@@ -2815,7 +2835,7 @@ fn handle_frontend_message_inner(
                     state.discard_until_sync = true;
                     extended_transaction::abort(server, state)?;
                 } else {
-                    ready_for_query_status(stream, state.transaction_status())?;
+                    ready_for_connection(stream, server, state)?;
                 }
             }
         }
@@ -2863,7 +2883,7 @@ fn handle_frontend_message_inner(
                         state.record_query_error(&server.config.sql_profile);
                         error_response_for_error(stream, &error)?;
                         extended_transaction::abort(server, state)?;
-                        ready_for_query_status(stream, state.transaction_status())?;
+                        ready_for_connection(stream, server, state)?;
                         return Ok(true);
                     }
                 }
@@ -2893,7 +2913,7 @@ fn handle_frontend_message_inner(
                         state.record_query_error(&server.config.sql_profile);
                         error_response_for_error(stream, &PgWireError::from(error))?;
                         extended_transaction::abort(server, state)?;
-                        ready_for_query_status(stream, state.transaction_status())?;
+                        ready_for_connection(stream, server, state)?;
                         return Ok(true);
                     }
                 }
@@ -2902,7 +2922,7 @@ fn handle_frontend_message_inner(
                 extended_transaction::finish(stream, server, state)?;
                 flush_notifications(stream, server, state)?;
                 write_message(stream, b'I', &[])?;
-                ready_for_query_status(stream, state.transaction_status())?;
+                ready_for_connection(stream, server, state)?;
                 return Ok(true);
             }
             let _ = bicdb_core::take_thread_commit_seq();
@@ -2930,7 +2950,7 @@ fn handle_frontend_message_inner(
                 Ok(QueryFlow::Complete) => {
                     write_session_parameter_status(stream, state)?;
                     flush_notifications(stream, server, state)?;
-                    ready_for_query_status(stream, state.transaction_status())?;
+                    ready_for_connection(stream, server, state)?;
                 }
                 Ok(QueryFlow::CopyInStarted) => {}
                 Err(error) => {
@@ -2944,7 +2964,7 @@ fn handle_frontend_message_inner(
                     if error.closes_connection() {
                         return Ok(false);
                     }
-                    ready_for_query_status(stream, state.transaction_status())?;
+                    ready_for_connection(stream, server, state)?;
                 }
             }
         }
@@ -3150,7 +3170,7 @@ fn handle_frontend_message_inner(
             }
             write_session_parameter_status(stream, state)?;
             flush_notifications(stream, server, state)?;
-            ready_for_query_status(stream, state.transaction_status())?;
+            ready_for_connection(stream, server, state)?;
         }
         b'C' => match close_message_with_server(&payload, server, state) {
             Ok(()) => close_complete(stream)?,

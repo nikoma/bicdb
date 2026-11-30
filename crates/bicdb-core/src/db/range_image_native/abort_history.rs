@@ -280,11 +280,18 @@ impl BicDb {
         native: &NativeRecoveryAdmission,
         role: &crate::distribution_range_recovery::RecoveryObservationRoleAdmission,
         request: &crate::distribution_range_recovery::NativeAbortRequest,
+        joint: Option<
+            &crate::distribution_range_consensus::native_abort::FencedNativeJointAbort<'_>,
+        >,
     ) -> Result<NativeNoEffectIntentRecord> {
         native.require_current(self)?;
         role.require_scope(&request.scope)?;
         role.require_native_identity(native)?;
-        self.require_installed_native_writer_database_for_range(role.current_range())?;
+        if let Some(joint) = joint {
+            joint.require_observer(self, role, request)?;
+        } else {
+            self.require_installed_native_writer_database_for_range(role.current_range())?;
+        }
         if native.abort_protocol_version() != 1
             || native.writer_enforcement_version() != 1
             || native.metadata_initialization_version() != 1
@@ -301,6 +308,13 @@ impl BicDb {
             .ok_or_else(|| invalid("actual Core no-effect candidate unavailable; never infer it from rows or raw Abort"))?;
         record.validate()?;
         record.domain.require_observer(role)?;
+        if let Some(joint) = joint {
+            record.domain.require_protected_joint_data(
+                joint.data(),
+                &request.scope,
+                request.range_index,
+            )?;
+        }
         if record.birth_id != native.birth_id()
             || record.birth_sha256 != native.birth_sha256()
             || record.command.leader_node_id != request.origin_node_id

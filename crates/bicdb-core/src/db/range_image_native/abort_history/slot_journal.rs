@@ -1,7 +1,9 @@
 //! Protected monotone slot facts. Replaying older JSON with the SAME StoreID
 //! cannot erase a writer start, ever-Commit fact, no-effect intent or promise.
 use super::*;
-use crate::distribution_range_consensus::native_abort::NativeAbortDomain;
+use crate::distribution_range_consensus::native_abort::{
+    FencedNativeJointAbort, NativeAbortDomain,
+};
 use crate::distribution_range_mutation::RangeMutationAuthority;
 const INVENTORY_KEY: &str = "abort-slot:inventory";
 const MAX_SLOTS: usize = 4096;
@@ -317,6 +319,37 @@ impl BicDb {
         authority: &RangeMutationAuthority<'_>,
     ) -> Result<()> {
         self.require_installed_native_writer_database_for_range(current_range)?;
+        self.start_native_abort_slot_inner(command, domain, source, entries, authority)
+    }
+
+    pub(crate) fn start_fenced_native_abort_slot(
+        &self,
+        command: &crate::RangeWriteCommand,
+        domain: &NativeAbortDomain,
+        source: &SourceRangeImageLineage,
+        role: &crate::distribution_range_recovery::RecoveryRoleAdmission,
+        request: &crate::distribution_range_recovery::NativeAbortRequest,
+        joint: &FencedNativeJointAbort<'_>,
+        authority: &RangeMutationAuthority<'_>,
+    ) -> Result<()> {
+        joint.require_mutation(self, role, &request.scope, request.range_index, authority)?;
+        domain.require_protected_joint_data(joint.data(), &request.scope, request.range_index)?;
+        if command.range_id != request.scope.range_id || command.index != request.range_index {
+            return Err(invalid(
+                "fenced joint writer-start changed actual Abort slot",
+            ));
+        }
+        self.start_native_abort_slot_inner(command, domain, source, None, authority)
+    }
+
+    fn start_native_abort_slot_inner(
+        &self,
+        command: &crate::RangeWriteCommand,
+        domain: &NativeAbortDomain,
+        source: &SourceRangeImageLineage,
+        entries: Option<&BTreeMap<u64, RangeWriteLogEntry>>,
+        authority: &RangeMutationAuthority<'_>,
+    ) -> Result<()> {
         self.range_mutations.validate(command.range_id, authority)?;
         let journal = self.try_native_image_journal()?;
         // The protected lineage, Pending check and raw history comparison
@@ -595,11 +628,16 @@ impl BicDb {
         native: &NativeRecoveryAdmission,
         role: &crate::distribution_range_recovery::RecoveryObservationRoleAdmission,
         request: &crate::distribution_range_recovery::NativeAbortRequest,
+        joint: Option<&FencedNativeJointAbort<'_>>,
     ) -> Result<(NativeAbortPermanentPromise, NativeAbortSlotRecord)> {
         native.require_current(self)?;
         role.require_scope(&request.scope)?;
         role.require_native_identity(native)?;
-        self.require_installed_native_writer_database_for_range(role.current_range())?;
+        if let Some(joint) = joint {
+            joint.require_observer(self, role, request)?;
+        } else {
+            self.require_installed_native_writer_database_for_range(role.current_range())?;
+        }
         let source = self.current_native_range_source_lineage(request.scope.range_id)?;
         let _journal = self.try_native_image_journal()?;
         self.validate_source_range_image_lineage(
@@ -740,10 +778,17 @@ impl BicDb {
         &self,
         native: &NativeRecoveryAdmission,
         role: &crate::distribution_range_recovery::RecoveryRoleAdmission,
-        index: u64,
+        request: &crate::distribution_range_recovery::NativeAbortRequest,
+        joint: Option<&FencedNativeJointAbort<'_>>,
+        authority: &RangeMutationAuthority<'_>,
     ) -> Result<Option<String>> {
         native.require_current(self)?;
-        self.require_installed_native_writer_database_for_range(role.current_range())?;
+        if let Some(joint) = joint {
+            joint.require_mutation(self, role, &request.scope, request.range_index, authority)?;
+        } else {
+            self.require_installed_native_writer_database_for_range(role.current_range())?;
+        }
+        let index = request.range_index;
         let source = self.current_native_range_source_lineage(role.current_range().id)?;
         if source.range_index() < index {
             return Ok(None);
@@ -802,11 +847,16 @@ impl BicDb {
         role: &crate::distribution_range_recovery::RecoveryRoleAdmission,
         request: &crate::distribution_range_recovery::NativeAbortRequest,
         candidate: &crate::distribution_range_recovery::NativeAbortCandidateObservation,
+        joint: Option<&FencedNativeJointAbort<'_>>,
         authority: &RangeMutationAuthority<'_>,
     ) -> Result<NativeAbortPermanentPromise> {
         native.require_current(self)?;
         request.scope.require_role(role)?;
-        self.require_installed_native_writer_database_for_range(role.current_range())?;
+        if let Some(joint) = joint {
+            joint.require_mutation(self, role, &request.scope, request.range_index, authority)?;
+        } else {
+            self.require_installed_native_writer_database_for_range(role.current_range())?;
+        }
         self.range_mutations
             .validate(request.scope.range_id, authority)?;
         candidate.require_for_role(role, request)?;

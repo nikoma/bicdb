@@ -319,36 +319,41 @@ impl BicDb {
         quorum: &NativeAbortQuorum,
         frozen: &FrozenRangeMutationPermit,
         controlled: &ControlledFrozenMutationPermit,
+        joint_abort: Option<
+            &crate::distribution_range_consensus::native_abort::FencedNativeJointAbort<'_>,
+        >,
         parent: &CancellationToken,
     ) -> Result<NativeRecoveryAbortedReceipt> {
         parent.check()?;
         native.require_current(self)?;
         // This precedes even the covered-index retry: an existing decision or
         // matching configuration cannot authorize post-joint NoData.
-        let current_joint = if matches!(
-            fresh.purpose(),
-            crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
-        ) {
-            let fact = store.require_current_joint_recovery_domain(self, fresh)?;
-            if quorum.request().range_index <= fact.data().range_index() {
-                return Err(invalid(
-                    "new joint NoData cannot reinterpret an original closed slot",
-                ));
-            }
-            Some(fact)
+        let authority = &RangeMutationAuthority::Controlled(controlled);
+        if let Some(joint_abort) = joint_abort {
+            joint_abort.require_mutation(
+                self,
+                fresh,
+                &quorum.request().scope,
+                quorum.request().range_index,
+                authority,
+            )?;
         } else {
             self.require_native_no_data_without_joint_domain(fresh.current_range().id)?;
-            None
-        };
+            self.require_installed_native_writer_database_for_range(fresh.current_range())?;
+        }
         quorum.require_recipient_role(fresh)?;
-        self.require_installed_native_writer_database_for_range(fresh.current_range())?;
-        store.preflight_native_abort_publication(self, native, fresh, quorum)?;
+        store.preflight_native_abort_publication(
+            self,
+            native,
+            fresh,
+            quorum,
+            joint_abort,
+            authority,
+        )?;
         self.range_mutations
             .validate_frozen(fresh.current_range().id, frozen)?;
-        self.range_mutations.validate(
-            fresh.current_range().id,
-            &RangeMutationAuthority::Controlled(controlled),
-        )?;
+        self.range_mutations
+            .validate(fresh.current_range().id, authority)?;
         let source = self.current_native_range_source_lineage(fresh.current_range().id)?;
         // NoData does not gain joint membership permission from a historical
         // floor/current metadata. Refuse a changed physical domain BEFORE WAL.
@@ -479,9 +484,7 @@ impl BicDb {
                 metadata_context_id: fresh.context_id(),
             },
             recovery_attempt: None,
-            joint_decision_sha256: current_joint
-                .as_ref()
-                .map(|fact| fact.binding().joint_decision_sha256.clone()),
+            joint_decision_sha256: joint_abort.map(|fact| fact.data().checksum_sha256().to_owned()),
             global_image_generation: base.global_image_generation,
             range_image_generation: base.range_image_generation,
             history_generation: base.history_generation,

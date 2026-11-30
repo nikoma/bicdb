@@ -42,6 +42,8 @@ impl RangeRecoveryRuntime {
             challenge,
             &request.scope,
         )?;
+        let token = token.child_with_deadline(role.deadline());
+        let frozen = self.retained_joint_abort_freeze(&request.scope)?;
         let evidence = {
             let service = loop {
                 token.check()?;
@@ -49,7 +51,12 @@ impl RangeRecoveryRuntime {
                     break service;
                 }
             };
-            service.observe_existing_native_abort_promise(&role, request, &token)?
+            service.observe_existing_native_abort_promise(
+                &role,
+                request,
+                frozen.as_deref(),
+                &token,
+            )?
         };
         token.check()?;
         NativeAbortPromiseObservation::from_local(evidence, self.provider.local_participant())
@@ -124,6 +131,8 @@ impl RangeRecoveryRuntime {
             challenge,
             scope,
         )?;
+        let token = token.child_with_deadline(role.deadline());
+        let frozen = self.retained_joint_abort_freeze(&request.scope)?;
         let evidence = {
             let service = loop {
                 token.check()?;
@@ -131,11 +140,24 @@ impl RangeRecoveryRuntime {
                     break service;
                 }
             };
-            service.observe_native_abort_candidate(&role, request, &token)?
+            service.observe_native_abort_candidate(&role, request, frozen.as_deref(), &token)?
         };
         token.check()?;
         NativeAbortCandidateObservation::from_local(evidence, self.provider.local_participant())
     }
+    fn retained_joint_abort_freeze(
+        &self,
+        scope: &RecoveryFenceScope,
+    ) -> Result<Option<Arc<FrozenRangeMutationPermit>>> {
+        if matches!(
+            scope.purpose,
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            return self.source_capture_freeze(scope).map(Some);
+        }
+        Ok(None)
+    }
+
     fn fetch_native_abort_candidate(
         &self,
         actor: &MetadataReadParticipant,
@@ -173,7 +195,10 @@ impl RangeRecoveryRuntime {
         // may substitute for the recipient's actual current authority.
         let role = self.abort_role(actor, request, token)?;
         candidate.require_for_role(&role, request)?;
-        {
+        let token = token.child_with_deadline(role.deadline());
+        let frozen = if let Some(frozen) = self.retained_joint_abort_freeze(&request.scope)? {
+            frozen
+        } else {
             let service = loop {
                 token.check()?;
                 if let Some(service) = self.service.try_lock_for(LATCH_POLL) {
@@ -181,8 +206,9 @@ impl RangeRecoveryRuntime {
                 }
             };
             service.require_persisted_recovery_scope(&request.scope)?;
-        }
-        let frozen = self.frozen(&request.scope, token, false)?;
+            drop(service);
+            self.frozen(&request.scope, &token, false)?
+        };
         let evidence = {
             let mut service = loop {
                 token.check()?;
@@ -190,7 +216,7 @@ impl RangeRecoveryRuntime {
                     break service;
                 }
             };
-            service.promise_native_abort(&role, request, candidate, &frozen, token)?
+            service.promise_native_abort(&role, request, candidate, &frozen, &token)?
         };
         token.check()?;
         NativeAbortPromiseObservation::from_local(evidence, self.provider.local_participant())
@@ -350,7 +376,12 @@ impl RangeRecoveryRuntime {
         // Only the separately obtained post-QQ context can publish a decision.
         let fresh = self.abort_role(actor, &vote_request, &token)?;
         quorum.require_recipient_role(&fresh)?;
-        let frozen = self.frozen(&request.scope, &token, false)?;
+        let token = token.child_with_deadline(fresh.deadline());
+        let frozen = if let Some(frozen) = self.retained_joint_abort_freeze(&request.scope)? {
+            frozen
+        } else {
+            self.frozen(&request.scope, &token, false)?
+        };
         let receipt = {
             let mut service = loop {
                 token.check()?;

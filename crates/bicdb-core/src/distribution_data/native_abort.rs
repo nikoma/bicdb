@@ -246,11 +246,17 @@ impl ClusterDataNodeService {
         &self,
         role: &crate::distribution_range_recovery::RecoveryObservationRoleAdmission,
         request: &crate::distribution_range_recovery::NativeAbortRequest,
+        frozen: Option<&crate::distribution_range_mutation::FrozenRangeMutationPermit>,
         parent: &CancellationToken,
     ) -> Result<crate::distribution_range_consensus::native_abort::LocalAbortPromise> {
         let db = try_database_read(&self.db)?;
         self.require_native_catalog_database(&db)?;
-        self.require_native_writer_host_for_range(&db, role.current_range())?;
+        if !matches!(
+            request.scope.purpose,
+            crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            self.require_native_writer_host_for_range(&db, role.current_range())?;
+        }
         let native = db.native_recovery_admission(
             role.cluster_id(),
             role.bootstrap_id(),
@@ -258,17 +264,23 @@ impl ClusterDataNodeService {
             role.local_member_incarnation(),
         )?;
         self.range_writes
-            .observe_existing_native_abort_promise(&db, &native, role, request, parent)
+            .observe_existing_native_abort_promise(&db, &native, role, request, frozen, parent)
     }
     pub(crate) fn observe_native_abort_candidate(
         &self,
         role: &crate::distribution_range_recovery::RecoveryObservationRoleAdmission,
         request: &crate::distribution_range_recovery::NativeAbortRequest,
+        frozen: Option<&crate::distribution_range_mutation::FrozenRangeMutationPermit>,
         parent: &CancellationToken,
     ) -> Result<crate::distribution_range_consensus::native_abort::LocalAbortCandidate> {
         let db = try_database_read(&self.db)?;
         self.require_native_catalog_database(&db)?;
-        self.require_native_writer_host_for_range(&db, role.current_range())?;
+        if !matches!(
+            request.scope.purpose,
+            crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            self.require_native_writer_host_for_range(&db, role.current_range())?;
+        }
         let native = db.native_recovery_admission(
             role.cluster_id(),
             role.bootstrap_id(),
@@ -276,7 +288,7 @@ impl ClusterDataNodeService {
             role.local_member_incarnation(),
         )?;
         self.range_writes
-            .observe_actual_abort_candidate(&db, &native, role, request, parent)
+            .observe_actual_abort_candidate(&db, &native, role, request, frozen, parent)
     }
     pub(crate) fn promise_native_abort(
         &mut self,
@@ -288,7 +300,12 @@ impl ClusterDataNodeService {
     ) -> Result<crate::distribution_range_consensus::native_abort::LocalAbortPromise> {
         let db = try_database_read(&self.db)?;
         self.require_native_catalog_database(&db)?;
-        self.require_native_writer_host_for_range(&db, role.current_range())?;
+        let joint = self
+            .range_writes
+            .prepare_joint_abort_mutation(&db, role, request, frozen, parent)?;
+        if joint.is_none() {
+            self.require_native_writer_host_for_range(&db, role.current_range())?;
+        }
         self.range_mutations
             .validate_quiescent_frozen(request.scope.range_id, frozen)?;
         let controlled = self.range_mutations.try_controlled_mutation(frozen)?;
@@ -304,7 +321,8 @@ impl ClusterDataNodeService {
             role,
             request,
             candidate,
-            &RangeMutationAuthority::Controlled(&controlled),
+            &controlled,
+            joint.as_ref(),
             parent,
         );
         drop(controlled);
@@ -321,7 +339,16 @@ impl ClusterDataNodeService {
     ) -> Result<crate::db::NativeRecoveryAbortedReceipt> {
         let db = try_database_read(&self.db)?;
         self.require_native_catalog_database(&db)?;
-        self.require_native_writer_host_for_range(&db, role.current_range())?;
+        let joint = self.range_writes.prepare_joint_abort_mutation(
+            &db,
+            role,
+            quorum.request(),
+            frozen,
+            parent,
+        )?;
+        if joint.is_none() {
+            self.require_native_writer_host_for_range(&db, role.current_range())?;
+        }
         self.range_mutations
             .validate_quiescent_frozen(role.current_range().id, frozen)?;
         let controlled = self.range_mutations.try_controlled_mutation(frozen)?;
@@ -338,6 +365,7 @@ impl ClusterDataNodeService {
             quorum,
             frozen,
             &controlled,
+            joint.as_ref(),
             parent,
         )?;
         #[cfg(test)]
@@ -346,7 +374,15 @@ impl ClusterDataNodeService {
         }
         self.range_writes
             .current_mut()
-            .mark_actual_native_abort_resolved(&db, &native, role, quorum, &receipt)?;
+            .mark_actual_native_abort_resolved(
+                &db,
+                &native,
+                role,
+                quorum,
+                &receipt,
+                joint.as_ref(),
+                &controlled,
+            )?;
         parent.check()?;
         drop(controlled);
         Ok(receipt)

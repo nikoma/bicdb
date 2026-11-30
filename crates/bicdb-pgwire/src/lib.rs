@@ -3504,8 +3504,7 @@ enum SubscriptionChange {
 struct SavepointMark {
     name: String,
     statement_len: usize,
-    write_len: usize,
-    lock_len: usize,
+    transaction: bicdb_core::TransactionRollbackMark,
     ddl_undo_len: usize,
     /// `SqlSessionDdlUndoLog::fresh_relation_count` at the savepoint.
     fresh_relations_len: usize,

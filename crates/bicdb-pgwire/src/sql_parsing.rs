@@ -1585,11 +1585,15 @@ pub(crate) fn execute_savepoint_command(
                     .into());
                 }
             }
+            let transaction = state
+                .tx
+                .as_ref()
+                .ok_or_else(|| PgWireError::Protocol("active transaction is missing".to_string()))?
+                .rollback_mark();
             state.savepoints.push(SavepointMark {
                 name,
                 statement_len: state.tx_statements.len(),
-                write_len: state.tx.as_ref().map(Transaction::write_len).unwrap_or(0),
-                lock_len: state.tx.as_ref().map(Transaction::lock_len).unwrap_or(0),
+                transaction,
                 ddl_undo_len: state.tx_ddl_undo.len(),
                 fresh_relations_len: state.tx_ddl_undo.fresh_relation_count(),
                 shared_role_ddl_len: state.tx_shared_role_ddl.len(),
@@ -1630,16 +1634,14 @@ pub(crate) fn execute_savepoint_command(
             let fresh_relations_len = state.savepoints[position].fresh_relations_len;
             let shared_role_ddl_len = state.savepoints[position].shared_role_ddl_len;
             let session_state = state.savepoints[position].session_state.clone();
+            let tx = state.tx.as_mut().ok_or_else(|| {
+                PgWireError::Protocol("active transaction is missing".to_string())
+            })?;
             state
                 .catalog_cache
                 .rollback_large_objects_to(state.savepoints[position].large_objects)?;
             state.tx_statements.truncate(statement_len);
-            if let Some(tx) = state.tx.as_mut() {
-                tx.truncate_writes_and_locks(
-                    state.savepoints[position].write_len,
-                    state.savepoints[position].lock_len,
-                )?;
-            }
+            tx.rollback_to_mark(state.savepoints[position].transaction)?;
             rollback_transaction_ddl_to_len(server, state, ddl_undo_len, Some(cancellation))?;
             // What was created or truncated after the savepoint is undone.
             state

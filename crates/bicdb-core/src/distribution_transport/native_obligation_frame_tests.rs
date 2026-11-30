@@ -88,6 +88,7 @@ fn complete_fenced_obligation_envelope_and_maximum_entry_fit_native_frame_floor(
                 entry: Some(entry),
                 sparse_decision: None,
                 current_certification: None,
+                joint_applied_head: None,
             },
         )),
     };
@@ -108,6 +109,7 @@ fn complete_fenced_obligation_envelope_and_maximum_entry_fit_native_frame_floor(
     let Ok(ClusterDataResponse::RecoveryFencedProbe(reply)) = decoded.response else {
         panic!("wrong structural response after frame roundtrip");
     };
+    assert!(reply.joint_applied_head.is_none());
     assert_eq!(
         reply.fence.image_history.irreversible_command_sha256,
         expected

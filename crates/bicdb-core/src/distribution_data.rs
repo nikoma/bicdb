@@ -1743,12 +1743,27 @@ impl ClusterDataNodeService {
             }
             values => values,
         };
+        let image_history = self
+            .range_writes
+            .observe_recovery_image_obligations(&db, &native, scope, frozen)?;
+        let joint_applied_head = match (entry.as_ref(), image_history.native_point.as_ref()) {
+            (Some(entry), Some(point))
+                if matches!(scope.purpose, crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. })
+                    && role.local_node_id() == &scope.initiator_node_id
+                    && image_history.pending_native.is_none()
+                    && request.index == Some(point.range_index)
+                    && matches!(entry.state, RangeWriteState::QuorumCommitted | RangeWriteState::Applied) =>
+            {
+                Some(db.observe_frozen_joint_applied_head(
+                    role, scope, frozen, point, &entry.command, cancellation,
+                )?)
+            }
+            _ => None,
+        };
         let reply = crate::distribution_range_recovery::RecoveryFencedProbeReply {
             fence: crate::distribution_range_recovery::RecoveryEpochFenceReply {
                 phase: self.range_writes.recovery_observation_phase(scope)?,
-                image_history: self
-                    .range_writes
-                    .observe_recovery_image_obligations(&db, &native, scope, frozen)?,
+                image_history,
                 scope: scope.clone(),
                 node_id: self.node_id.clone(),
                 member_incarnation: role.local_member_incarnation(),
@@ -1762,6 +1777,7 @@ impl ClusterDataNodeService {
             entry,
             sparse_decision,
             current_certification: history.certification,
+            joint_applied_head,
         };
         cancellation.check()?;
         role.require_scope(scope)?;

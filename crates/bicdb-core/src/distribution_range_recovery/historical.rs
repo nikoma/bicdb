@@ -68,13 +68,15 @@ fn verify_history(
     }
     let progress = fence.progress();
     let alternate_epoch = match authority.role().purpose() {
-        MetadataRecoveryRolePurpose::NormalRecovery => None,
+        MetadataRecoveryRolePurpose::NormalRecovery
+        | MetadataRecoveryRolePurpose::CurrentJointRecovery { .. } => None,
         MetadataRecoveryRolePurpose::CommittedHandoff { .. } => {
             authority.current_range().epoch.checked_add(2)
         }
-        MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
-        | MetadataRecoveryRolePurpose::ObserveFencedRecovery { .. } => {
-            return Err(invalid("readonly/current-joint scope cannot mint historical adoption authority in this producer"))
+        MetadataRecoveryRolePurpose::ObserveFencedRecovery { .. } => {
+            return Err(invalid(
+                "readonly scope cannot mint historical adoption authority",
+            ))
         }
     };
     if progress.node_id != *fence.node_id()
@@ -97,6 +99,9 @@ fn verify_history(
             ));
         }
     }
+    if let Some(joint) = authority.role().current_joint_historical_record()? {
+        require_current_joint_history(authority, command, observation, joint)?;
+    }
     if let Some(sparse) = observation.sparse_decision() {
         sparse.validate_shape(authority.scope(), command.index)?;
         if sparse.command() != command {
@@ -104,6 +109,99 @@ fn verify_history(
         }
     }
     Ok(())
+}
+
+fn require_current_joint_history(
+    authority: &FreshRangeRecoveryAuthority,
+    command: &RangeWriteCommand,
+    observation: &RecoveryHistoryObservation,
+    joint: &crate::distribution::NativeJointHandoffMetadataV1,
+) -> Result<()> {
+    let fence = observation.fence();
+    let history = fence.image_history();
+    if observation.sparse_decision().is_some()
+        || history
+            .sparse_committed_command_sha256
+            .as_ref()
+            .is_some_and(|sparse| sparse.contains_key(&command.index))
+    {
+        return Err(invalid(
+            "current joint historical recovery cannot reuse sparse decisions",
+        ));
+    }
+    if authority
+        .observations()
+        .get(fence.node_id())
+        .is_some_and(|bound| {
+            bound.store_open_id() != fence.store_open_id()
+                || bound.native_database_incarnation() != fence.native_database_incarnation()
+        })
+    {
+        return Err(invalid(
+            "joint historical voter changed its fenced Store or native open",
+        ));
+    }
+    if history.native_point.as_ref().is_some_and(|point| {
+        point.logical_genesis_sha256 != joint.logical_genesis_sha256()
+            || point.range_index < joint.range_index()
+            || (point.range_index == joint.range_index()
+                && point.logical_history_sha256 != joint.logical_history_sha256())
+    }) {
+        return Err(invalid(
+            "joint historical voter changed its protected native cut",
+        ));
+    }
+    if fence.node_id() != &authority.current_range().leader {
+        return Ok(());
+    }
+    let point = history
+        .native_point
+        .as_ref()
+        .ok_or_else(|| invalid("joint historical leader lacks its actual native point"))?;
+    let native = fence.native();
+    if native.invalidated
+        || !native.factory_initialization_complete
+        || native.native_applied_index != Some(point.range_index)
+        || native.native_receipt_sha256.as_deref() != Some(point.native_receipt_sha256.as_str())
+        || !observation.entry().is_some_and(|entry| {
+            matches!(
+                entry.state,
+                RangeWriteState::QuorumCommitted | RangeWriteState::Applied
+            )
+        })
+        || history.irreversible_command_sha256.get(&command.index) != Some(&command.checksum_sha256)
+    {
+        return Err(invalid(
+            "joint historical leader lacks exact irreversible command and native head",
+        ));
+    }
+    if let Some(pending) = &history.pending_native {
+        if point.range_index.checked_add(1) == Some(command.index)
+            && pending.index == command.index
+            && pending.command_checksum_sha256 == command.checksum_sha256
+            && !pending.materialized
+            && native.pending_command_index == Some(command.index)
+            && native.pending_command_id.as_deref() == Some(command.command_id.as_str())
+            && native.materialized_pending_index.is_none()
+        {
+            return Ok(());
+        }
+    } else if point.range_index == command.index
+        && native.pending_command_index.is_none()
+        && native.pending_command_id.is_none()
+        && native.materialized_pending_index.is_none()
+        && observation.joint_applied_head().is_some_and(|head| {
+            joint.range_index().checked_add(1) != Some(command.index)
+                || head.previous_sha256 == joint.logical_history_sha256()
+        })
+    {
+        // The opaque observation validated the head's commitment and exact
+        // Applied command against this authenticated frozen response.
+        return Ok(());
+    }
+    Err(invalid(
+        "joint historical leader lacks exact Pending predecessor or Applied head",
+    ))
 }
 fn compact_vote(observation: RecoveryHistoryObservation) -> HistoricalVote {
     let state = observation.entry().map(|entry| entry.state);
@@ -173,6 +271,7 @@ impl HistoricalCommandDecisionRound {
     pub(super) fn is_ready(&self) -> bool {
         let q = self.authority.member_credentials().len() / 2 + 1;
         self.votes.len() >= q
+            && self.has_required_joint_origin()
             && !self
                 .votes
                 .values()
@@ -189,12 +288,25 @@ impl HistoricalCommandDecisionRound {
                 .count()
                 >= q)
     }
+    fn has_required_joint_origin(&self) -> bool {
+        !matches!(
+            self.authority.scope().purpose,
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) || self
+            .votes
+            .contains_key(&self.authority.current_range().leader)
+    }
     pub(crate) fn finish(self) -> Result<HistoricalCommandDecision> {
         self.authority.require_live()?;
         let quorum = self.authority.member_credentials().len() / 2 + 1;
         if self.votes.len() < quorum {
             return Err(invalid(
                 "historical decision lacks current fenced voter quorum",
+            ));
+        }
+        if !self.has_required_joint_origin() {
+            return Err(invalid(
+                "joint historical decision lacks its authenticated NEW leader",
             ));
         }
         let has_cq = self.votes.values().any(|v| {
@@ -246,6 +358,14 @@ impl HistoricalCommandDecision {
     ) -> Result<crate::distribution_range_consensus::SparseDecisionAudit> {
         use crate::distribution_range_consensus::{SparseDecisionAudit, SparseDecisionVoteAudit};
         self.require_live()?;
+        if matches!(
+            self.scope().purpose,
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            return Err(invalid(
+                "current joint historical recovery cannot publish a sparse decision",
+            ));
+        }
         Ok(SparseDecisionAudit {
             scope: self.scope().clone(),
             members: self.authority.member_credentials().clone(),
@@ -339,6 +459,31 @@ impl CurrentHistoricalCertificationRound {
             ));
         }
         let node = observation.fence().node_id().clone();
+        if matches!(
+            scope.purpose,
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            if let Some(original) = self.decision.votes.get(&node) {
+                let actual = observation.fence();
+                let old = original.fence.image_history();
+                if original.fence.store_open_id() != actual.store_open_id()
+                    || original.fence.native_database_incarnation()
+                        != actual.native_database_incarnation()
+                    || (old.pending_native.is_some()
+                        && old
+                            .native_point
+                            .as_ref()
+                            .zip(observation.joint_applied_head())
+                            .is_some_and(|(previous, head)| {
+                                head.previous_sha256 != previous.logical_history_sha256
+                            }))
+                {
+                    return Err(invalid(
+                        "joint historical certification changed its fenced voter open or ancestry",
+                    ));
+                }
+            }
+        }
         if self.votes.contains_key(&node) {
             return Err(invalid("duplicate historical certifier"));
         }

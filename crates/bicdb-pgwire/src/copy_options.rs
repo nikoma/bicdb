@@ -2,7 +2,7 @@
 //! `copy_generic_opt_list` and `ProcessCopyOptions`), and the text and CSV
 //! formats they shape: DELIMITER, NULL, QUOTE, ESCAPE, FORCE_QUOTE,
 //! FORCE_NOT_NULL, FORCE_NULL, HEADER [MATCH] and ENCODING (UTF8, SQL_ASCII,
-//! LATIN1).
+//! LATIN1, and EUC_JP for client text/CSV).
 //!
 //! Options whose effect BicDB does not implement are refused with 0A000
 //! after PostgreSQL's own validation, before COPY mode starts: FREEZE (true),
@@ -43,6 +43,13 @@ impl ForceColumns {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyEncoding {
+    Utf8,
+    Latin1,
+    EucJp,
+}
+
 /// The processed options. `*_flags` are filled per target column by
 /// [`CopyOptions::resolve_columns`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,8 +68,7 @@ pub(crate) struct CopyOptions {
     pub(crate) force_quote_flags: Vec<bool>,
     pub(crate) force_not_null_flags: Vec<bool>,
     pub(crate) force_null_flags: Vec<bool>,
-    /// File encoding LATIN1 (ISO 8859-1); otherwise UTF8.
-    pub(crate) latin1: bool,
+    pub(crate) encoding: CopyEncoding,
     /// FREEZE (true): allowed only on a table this subtransaction created or
     /// truncated (checked when COPY starts).
     pub(crate) freeze: bool,
@@ -106,7 +112,7 @@ impl CopyOptions {
             force_quote_flags: Vec::new(),
             force_not_null_flags: Vec::new(),
             force_null_flags: Vec::new(),
-            latin1: false,
+            encoding: CopyEncoding::Utf8,
             freeze: false,
             default_marker: None,
             on_error_ignore: false,
@@ -439,9 +445,9 @@ fn conflicting() -> PgWireError {
 }
 
 /// Encodings by PostgreSQL's normalized name (lowercase, alphanumerics
-/// only), as `pg_char_to_encoding` knows them: `Some(true)` UTF8,
-/// `Some(false)` LATIN1, `None` another valid encoding.
-fn encoding_kind(name: &str) -> std::result::Result<Option<bool>, ()> {
+/// only), as `pg_char_to_encoding` knows them. `None` is another valid
+/// encoding.
+fn encoding_kind(name: &str) -> std::result::Result<Option<CopyEncoding>, ()> {
     // pg_char_to_encoding checks the raw byte length against NAMEDATALEN
     // before stripping punctuation.
     if name.len() >= 64 {
@@ -455,20 +461,21 @@ fn encoding_kind(name: &str) -> std::result::Result<Option<bool>, ()> {
     match clean.as_str() {
         // SQL_ASCII is never converted to or from, so it reads and writes
         // the server's UTF-8 as UTF8 does.
-        "utf8" | "unicode" | "sqlascii" => Ok(Some(true)),
-        "latin1" | "iso88591" => Ok(Some(false)),
-        "abc" | "alt" | "big5" | "euccn" | "eucjis2004" | "eucjp" | "euckr" | "euctw"
-        | "gb18030" | "gbk" | "iso88592" | "iso88593" | "iso88594" | "iso88595" | "iso88596"
-        | "iso88597" | "iso88598" | "iso88599" | "iso885910" | "iso885913" | "iso885914"
-        | "iso885915" | "iso885916" | "johab" | "koi8" | "koi8r" | "koi8u" | "latin2"
-        | "latin3" | "latin4" | "latin5" | "latin6" | "latin7" | "latin8" | "latin9"
-        | "latin10" | "mskanji" | "muleinternal" | "shiftjis" | "shiftjis2004" | "sjis"
-        | "tcvn" | "tcvn5712" | "uhc" | "vscii" | "win" | "win1250" | "win1251" | "win1252"
-        | "win1253" | "win1254" | "win1255" | "win1256" | "win1257" | "win1258" | "win866"
-        | "win874" | "win932" | "win936" | "win949" | "win950" | "windows1250" | "windows1251"
-        | "windows1252" | "windows1253" | "windows1254" | "windows1255" | "windows1256"
-        | "windows1257" | "windows1258" | "windows866" | "windows874" | "windows932"
-        | "windows936" | "windows949" | "windows950" => Ok(None),
+        "utf8" | "unicode" | "sqlascii" => Ok(Some(CopyEncoding::Utf8)),
+        "latin1" | "iso88591" => Ok(Some(CopyEncoding::Latin1)),
+        "eucjp" => Ok(Some(CopyEncoding::EucJp)),
+        "abc" | "alt" | "big5" | "euccn" | "eucjis2004" | "euckr" | "euctw" | "gb18030" | "gbk"
+        | "iso88592" | "iso88593" | "iso88594" | "iso88595" | "iso88596" | "iso88597"
+        | "iso88598" | "iso88599" | "iso885910" | "iso885913" | "iso885914" | "iso885915"
+        | "iso885916" | "johab" | "koi8" | "koi8r" | "koi8u" | "latin2" | "latin3" | "latin4"
+        | "latin5" | "latin6" | "latin7" | "latin8" | "latin9" | "latin10" | "mskanji"
+        | "muleinternal" | "shiftjis" | "shiftjis2004" | "sjis" | "tcvn" | "tcvn5712" | "uhc"
+        | "vscii" | "win" | "win1250" | "win1251" | "win1252" | "win1253" | "win1254"
+        | "win1255" | "win1256" | "win1257" | "win1258" | "win866" | "win874" | "win932"
+        | "win936" | "win949" | "win950" | "windows1250" | "windows1251" | "windows1252"
+        | "windows1253" | "windows1254" | "windows1255" | "windows1256" | "windows1257"
+        | "windows1258" | "windows866" | "windows874" | "windows932" | "windows936"
+        | "windows949" | "windows950" => Ok(None),
         _ => Err(()),
     }
 }
@@ -489,7 +496,7 @@ pub(crate) fn process_copy_options(defs: &[CopyDefElem], is_from: bool) -> Resul
     let mut force_quote = ForceColumns::None;
     let mut force_not_null = ForceColumns::None;
     let mut force_null = ForceColumns::None;
-    let mut encoding: Option<Option<bool>> = None;
+    let mut encoding = None;
     let mut on_error_ignore: Option<bool> = None;
     let mut log_verbosity: Option<String> = None;
     let mut reject_limit: Option<i64> = None;
@@ -853,15 +860,20 @@ pub(crate) fn process_copy_options(defs: &[CopyDefElem], is_from: bool) -> Resul
     if convert_selectively {
         return Err(unsupported("COPY CONVERT_SELECTIVELY is not supported"));
     }
-    let latin1 = match encoding {
-        None | Some(Some(true)) => false,
-        Some(Some(false)) => true,
+    let encoding = match encoding {
+        None => CopyEncoding::Utf8,
+        Some(Some(encoding)) => encoding,
         Some(None) => {
             return Err(unsupported(
-                "COPY ENCODING other than UTF8 and LATIN1 is not supported",
+                "COPY ENCODING other than UTF8, LATIN1 and EUC_JP is not supported",
             ))
         }
     };
+    if binary && encoding == CopyEncoding::EucJp {
+        return Err(unsupported(
+            "COPY ENCODING EUC_JP requires text or CSV mode",
+        ));
+    }
 
     let (header, header_match) = header.unwrap_or((false, false));
     Ok(CopyOptions {
@@ -879,7 +891,7 @@ pub(crate) fn process_copy_options(defs: &[CopyDefElem], is_from: bool) -> Resul
         force_quote_flags: Vec::new(),
         force_not_null_flags: Vec::new(),
         force_null_flags: Vec::new(),
-        latin1,
+        encoding,
         freeze: freeze == Some(true),
         default_marker: default_print,
         on_error_ignore: ignore,
@@ -1214,8 +1226,10 @@ pub(crate) fn render_csv_value(
 
 /// A rendered text/CSV line in the file encoding.
 pub(crate) fn encode_copy_line(line: String, opts: &CopyOptions) -> Result<Vec<u8>> {
-    if !opts.latin1 {
-        return Ok(line.into_bytes());
+    match opts.encoding {
+        CopyEncoding::Utf8 => return Ok(line.into_bytes()),
+        CopyEncoding::EucJp => return crate::copy_euc_jp::encode(&line),
+        CopyEncoding::Latin1 => {}
     }
     let mut bytes = Vec::with_capacity(line.len());
     for ch in line.chars() {
@@ -1299,7 +1313,7 @@ mod tests {
             ("(force_null (a))", true, "0A000"),
             ("(null 'a,b', delimiter ',')", true, "22023"),
             ("(encoding 'nonsense')", true, "22023"),
-            ("(encoding 'EUC_JP')", true, "0A000"),
+            ("(format binary, encoding 'EUC_JP')", true, "0A000"),
             ("(on_error ignore)", false, "22023"),
             ("(on_error maybe)", true, "22023"),
             ("(reject_limit 5)", true, "22023"),
@@ -1314,6 +1328,7 @@ mod tests {
         for sql in [
             "(freeze false, on_error stop, log_verbosity verbose, encoding 'UTF-8')",
             "(encoding 'latin1')",
+            "(encoding 'euc-jp')",
             "(on_error ignore, reject_limit 2, log_verbosity verbose)",
             "(default 'd')",
             "(freeze)",

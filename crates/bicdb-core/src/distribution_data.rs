@@ -1400,6 +1400,7 @@ impl ClusterDataNodeService {
                 &self.range_writes,
                 role.current_range(),
                 &command,
+                None,
                 cancellation,
             )?
             .ok_or_else(|| data_error("joint Pending drain lacks the protected activation"))?;

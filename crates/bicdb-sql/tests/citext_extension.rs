@@ -186,13 +186,10 @@ fn citext_heap_preserves_spelling_and_fences_keys_in_both_storage_modes() {
                 .rows,
             [vec![text("mixed")]],
         );
-        assert_eq!(
-            sql.execute("CREATE UNIQUE INDEX ci_unique ON ci_heap (value)")
-                .unwrap_err()
-                .sqlstate(),
-            "23505",
-            "{mode}"
-        );
+        let duplicate = sql
+            .execute("CREATE UNIQUE INDEX ci_unique ON ci_heap (value)")
+            .unwrap_err();
+        assert_eq!(duplicate.sqlstate(), "23505", "{mode}: {duplicate}");
         for statement in [
             "CREATE INDEX ci_nonunique ON ci_heap (value)",
             "CREATE UNIQUE INDEX ci_expression ON ci_heap ((value::text))",

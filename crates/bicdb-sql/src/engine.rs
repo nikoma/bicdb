@@ -121,6 +121,8 @@ fn parse_inference_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
     }
     let atomic = crate::sql_atomic_body::lower(sql);
     let sql = atomic.as_ref().map_or(sql, |lowered| lowered.sql.as_str());
+    let lowered_paths = crate::json_table::lower_authored_paths(db, sql)?;
+    let sql = lowered_paths.as_deref().unwrap_or(sql);
     let parse_sql = rewrite_postgres_parse_compat(sql);
     let sql_for_parse = parse_sql.as_deref().unwrap_or(sql);
     reject_oversized_sql(sql_for_parse)?;
@@ -140,6 +142,9 @@ fn parse_inference_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
     }
     if crate::json_table::mentions_json_table(sql) {
         crate::json_table::validate_authored_columns(db, &statements)?;
+    }
+    if lowered_paths.is_some() {
+        crate::json_table::rewrite_json_tables(&mut statements)?;
     }
     fold_profiled_select_aliases(db, &mut statements)?;
     oracle::lock_waits::validate(db, &statements)?;

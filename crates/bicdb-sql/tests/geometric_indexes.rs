@@ -4,7 +4,7 @@ use bicdb_sql::{SqlSession, SqlValue};
 fn plan_lines(session: &mut SqlSession<'_>, sql: &str) -> Vec<String> {
     session
         .execute(&format!("EXPLAIN {sql}"))
-        .unwrap()
+        .unwrap_or_else(|error| panic!("EXPLAIN {sql}: {error}"))
         .rows
         .into_iter()
         .map(|row| row[0].to_cell())

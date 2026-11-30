@@ -935,10 +935,9 @@ impl BicDb {
                                 .definition
                                 .enforces_unique_key(&decode_index_key(encoded))
                         {
-                            return Err(BicDbError::Index(format!(
-                                "unique index `{}` has duplicate keys",
-                                state.definition.name
-                            )));
+                            return Err(BicDbError::UniqueIndexBuildConflict {
+                                index: state.definition.name.clone(),
+                            });
                         }
                         previous = Some(encoded.clone());
                     }

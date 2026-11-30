@@ -4253,8 +4253,10 @@ impl<'db> SqlEngine<'db> {
                     _ => Some("text".to_string()),
                 }
             }
-            "length" | "char_length" | "character_length" | "octet_length" | "bit_length"
-            | "position" | "strpos" | "ascii" => Some("int4".to_string()),
+            "length" | "pg_catalog.length" | "char_length" | "character_length"
+            | "octet_length" | "bit_length" | "position" | "strpos" | "ascii" => {
+                Some("int4".to_string())
+            }
             "bit_count" | "crc32" | "crc32c" => Some("int8".to_string()),
             "bicdb_oracle_blob_getlength"
             | "bicdb_oracle_blob_istemporary"

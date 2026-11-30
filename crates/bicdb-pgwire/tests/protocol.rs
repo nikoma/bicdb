@@ -10539,6 +10539,12 @@ fn extended_query_binary_text_search_parameters_and_results_match_postgres() {
         "SELECT pg_catalog.length($1), length($2), length($3)",
         &[3614, 601, 602],
     );
+    send_describe_statement(&mut client, "typed_length");
+    send_sync(&mut client);
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert!(rows.is_empty());
+    assert_eq!(oids, [23, 701, 701]);
+
     send_bind_binary(
         &mut client,
         "",

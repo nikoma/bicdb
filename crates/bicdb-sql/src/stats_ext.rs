@@ -77,6 +77,29 @@ pub(crate) fn list_stats(db: &BicDb) -> Result<Vec<StatsObject>> {
     Ok(objects)
 }
 
+/// Raw catalog records for named statistics with a recorded dependency on
+/// this column. Resolve persisted table identities as the catalog reader does
+/// and keep each original record for the table DDL's undo.
+pub(crate) fn directly_dependent_statistics(
+    db: &BicDb,
+    table: &str,
+    column: &str,
+) -> Result<Vec<Record>> {
+    list_stats(db)?
+        .into_iter()
+        .filter(|object| {
+            object.table == table && object.columns.iter().any(|target| target == column)
+        })
+        .map(|object| {
+            db.get(STATS_COLLECTION, &key(&object.schema, &object.name))?
+                .map(|record| (*record).clone())
+                .ok_or_else(|| {
+                    SqlError::InvalidSql("dependent statistics record disappeared".into())
+                })
+        })
+        .collect()
+}
+
 fn reserved_table_identity(db: &BicDb, schema: &TableSchema) -> Result<Option<i64>> {
     let Some(oid) = schema.row_type_oid else {
         return Ok(None);

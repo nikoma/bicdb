@@ -197,8 +197,10 @@ jobs:
         suite:
           - name: bicdb-core
             args: -p bicdb-core
+            cache-key: core-opt-dependencies
           - name: bicdb-pgwire
             args: -p bicdb-pgwire
+            cache-key: pgwire-default
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -207,6 +209,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ripgrep
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.suite.cache-key }}
       # bicdb-core's projection chaos test deliberately refuses to run unless
       # its out-of-process crash helper exists. No other suite needs the full
       # workspace's examples, so build exactly that helper in the core job.

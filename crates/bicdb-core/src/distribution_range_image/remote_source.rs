@@ -655,9 +655,12 @@ impl NativeRemoteImageSourceSession {
                 )
             }
             NativeRemoteImageSourceOperationV1::Finish => {
-                NativeRemoteImageSourcePayloadV1::Finished(
-                    self.capture.as_ref().unwrap().completed_seal()?,
-                )
+                // Both source-current checks validate this same retained
+                // capture. Assembling the seal only reads session data under
+                // the original session guard and does no storage or network I/O.
+                let capture = self.capture.as_ref().unwrap();
+                capture.require_export_complete()?;
+                NativeRemoteImageSourcePayloadV1::Finished(capture.seal_from_retained_export())
             }
         };
         self.require_source_current(own, business, &token)?;

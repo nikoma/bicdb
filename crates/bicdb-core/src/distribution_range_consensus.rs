@@ -3660,7 +3660,14 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         };
         // A waiting writer must not enter native mutation admission while an
         // actual point read holds this same logical range reservation.
-        let mutation = self.range_mutations.try_enter(range.id)?;
+        let native_app = native_database.is_some()
+            && matches!(intent.mutations.as_slice(), [mutation]
+                if mutation.collection == crate::distribution_events::CLUSTER_EVENTS_COLLECTION);
+        let mutation = if native_app {
+            self.range_mutations.try_enter_native_origin(range.id)?
+        } else {
+            self.range_mutations.try_enter(range.id)?
+        };
         let authority = &RangeMutationAuthority::Mutation(&mutation);
         let voters = range
             .replicas

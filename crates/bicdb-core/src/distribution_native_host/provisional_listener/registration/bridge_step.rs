@@ -720,6 +720,9 @@ pub(super) fn observe_bridge_phase(
             "joint bridge phase observer is outside the committed NEW member set",
         ));
     }
+    let outside_coordinator = fresh.coordinator
+        && fresh.own.metadata_leader_id() == peer.node_id()
+        && !data.new_members().contains_key(peer.node_id());
     let BridgeStepOwn { own, business, .. } = fresh;
     // The reported window counts from `served_from`, the instant this
     // member began serving the request. The observer adds it to the instant
@@ -747,11 +750,40 @@ pub(super) fn observe_bridge_phase(
             // holds (bridge and activation) and reports itself NOT released,
             // with no writer audit: its freeze may already be dropped and
             // armed, but no window of its own confirmed that yet.
+            let target = release.local_node_id();
+            let needs_origin_turn = kind == NativeJointBridgePhaseKindV1::Release
+                && outside_coordinator
+                && release_confirmed
+                && release.bridge().uses_protected_release_observation()
+                && target == &release.data().activation_range().leader
+                && !release.data().old_members().contains_key(target)
+                && {
+                    use crate::distribution::NativeJointHandoffStageV1::AwaitingActivation;
+                    let topology = own.committed_topology(business)?;
+                    let awaiting = topology
+                        .relocations
+                        .get(&request.relocation_id)
+                        .is_some_and(|relocation| {
+                            &relocation.target == target
+                                && relocation
+                                    .native_joint_handoff_v1
+                                    .as_ref()
+                                    .is_some_and(|record| record.stage() == AwaitingActivation)
+                        });
+                    awaiting
+                        && topology.range_by_id(request.range_id).is_some_and(|range| {
+                            use crate::distribution_native_read::canonical_range;
+                            canonical_range(range)
+                                == canonical_range(release.data().activation_range())
+                        })
+                };
             let mut facts =
                 if kind == NativeJointBridgePhaseKindV1::WriterAudit && release_confirmed {
-                    // This member's own audit of this very observation: DATA
-                    // the observing member validates completely, never trusts.
+                    // This member's own audit is DATA that the observing member
+                    // validates independently.
                     release.observe_fresh_writer_audit_phase(own, business, token)?
+                } else if needs_origin_turn {
+                    release.observe_fresh_release_with_origin_handoff(own, business, token)?
                 } else {
                     release.observe_fresh_release_phase(own, business, token, true)?
                 };

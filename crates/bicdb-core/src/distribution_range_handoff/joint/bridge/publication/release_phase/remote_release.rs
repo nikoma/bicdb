@@ -565,6 +565,39 @@ impl NativeJointMemberRelease {
         request.check()?;
         Ok(facts)
     }
+    /// Give an already authenticated outside-coordinator observation one
+    /// local turn against new origin admissions on the actual released leader.
+    pub(crate) fn observe_fresh_release_with_origin_handoff(
+        &self,
+        metadata: crate::distribution_consensus::HostMetadataReadObservation,
+        business: Uuid,
+        parent: &crate::CancellationToken,
+    ) -> Result<NativeJointReleasePhaseFacts> {
+        let request = self.bound(parent).child_with_deadline(metadata.deadline());
+        request.check()?;
+        metadata.require_live_request(business)?;
+        let turn = self
+            .continuation
+            .with_owner(&self.local, |service, owner| {
+                let NativeJointReleaseOwnerView::Dropped(original) = owner else {
+                    return Ok(None);
+                };
+                let Some(actual) = service.try_lock() else {
+                    return Ok(None);
+                };
+                if original.activation_sha256()? != self.activation_sha256 {
+                    return Err(invalid("release observation changed retained activation"));
+                }
+                actual.reserve_released_joint_observation(original, &request)
+            })?;
+        // The wait carries no owner, service, DB or journal latch. A miss
+        // falls through to the existing strict observation and its refusal.
+        let wait = request.child_with_deadline(Instant::now() + RELEASE_FACT_SERVICE_WAIT);
+        let _turn = turn.filter(|turn| turn.wait_quiescent(&wait).is_ok());
+        request.check()?;
+        self.observe_fresh_release_phase(metadata, business, &request, true)
+    }
+
     /// The same read-only RELEASE observation, additionally carrying this
     /// member's own metadata read audit of that very observation when the
     /// member is released and armed: exactly the value the in-process writer

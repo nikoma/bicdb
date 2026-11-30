@@ -718,3 +718,98 @@ fn dcbrt_calls_use_the_catalog_float8_signature() {
         );
     }
 }
+
+#[test]
+fn pg_catalog_int8_shift_procedures_bind_exact_signature_and_keep_bigint() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let sql = "SELECT (pg_catalog.int8shl((-1)::bigint, '63') + 1) AS shifted,
+                      int8shr('-9223372036854775808'::bigint, 63) AS signed,
+                      int8shl(1::smallint, 64::smallint) AS wrapped,
+                      int8shr(NULL::bigint, 1) AS absent";
+    let mut session = SqlSession::new(&mut db);
+    let result = session.execute(sql).unwrap();
+    assert_eq!(result.column_types, vec![Some("int8".into()); 4]);
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            SqlValue::Int(i64::MIN + 1),
+            SqlValue::Int(-1),
+            SqlValue::Int(1),
+            SqlValue::Null,
+        ]]
+    );
+    for (sql, state) in [
+        ("SELECT int8shl(1::bigint, 63::bigint)", "42883"),
+        ("SELECT pg_catalog.int8shr(1, '1'::text)", "42883"),
+        ("SELECT int8shl(NULL, 'no')", "22P02"),
+        ("SELECT int8shl(1, '2147483648')", "22003"),
+    ] {
+        assert_eq!(session.execute(sql).unwrap_err().sqlstate(), state, "{sql}");
+    }
+    let procedures = session
+        .execute(
+            "SELECT oid, prorettype, proargtypes::text, proisstrict, provolatile, proparallel
+         FROM pg_catalog.pg_proc WHERE oid IN (1908, 1909) ORDER BY oid",
+        )
+        .unwrap();
+    assert_eq!(
+        procedures.rows,
+        [1908, 1909].map(|oid| vec![
+            SqlValue::Int(oid),
+            SqlValue::Int(20),
+            SqlValue::String("20 23".into()),
+            SqlValue::Bool(true),
+            SqlValue::String("i".into()),
+            SqlValue::String("s".into()),
+        ])
+    );
+    let aliases = session
+        .execute(
+            "SELECT 'pg_catalog.int8shl(bigint,integer)'::regprocedure::oid,
+                'pg_catalog.int8shr(bigint,integer)'::regprocedure::oid",
+        )
+        .unwrap();
+    assert_eq!(
+        aliases.rows,
+        vec![vec![SqlValue::Int(1908), SqlValue::Int(1909)]]
+    );
+
+    let gucs = session.session_gucs().clone();
+    drop(session);
+    let described =
+        bicdb_sql::infer_query_result_columns_for_describe_with_session(&db, sql, &gucs, None)
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        described,
+        ["shifted", "signed", "wrapped", "absent"].map(|name| (name.into(), Some("int8".into())))
+    );
+}
+
+#[test]
+fn pg_catalog_int8_shift_procedure_keeps_bigint_in_a_reopened_check() {
+    let root = tempfile::tempdir().unwrap();
+    {
+        let mut db = BicDb::open(root.path()).unwrap();
+        SqlSession::new(&mut db)
+            .execute(
+                "CREATE TABLE shift_check(n bigint
+                 CHECK ((pg_catalog.int8shl(n, 63) + 1) < 0));
+             INSERT INTO shift_check VALUES (1)",
+            )
+            .unwrap();
+    }
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute("INSERT INTO shift_check VALUES (-1)")
+        .unwrap();
+    assert_eq!(
+        session
+            .execute("INSERT INTO shift_check VALUES (2)")
+            .unwrap_err()
+            .sqlstate(),
+        "23514"
+    );
+}

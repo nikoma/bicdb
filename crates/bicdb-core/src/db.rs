@@ -12223,6 +12223,27 @@ impl BicDb {
         ))
     }
 
+    /// Require readers that interpret persisted SQL legacy Ispell dictionaries.
+    pub fn enable_sql_text_search_ispell_v1(&mut self) -> Result<()> {
+        self.ensure_writable("enable SQL Ispell dictionaries")?;
+        self.install_replicated_reader_features(&[
+            format::SQL_TEXT_SEARCH_ISPELL_V1_FEATURE_FLAG.into()
+        ])?;
+        self.check_recovery_state()
+    }
+
+    pub fn require_sql_text_search_ispell_v1(&self) -> Result<()> {
+        if format::required_reader_features(&self.path)?
+            .iter()
+            .any(|feature| feature == format::SQL_TEXT_SEARCH_ISPELL_V1_FEATURE_FLAG)
+        {
+            return Ok(());
+        }
+        Err(BicDbError::FormatCompatibility(
+            "SQL Ispell dictionary is missing its required reader capability".into(),
+        ))
+    }
+
     /// Fence readers that cannot replay generic SQL rename before-images.
     /// The SQL host must call this before its first rename journal write. This
     /// only installs the format capability; it does not perform DDL recovery.

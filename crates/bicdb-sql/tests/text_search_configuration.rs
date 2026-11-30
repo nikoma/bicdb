@@ -200,6 +200,97 @@ fn synonym_dictionary_preserves_prefixes_in_queries_and_survives_reopen() {
 }
 
 #[test]
+fn legacy_ispell_direct_lexize_matches_postgres_compounds_after_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    {
+        let mut db = BicDb::open(root.path()).unwrap();
+        let mut sql = SqlSession::new(&mut db);
+        sql.execute(
+            "CREATE TEXT SEARCH DICTIONARY ispell (
+                Template=ispell, DictFile=ispell_sample, AffFile=ispell_sample
+            )",
+        )
+        .unwrap();
+        sql.execute("CREATE TEXT SEARCH CONFIGURATION ispell_tst (COPY=english)")
+            .unwrap();
+        for statement in [
+            "ALTER TEXT SEARCH CONFIGURATION ispell_tst ALTER MAPPING FOR asciiword WITH ispell, english_stem",
+            "ALTER TEXT SEARCH CONFIGURATION ispell_tst ALTER MAPPING REPLACE english_stem WITH ispell",
+        ] {
+            assert_eq!(sql.execute(statement).unwrap_err().sqlstate(), "0A000");
+        }
+        assert_eq!(
+            sql.execute(
+                "CREATE TEXT SEARCH DICTIONARY unavailable (
+                    Template=ispell, DictFile=ispell_sample, AffFile=hunspell_sample
+                )"
+            )
+            .unwrap_err()
+            .sqlstate(),
+            "F0000"
+        );
+        db.require_sql_text_search_ispell_v1().unwrap();
+    }
+
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut sql = SqlSession::new(&mut db);
+    // Original PostgreSQL REL_18_4 tsdicts.sql legacy dictionary block.
+    for (word, expected) in [
+        ("skies", Some("{sky}")),
+        ("bookings", Some("{booking,book}")),
+        ("booking", Some("{booking,book}")),
+        ("foot", Some("{foot}")),
+        ("foots", Some("{foot}")),
+        ("rebookings", Some("{booking,book}")),
+        ("rebooking", Some("{booking,book}")),
+        ("rebook", None),
+        ("unbookings", Some("{book}")),
+        ("unbooking", Some("{book}")),
+        ("unbook", Some("{book}")),
+        ("footklubber", Some("{foot,klubber}")),
+        (
+            "footballklubber",
+            Some("{footballklubber,foot,ball,klubber,football,klubber}"),
+        ),
+        ("ballyklubber", Some("{ball,klubber}")),
+        ("footballyklubber", Some("{foot,ball,klubber}")),
+        ("SKIES", Some("{sky}")),
+        ("bally", None),
+        ("", None),
+    ] {
+        let rows = sql
+            .execute(&format!("SELECT ts_lexize('ispell', '{word}')::text"))
+            .unwrap()
+            .rows;
+        if let Some(expected) = expected {
+            assert_eq!(rows[0][0].to_cell(), expected, "{word}");
+        } else {
+            assert_eq!(rows[0][0], SqlValue::Null, "{word}");
+        }
+    }
+    let rows = sql
+        .execute(
+            "SELECT oid, tmplinit::oid, tmpllexize::oid
+             FROM pg_catalog.pg_ts_template WHERE tmplname = 'ispell'",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        vec![vec![
+            SqlValue::Int(3733),
+            SqlValue::Int(3731),
+            SqlValue::Int(3732),
+        ]]
+    );
+    let rows = sql
+        .execute("SELECT ts_lexize('ispell', NULL::text), ts_lexize(NULL::regdictionary, 'book')")
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![SqlValue::Null, SqlValue::Null]]);
+}
+
+#[test]
 fn copied_text_search_configurations_keep_their_oid_and_lexemes_after_reopen() {
     let root = tempfile::tempdir().unwrap();
     let values = {

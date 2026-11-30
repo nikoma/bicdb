@@ -502,6 +502,7 @@ fn parse_mapping_dictionaries(catalog: &Catalog, mut tokens: Tokens<'_>) -> Resu
     let mut ids = Vec::new();
     loop {
         let (id, rest) = text_search_dictionary_oid(catalog, tokens)?;
+        require_mapping_dictionary(catalog, id)?;
         ids.push(id);
         match rest {
             [Token::Comma, tail @ ..] => tokens = tail,
@@ -509,6 +510,20 @@ fn parse_mapping_dictionaries(catalog: &Catalog, mut tokens: Tokens<'_>) -> Resu
             _ => return Err(syntax_error(rest.first())),
         }
     }
+}
+
+fn require_mapping_dictionary(catalog: &Catalog, oid: u32) -> Result<()> {
+    if catalog
+        .find_dictionary(oid)
+        .is_some_and(|object| object.template == crate::fts::dictionary::ISPELL_TEMPLATE)
+    {
+        return Err(SqlError::data_exception_public(
+            "0A000",
+            "Ispell dictionary mappings require grouped text search lexemes",
+            None,
+        ));
+    }
+    Ok(())
 }
 
 fn replace_text_search_dictionary<'a>(
@@ -527,6 +542,7 @@ fn replace_text_search_dictionary<'a>(
     if !tail.is_empty() {
         return Err(syntax_error(tail.first()));
     }
+    require_mapping_dictionary(catalog, new)?;
     for oid in mappings.flatten() {
         if *oid == old {
             *oid = new;

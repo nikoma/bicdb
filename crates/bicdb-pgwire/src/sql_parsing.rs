@@ -1910,6 +1910,11 @@ pub(crate) fn parse_copy_statement(sql: &str) -> Result<Option<CopyStatement>> {
     }
     defs.extend(parse_copy_option_list(options)?);
     let copy_options = process_copy_options(&defs, direction == CopyDirection::FromStdin)?;
+    if copy_options.encoding == CopyEncoding::EucJp && endpoint != CopyEndpoint::Client {
+        return Err(PgWireError::Sql(SqlError::Unsupported(
+            "COPY ENCODING EUC_JP requires STDIN or STDOUT".into(),
+        )));
+    }
     let binary = copy_options.binary;
     let format = if copy_options.csv {
         CopyFormat::Csv
@@ -2175,7 +2180,10 @@ pub(crate) fn copy_in_data(state: &mut ConnectionState, payload: &[u8]) -> Resul
         copy.pending_bytes.extend_from_slice(payload);
         return copy_in_binary_rows(copy);
     }
-    if copy.spec.options.latin1 {
+    if copy.spec.options.encoding == CopyEncoding::EucJp {
+        return copy_in_euc_jp(copy, payload, false);
+    }
+    if copy.spec.options.encoding == CopyEncoding::Latin1 {
         // ENCODING 'LATIN1': every byte is the code point of its value.
         copy.pending
             .extend(payload.iter().map(|&byte| char::from(byte)));
@@ -2225,6 +2233,33 @@ pub(crate) fn copy_in_data(state: &mut ConnectionState, payload: &[u8]) -> Resul
     payload_records(copy)?;
     if copy.text_trailer_seen {
         copy.pending_bytes.clear();
+    }
+    Ok(())
+}
+
+fn copy_in_euc_jp(copy: &mut CopyInState, payload: &[u8], eof: bool) -> Result<()> {
+    if copy.deferred_error.is_some() {
+        return Ok(());
+    }
+    let mut bytes = std::mem::take(&mut copy.pending_bytes);
+    bytes.extend_from_slice(payload);
+    let (consumed, error) = crate::copy_euc_jp::decode_prefix(&bytes, &mut copy.pending, eof);
+    payload_records(copy)?;
+    if let Some(error) = error {
+        if !copy.text_trailer_seen && copy.deferred_error.is_none() {
+            // The record was never successfully read, so its context has a
+            // line number but no quoted record. Replay earlier complete rows
+            // before raising the encoding error.
+            let prefix = std::mem::take(&mut copy.pending);
+            note_csv_embedded_lines(copy, &prefix, false);
+            copy.line_number += 1 + std::mem::take(&mut copy.csv_embedded_lines);
+            copy.deferred_error = Some(with_copy_line_context(error, copy, None));
+        }
+    }
+    if copy.text_trailer_seen || copy.deferred_error.is_some() {
+        copy.pending.clear();
+    } else {
+        copy.pending_bytes.extend_from_slice(&bytes[consumed..]);
     }
     Ok(())
 }
@@ -2408,6 +2443,9 @@ pub(crate) fn finish_copy_in_inner(
         .copy_in
         .take()
         .ok_or_else(|| PgWireError::Protocol("COPY FROM STDIN is not active".to_string()))?;
+    if copy.spec.options.encoding == CopyEncoding::EucJp && !copy.pending_bytes.is_empty() {
+        copy_in_euc_jp(&mut copy, &[], true)?;
+    }
     if !copy.pending_bytes.is_empty() {
         return Err(PgWireError::Protocol(
             "COPY data ends with an incomplete UTF-8 character".to_string(),

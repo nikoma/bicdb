@@ -14,6 +14,7 @@ mod function_call;
 mod query_exec;
 mod routine_outcome_trace;
 pub(crate) use query_exec::*;
+mod copy_euc_jp;
 mod copy_options;
 pub(crate) use copy_options::*;
 mod server_copy;

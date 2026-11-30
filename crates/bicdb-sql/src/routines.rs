@@ -4058,17 +4058,14 @@ pub(crate) fn alter_table_rename_column(
     schema: &mut TableSchema,
     old_column: &str,
     new_column: &str,
+    updated_statistics: Vec<Record>,
 ) -> Result<()> {
     if schema.column(new_column).is_some() {
         return Err(SqlError::InvalidSql(format!(
             "column \"{new_column}\" of relation \"{table}\" already exists"
         )));
     }
-    let Some(idx) = schema
-        .columns
-        .iter()
-        .position(|candidate| candidate.name.eq_ignore_ascii_case(old_column))
-    else {
+    let Some(idx) = drop_column_index(schema, old_column) else {
         return Err(SqlError::InvalidSql(format!(
             "column \"{old_column}\" of relation \"{table}\" does not exist"
         )));
@@ -4090,7 +4087,17 @@ pub(crate) fn alter_table_rename_column(
         rename_record_column(&mut record, &old_actual, new_column);
         db.insert(table, record)?;
     }
-    save_schema(db, schema)
+    let changes = updated_statistics
+        .into_iter()
+        .map(|record| {
+            (
+                crate::stats_ext::STATS_COLLECTION,
+                record.id.clone(),
+                Some(record),
+            )
+        })
+        .collect();
+    save_schema_with_catalog_changes(db, schema, changes)
 }
 
 pub(crate) fn alter_table_rename_table(

@@ -2498,7 +2498,29 @@ impl<'db> SqlSession<'db> {
                     let owned_sequence = schema
                         .column(&old_column)
                         .and_then(|column| column.default_sequence.clone());
-                    self.capture_table_state_undo(&table, &schema)?;
+                    let mut original_statistics = Vec::new();
+                    let mut updated_statistics = Vec::new();
+                    if !oracle::is_oracle_database(self.db_ref())? {
+                        // Match the same actual column the physical rename
+                        // resolves, before the schema or its rows change.
+                        if let Some(index) = drop_column_index(&schema, &old_column) {
+                            let actual = &schema.columns[index].name;
+                            (original_statistics, updated_statistics) =
+                                crate::stats_ext::rename_expression_statistics_column(
+                                    self.db_ref(),
+                                    &schema,
+                                    actual,
+                                    &new_column,
+                                )?
+                                .into_iter()
+                                .unzip();
+                        }
+                    }
+                    self.capture_table_state_with_statistics_undo(
+                        &table,
+                        &schema,
+                        &original_statistics,
+                    )?;
                     if let Some(column) = schema.column(&old_column) {
                         let column = column.name.clone();
                         rename_policy_column_references(&mut schema, &column, &new_column)?;
@@ -2509,6 +2531,7 @@ impl<'db> SqlSession<'db> {
                         &mut schema,
                         &old_column,
                         &new_column,
+                        updated_statistics,
                     )?;
                     self.change_column_privileges(&table, &old_column, Some(&new_column))?;
                     if let Some(index) = attribute_index {

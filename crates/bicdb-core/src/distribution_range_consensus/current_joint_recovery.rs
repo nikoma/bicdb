@@ -392,6 +392,22 @@ impl RangeWriteStore {
         crate::distribution_range_handoff::NativeJointPhaseTrace::finish_detail(archive_trace);
         Ok(fact)
     }
+    /// A historical command may use the exact own Pending predecessor proven
+    /// by Fence. This observation is deliberately separate from clean Ready.
+    pub(super) fn require_fenced_current_joint_historical_domain(
+        &self,
+        db: &crate::BicDb,
+        role: &RecoveryRoleAdmission,
+        scope: &RecoveryFenceScope,
+        frozen: &FrozenRangeMutationPermit,
+        parent: &CancellationToken,
+    ) -> Result<NativeCurrentJointRecoveryDomain> {
+        self.current_joint_scope_constraint(scope)?;
+        let fact =
+            db.observe_current_joint_recovery_domain_for_fence(self, role, scope, frozen, parent)?;
+        self.require_current_joint_scope_against_fact(db, scope, parent, &fact)?;
+        Ok(fact)
+    }
     fn require_current_joint_scope_against_fact(
         &self,
         db: &crate::BicDb,

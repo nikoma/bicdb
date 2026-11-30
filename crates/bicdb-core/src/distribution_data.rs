@@ -1797,7 +1797,9 @@ impl ClusterDataNodeService {
             decision,
             frozen,
             cancellation,
-            |store, native| store.certify_historical_command(role, native, decision),
+            |store, db, native, controlled, joint| {
+                store.certify_historical_command(db, role, native, decision, controlled, joint)
+            },
         )
     }
     pub(crate) fn certify_sparse_native_historical_command(
@@ -1807,12 +1809,22 @@ impl ClusterDataNodeService {
         frozen: &crate::distribution_range_mutation::FrozenRangeMutationPermit,
         cancellation: &crate::CancellationToken,
     ) -> Result<crate::distribution_range_consensus::HistoricalRangeCertification> {
+        if matches!(
+            decision.scope().purpose,
+            crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            return Err(data_error(
+                "sparse CurrentJoint historical Certify is unsupported",
+            ));
+        }
         self.certify_native_historical_command_inner(
             role,
             decision,
             frozen,
             cancellation,
-            |store, native| store.certify_sparse_historical_command(role, native, decision),
+            |store, _, native, _, _| {
+                store.certify_sparse_historical_command(role, native, decision)
+            },
         )
     }
     #[cfg(test)]
@@ -1824,12 +1836,20 @@ impl ClusterDataNodeService {
         cancellation: &crate::CancellationToken,
         write: impl FnOnce(&std::path::Path, &[u8], bool) -> Result<()>,
     ) -> Result<crate::distribution_range_consensus::HistoricalRangeCertification> {
+        if matches!(
+            decision.scope().purpose,
+            crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            return Err(data_error(
+                "sparse CurrentJoint historical Certify is unsupported",
+            ));
+        }
         self.certify_native_historical_command_inner(
             role,
             decision,
             frozen,
             cancellation,
-            |store, native| {
+            |store, _, native, _, _| {
                 store.test_certify_sparse_historical_command_with(role, native, decision, write)
             },
         )
@@ -1842,15 +1862,16 @@ impl ClusterDataNodeService {
         cancellation: &crate::CancellationToken,
         certify: impl FnOnce(
             &mut RangeWriteStore,
+            &crate::BicDb,
             &crate::db::NativeRecoveryAdmission,
+            &crate::distribution_range_mutation::ControlledFrozenMutationPermit,
+            Option<&crate::distribution_range_consensus::FencedJointHistorical<'_>>,
         ) -> Result<
             crate::distribution_range_consensus::HistoricalRangeCertification,
         >,
     ) -> Result<crate::distribution_range_consensus::HistoricalRangeCertification> {
         cancellation.check()?;
         decision.require_recipient_role(role)?;
-        let controlled = self.range_mutations.try_controlled_mutation(frozen)?;
-        cancellation.check()?;
         let db = checked_database_read(&self.db, &self.storage_policy)?;
         let native = db.native_recovery_admission(
             role.cluster_id(),
@@ -1859,12 +1880,30 @@ impl ClusterDataNodeService {
             role.local_member_incarnation(),
         )?;
         native.require_current(&db)?;
+        let joint = self.range_writes.prepare_joint_historical_mutation(
+            &db,
+            &native,
+            role,
+            decision.scope(),
+            decision.command(),
+            frozen,
+            cancellation,
+        )?;
+        let controlled = self.range_mutations.try_controlled_mutation(frozen)?;
+        cancellation.check()?;
         self.range_mutations
             .validate_controlled(role.current_range().id, &controlled)?;
-        let marker = certify(self.range_writes.current_mut(), &native)?;
+        let marker = certify(
+            self.range_writes.current_mut(),
+            &db,
+            &native,
+            &controlled,
+            joint.as_ref(),
+        )?;
         native.require_current(&db)?;
         role.require_live_request()?;
         cancellation.check()?;
+        drop(joint);
         drop(db);
         drop(controlled);
         Ok(marker)
@@ -1882,8 +1921,6 @@ impl ClusterDataNodeService {
     ) -> Result<crate::db::NativeRecoveryAppliedReceipt> {
         cancellation.check()?;
         admission.require_recipient_role(role)?;
-        let controlled = self.range_mutations.try_controlled_mutation(frozen)?;
-        cancellation.check()?;
         let db = checked_database_read(&self.db, &self.storage_policy)?;
         let native = db.native_recovery_admission(
             role.cluster_id(),
@@ -1892,6 +1929,17 @@ impl ClusterDataNodeService {
             role.local_member_incarnation(),
         )?;
         native.require_current(&db)?;
+        let joint = self.range_writes.prepare_joint_historical_mutation(
+            &db,
+            &native,
+            role,
+            admission.scope(),
+            admission.command(),
+            frozen,
+            cancellation,
+        )?;
+        let controlled = self.range_mutations.try_controlled_mutation(frozen)?;
+        cancellation.check()?;
         self.range_mutations
             .validate_controlled(admission.command().range_id, &controlled)?;
         if admission.completed_decision().is_some() {
@@ -1904,16 +1952,24 @@ impl ClusterDataNodeService {
             admission,
             frozen,
             &controlled,
+            joint.as_ref(),
             cancellation,
         )?;
         if admission.completed_decision().is_some() {
             self.require_native_writer_host_for_range(&db, role.current_range())?;
         }
-        self.range_writes
-            .current_mut()
-            .mark_historical_applied(&db, &native, role, admission, &receipt)?;
+        self.range_writes.current_mut().mark_historical_applied(
+            &db,
+            &native,
+            role,
+            admission,
+            &receipt,
+            &controlled,
+            joint.as_ref(),
+        )?;
         receipt.require_current(&db, &native, role, admission)?;
         cancellation.check()?;
+        drop(joint);
         drop(db);
         drop(controlled);
         Ok(receipt)

@@ -148,9 +148,9 @@ pub(crate) use image_install_fence::{
 };
 use recovery_state::RecoveryFenceRecord;
 pub(crate) use recovery_state::{
-    HistoricalRangeCertification, RecoveryFenceScope, RecoveryImageInstallSessionObservation,
-    RecoveryLocalHistoricalApplyObservation, RecoveryResolvedCatalogObservation,
-    UnfinishedNormalRecoveryV1,
+    FencedJointHistorical, HistoricalRangeCertification, RecoveryFenceScope,
+    RecoveryImageInstallSessionObservation, RecoveryLocalHistoricalApplyObservation,
+    RecoveryResolvedCatalogObservation, UnfinishedNormalRecoveryV1,
 };
 
 mod native_limits;

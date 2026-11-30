@@ -3967,12 +3967,15 @@ pub(crate) fn execute_message(
     // with a result; the streaming form is handled before Execute.
     let registration = match live_queries::parse_subscribe(&sql) {
         Some(subscribe) => match subscribe.name {
-            Some(name) => Some(live_queries::register_subscription(
-                server,
-                state,
-                &name,
-                subscribe.query,
-            )?),
+            Some(name) => {
+                extended_transaction::finish_preparation(server, state)?;
+                Some(live_queries::register_subscription(
+                    server,
+                    state,
+                    &name,
+                    subscribe.query,
+                )?)
+            }
             None => None,
         },
         None => live_queries::parse_unsubscribe(&sql)

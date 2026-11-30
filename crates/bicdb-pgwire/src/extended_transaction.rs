@@ -32,17 +32,23 @@ pub(super) fn start_execution(
         _ => {}
     }
 
-    // A command that PostgreSQL runs outside a transaction block may still
-    // have an ordinary Parse/Bind transaction. End that metadata-only view
-    // without dropping the current portal, whose result is still to be sent.
     if runs_outside_block(sql) {
-        if state.implicit_extended_transaction == Some(Phase::Preparing) {
-            rollback_open_transaction(server, state, None)?;
-        }
-        return Ok(());
+        return finish_preparation(server, state);
     }
     start_preparation(server, state)?;
     state.implicit_extended_transaction = Some(Phase::Executing);
+    Ok(())
+}
+
+/// Close the metadata-only Parse/Bind transaction without dropping its portal.
+/// A real executing unit or explicit transaction remains open.
+pub(super) fn finish_preparation(
+    server: &Arc<PgWireServer>,
+    state: &mut ConnectionState,
+) -> Result<()> {
+    if state.implicit_extended_transaction == Some(Phase::Preparing) {
+        rollback_open_transaction(server, state, None)?;
+    }
     Ok(())
 }
 
@@ -51,6 +57,7 @@ fn runs_outside_block(sql: &str) -> bool {
     normalized.is_empty()
         || is_server_status_query_normalized(&normalized)
         || concurrent_index::is_concurrent_index_command(sql)
+        || live_queries::parse_subscribe(sql).is_some()
         || matches!(
             normalized.split_ascii_whitespace().next(),
             Some("abort" | "commit" | "end" | "rollback" | "vacuum")

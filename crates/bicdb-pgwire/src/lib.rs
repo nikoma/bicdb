@@ -3056,6 +3056,7 @@ fn handle_frontend_message_inner(
                 });
             if let Some((query, formats)) = subscription {
                 let outcome = delegation::validate_delegation(server, state).and_then(|()| {
+                    extended_transaction::finish_preparation(server, state)?;
                     live_queries::run_subscription(
                         stream, server, state, &query, None, false, &formats,
                     )

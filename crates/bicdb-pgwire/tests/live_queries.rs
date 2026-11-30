@@ -344,6 +344,19 @@ async fn subscriptions_run_with_the_subscribers_permissions() {
         .await
         .unwrap_or_else(|error| panic!("rollback: {}", describe(error)));
 
+    admin.batch_execute("BEGIN").await.unwrap();
+    let inside_transaction = admin
+        .query("SUBSCRIBE blocked AS SELECT id FROM secrets", &[])
+        .await
+        .unwrap_err();
+    assert!(
+        inside_transaction
+            .as_db_error()
+            .is_some_and(|error| error.message().contains("inside a transaction block")),
+        "{inside_transaction}"
+    );
+    admin.batch_execute("ROLLBACK").await.unwrap();
+
     let reader = running.client("reader").await;
     let cancel = reader.cancel_token();
     let stream = reader

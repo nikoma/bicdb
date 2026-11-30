@@ -37,7 +37,7 @@ use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -193,7 +193,12 @@ impl Drop for Cluster {
             );
         }
         if std::thread::panicking() {
-            for i in 0..5 {
+            let spawned = self
+                .children
+                .iter()
+                .map(|(node, _)| *node)
+                .collect::<BTreeSet<_>>();
+            for i in spawned {
                 let (_, status) = self.paths(i);
                 match std::fs::read_to_string(&status) {
                     Ok(text) => eprintln!(

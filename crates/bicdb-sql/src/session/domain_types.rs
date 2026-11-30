@@ -261,8 +261,15 @@ impl<'db> SqlSession<'db> {
         for (table, column) in columns {
             let mut schema = load_schema(self.db_ref(), &table)?
                 .ok_or_else(|| SqlError::InvalidCollection(table.clone()))?;
-            self.capture_table_state_undo(&table, &schema)?;
-            alter_table_drop_column(self.ddl_rows()?, &table, &mut schema, &column, false)?;
+            let dependent_statistics = self.prepare_column_drop(&table, &schema, &column)?;
+            alter_table_drop_column(
+                self.ddl_rows()?,
+                &table,
+                &mut schema,
+                &column,
+                false,
+                &dependent_statistics,
+            )?;
             self.change_column_privileges(&table, &column, None)?;
         }
 
@@ -2069,8 +2076,15 @@ impl<'db> SqlSession<'db> {
             if schema.column(&column).is_none() {
                 continue;
             }
-            self.capture_table_state_undo(&table, &schema)?;
-            alter_table_drop_column(self.ddl_rows()?, &table, &mut schema, &column, false)?;
+            let dependent_statistics = self.prepare_column_drop(&table, &schema, &column)?;
+            alter_table_drop_column(
+                self.ddl_rows()?,
+                &table,
+                &mut schema,
+                &column,
+                false,
+                &dependent_statistics,
+            )?;
         }
         for (table, column) in dependent_defaults {
             let Some(mut schema) = load_schema(self.db_ref(), &table)? else {
@@ -2090,6 +2104,26 @@ impl<'db> SqlSession<'db> {
             save_schema(self.db_mut()?, &schema)?;
         }
         Ok(())
+    }
+
+    fn prepare_column_drop(
+        &mut self,
+        table: &str,
+        schema: &TableSchema,
+        column: &str,
+    ) -> Result<Vec<Record>> {
+        let mut dependent_statistics = Vec::new();
+        if !oracle::is_oracle_database(self.db_ref())? {
+            if let Some(index) = drop_column_index(schema, column) {
+                dependent_statistics = crate::stats_ext::directly_dependent_statistics(
+                    self.db_ref(),
+                    table,
+                    &schema.columns[index].name,
+                )?;
+            }
+        }
+        self.capture_table_state_with_statistics_undo(table, schema, &dependent_statistics)?;
+        Ok(dependent_statistics)
     }
 
     pub(crate) fn execute_alter_table(&mut self, alter_table: &AlterTable) -> Result<SqlResult> {
@@ -2394,7 +2428,8 @@ impl<'db> SqlSession<'db> {
                         let owned_sequence = schema
                             .column(&column_name)
                             .and_then(|column| column.default_sequence.clone());
-                        self.capture_table_state_undo(&table, &schema)?;
+                        let dependent_statistics =
+                            self.prepare_column_drop(&table, &schema, &column_name)?;
                         if let Some(column) = schema.column(&column_name) {
                             let column = column.name.clone();
                             handle_policy_column_drop(
@@ -2412,6 +2447,7 @@ impl<'db> SqlSession<'db> {
                             &mut schema,
                             &column_name,
                             *if_exists,
+                            &dependent_statistics,
                         )?;
                         self.change_column_privileges(&table, &column_name, None)?;
                         if let Some(sequence_name) = owned_sequence {
@@ -3097,7 +3133,7 @@ impl<'db> SqlSession<'db> {
         if let Err(error) = apply_result {
             for (name, previous, records) in snapshots.into_iter().rev() {
                 if let Some(records) = records {
-                    restore_table_state(self.db_mut()?, &name, &previous, records)?;
+                    restore_table_state(self.db_mut()?, &name, &previous, records, Vec::new())?;
                 } else {
                     save_schema(self.db_mut()?, &previous)?;
                 }

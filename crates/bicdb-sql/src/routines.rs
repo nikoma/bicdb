@@ -3850,18 +3850,22 @@ pub(crate) fn alter_table_add_column(
     save_schema(rows.db, schema)
 }
 
+pub(crate) fn drop_column_index(schema: &TableSchema, column: &str) -> Option<usize> {
+    schema
+        .columns
+        .iter()
+        .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
+}
+
 pub(crate) fn alter_table_drop_column(
     mut rows: DdlRows<'_>,
     table: &str,
     schema: &mut TableSchema,
     column: &str,
     if_exists: bool,
+    dependent_statistics: &[Record],
 ) -> Result<()> {
-    let Some(idx) = schema
-        .columns
-        .iter()
-        .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
-    else {
+    let Some(idx) = drop_column_index(schema, column) else {
         if if_exists {
             crate::statement_context::report_notice(
                 None,
@@ -3970,14 +3974,18 @@ pub(crate) fn alter_table_drop_column(
         for (_, record) in rekeyed {
             rows.store(table, record)?;
         }
-        return save_schema(rows.db, schema);
+    } else {
+        rows.rewrite(table, |record| {
+            let mut record = record.clone();
+            remove_record_column(&mut record, &actual);
+            Ok(Some(record))
+        })?;
     }
-    rows.rewrite(table, |record| {
-        let mut record = record.clone();
-        remove_record_column(&mut record, &actual);
-        Ok(Some(record))
-    })?;
-    save_schema(rows.db, schema)
+    let changes = dependent_statistics
+        .iter()
+        .map(|record| (crate::stats_ext::STATS_COLLECTION, record.id.clone(), None))
+        .collect();
+    save_schema_with_catalog_changes(rows.db, schema, changes)
 }
 
 /// A primary key that another table's foreign key references cannot be
@@ -4197,6 +4205,7 @@ pub(crate) fn restore_table_state(
     table: &str,
     schema: &TableSchema,
     records: Vec<Record>,
+    dependent_statistics: Vec<Record>,
 ) -> Result<()> {
     let restore_ids = records
         .iter()
@@ -4210,7 +4219,17 @@ pub(crate) fn restore_table_state(
     for record in records {
         db.insert(table, record)?;
     }
-    save_schema(db, schema)
+    let changes = dependent_statistics
+        .into_iter()
+        .map(|record| {
+            (
+                crate::stats_ext::STATS_COLLECTION,
+                record.id.clone(),
+                Some(record),
+            )
+        })
+        .collect();
+    save_schema_with_catalog_changes(db, schema, changes)
 }
 
 fn validate_routine_continue(statements: &[RoutineStmt], in_loop: bool) -> Result<()> {

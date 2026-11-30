@@ -2628,6 +2628,11 @@ fn projected_expr_pg_type_uncached(expr: &Expr, schema: Option<&TableSchema>) ->
                 return Some(pg_type);
             }
         }
+        if argument_nodes.len() == 2
+            && crate::pg_scalar_extra::pg_int8_shift_operator(&name).is_some()
+        {
+            return Some("int8".into());
+        }
         // Result types of the scalar functions in pg_scalar_extra.rs.
         match unqualified_name {
             "nextval" | "currval" | "setval" => return Some("int8".to_string()),

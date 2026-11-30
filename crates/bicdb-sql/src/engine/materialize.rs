@@ -3748,6 +3748,9 @@ impl<'db> SqlEngine<'db> {
             });
         }
         let args = function_args(function);
+        if args.len() == 2 && crate::pg_scalar_extra::pg_int8_shift_operator(&name).is_some() {
+            return Some("int8".into());
+        }
         if let Some(pg_type) = crate::pg_hash::scalar_hash_result_type(&name, args.len()) {
             return Some(pg_type.into());
         }

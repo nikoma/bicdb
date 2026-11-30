@@ -849,6 +849,81 @@ fn eval_dcbrt(
     }
 }
 
+pub(crate) fn pg_int8_shift_operator(name: &str) -> Option<BinaryOperator> {
+    if oracle::simple_case::enabled() {
+        return None;
+    }
+    match name {
+        "int8shl" | "pg_catalog.int8shl" => Some(BinaryOperator::PGBitwiseShiftLeft),
+        "int8shr" | "pg_catalog.int8shr" => Some(BinaryOperator::PGBitwiseShiftRight),
+        _ => None,
+    }
+}
+
+pub(crate) fn eval_pg_int8_shift(
+    db: Option<&BicDb>,
+    name: &str,
+    op: BinaryOperator,
+    args: &[SqlValue],
+    arg_types: Option<&[Option<String>]>,
+) -> Result<SqlValue> {
+    let source_types = args
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            arg_types
+                .and_then(|types| types.get(index))
+                .and_then(Option::as_deref)
+                .unwrap_or_else(|| match value {
+                    SqlValue::Int(value) if i32::try_from(*value).is_ok() => "int4",
+                    SqlValue::Int(_) => "int8",
+                    SqlValue::String(_) | SqlValue::Null => "unknown",
+                    SqlValue::Bool(_) => "bool",
+                    SqlValue::Float(_) => "float8",
+                    _ => "unsupported",
+                })
+        })
+        .collect::<Vec<_>>();
+    let targets = ["int8", "int4"];
+    let mut allowed = args.len() == targets.len();
+    for (source, target) in source_types.iter().zip(targets) {
+        let base = if let Some(db) = db {
+            common_type_base_name(db, source)?
+        } else {
+            canonical_type(source)
+        };
+        allowed &= base == "unknown"
+            || crate::pg_casts::pg_cast_allows(
+                &base,
+                target,
+                crate::pg_casts::PgCastContext::Implicit,
+            );
+    }
+    if !allowed {
+        let input = source_types
+            .into_iter()
+            .map(common_type_display)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(SqlError::coded(
+            "42883",
+            format!("function {name}({input}) does not exist"),
+            None,
+            Some("No function matches the given name and argument types. You might need to add explicit type casts.".into()),
+        ));
+    }
+    let input = |index: usize| -> Result<SqlValue> {
+        let value = &args[index];
+        if source_types[index] == "unknown" {
+            if let Some(parsed) = text_input_integer_value(value, targets[index]) {
+                return parsed;
+            }
+        }
+        cast_value_to_pg_type(value.clone(), targets[index])
+    };
+    eval_binary_value(input(0)?, &op, input(1)?)
+}
+
 pub(crate) fn eval_pg_scalar_extra(name: &str, args: &[SqlValue]) -> Result<Option<SqlValue>> {
     eval_pg_scalar_extra_with_types(name, args, None)
 }
@@ -858,6 +933,9 @@ pub(crate) fn eval_pg_scalar_extra_with_types(
     args: &[SqlValue],
     arg_types: Option<&[Option<String>]>,
 ) -> Result<Option<SqlValue>> {
+    if let Some(op) = pg_int8_shift_operator(name) {
+        return eval_pg_int8_shift(None, name, op, args, arg_types).map(Some);
+    }
     if matches!(name, "dcbrt" | "pg_catalog.dcbrt") && !oracle::simple_case::enabled() {
         return eval_dcbrt(name, args, arg_types).map(Some);
     }

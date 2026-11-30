@@ -4457,6 +4457,10 @@ pub(crate) fn eval_compatibility_function_value_with_db(
     args: &[SqlValue],
     arg_types: Option<&[Option<String>]>,
 ) -> Result<Option<SqlValue>> {
+    if let Some(op) = crate::pg_scalar_extra::pg_int8_shift_operator(name) {
+        return crate::pg_scalar_extra::eval_pg_int8_shift(Some(db), name, op, args, arg_types)
+            .map(Some);
+    }
     if matches!(name, "pg_input_is_valid" | "pg_catalog.pg_input_is_valid") {
         return eval_pg_input_is_valid(Some(db), args).map(Some);
     }

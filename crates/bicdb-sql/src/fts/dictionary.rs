@@ -5,18 +5,20 @@ use crate::{Result, SqlError};
 
 pub(crate) const SIMPLE_TEMPLATE: u32 = 3727;
 pub(crate) const SYNONYM_TEMPLATE: u32 = 3730;
+pub(crate) const ISPELL_TEMPLATE: u32 = 3733;
 pub(crate) const SNOWBALL_TEMPLATE: u32 = 13234;
 
 pub(crate) fn template_oid(name: &str) -> Option<u32> {
     match name.strip_prefix("pg_catalog.").unwrap_or(name) {
         "simple" => Some(SIMPLE_TEMPLATE),
         "synonym" => Some(SYNONYM_TEMPLATE),
+        "ispell" => Some(ISPELL_TEMPLATE),
         "snowball" => Some(SNOWBALL_TEMPLATE),
         _ => None,
     }
 }
 
-fn stopwords(dictionary: &AuthoredDictionary) -> Result<&'static str> {
+pub(super) fn stopwords(dictionary: &AuthoredDictionary) -> Result<&'static str> {
     let Some(name) = dictionary.option("stopwords") else {
         return Ok("");
     };
@@ -210,5 +212,20 @@ impl Dictionary {
 }
 
 pub(crate) fn validate(object: &AuthoredDictionary) -> Result<()> {
+    if object.template == ISPELL_TEMPLATE {
+        return super::ispell::compile(object).map(|_| ());
+    }
     Dictionary::compile(object).map(|_| ())
+}
+
+pub(super) fn lexize_direct(
+    object: &AuthoredDictionary,
+    token: &str,
+) -> Result<Option<Vec<String>>> {
+    if object.template == ISPELL_TEMPLATE {
+        return super::ispell::lexize(token, super::ispell::compile(object)?);
+    }
+    Ok(Dictionary::compile(object)?
+        .lexize(token)
+        .map(|result| result.into_iter().map(|lexeme| lexeme.text).collect()))
 }

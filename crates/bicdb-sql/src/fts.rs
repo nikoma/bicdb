@@ -12,6 +12,7 @@ use crate::{pg_internal_char_byte, BicDb, Result, SqlEngine, SqlError, SqlValue}
 pub(crate) mod authored;
 pub(crate) mod catalog;
 pub(crate) mod dictionary;
+mod ispell;
 pub(crate) mod parser;
 
 const MAX_LEXEME_BYTES: usize = bicdb_core::MAX_FULL_TEXT_TERM_BYTES;
@@ -1598,13 +1599,14 @@ fn ts_lexize(dictionary: &SqlValue, token: &SqlValue) -> Result<SqlValue> {
     let text = dictionary.to_cell();
     if let Some(oid) = authored::active_dictionary_oid(&text)? {
         let lexized = authored::with_dictionary(oid, |object| {
-            dictionary::Dictionary::compile(object).map(|dict| dict.lexize(&token.to_cell()))
+            dictionary::lexize_direct(object, &token.to_cell())
         });
         if let Some(result) = lexized {
             return Ok(match result? {
                 None => SqlValue::Null,
-                Some(None) => crate::array_value(Vec::new()),
-                Some(Some(lexeme)) => crate::array_value(vec![SqlValue::String(lexeme.text)]),
+                Some(lexemes) => {
+                    crate::array_value(lexemes.into_iter().map(SqlValue::String).collect())
+                }
             });
         }
         if let Some(name) = builtin_regdictionary_name(i64::from(oid)) {

@@ -4063,6 +4063,8 @@ pub(crate) const PG_BUILTIN_PROC_ROWS: &[(i64, &str, i64, i64)] = &[
     (3726, "dsimple_lexize", 2281, 4),
     (3728, "dsynonym_init", 2281, 1),
     (3729, "dsynonym_lexize", 2281, 4),
+    (3731, "dispell_init", 2281, 1),
+    (3732, "dispell_lexize", 2281, 4),
     (13232, "dsnowball_init", 2281, 1),
     (13233, "dsnowball_lexize", 2281, 4),
     (1000, "current_database", 25, 0),

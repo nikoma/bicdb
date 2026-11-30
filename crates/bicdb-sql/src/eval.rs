@@ -1660,7 +1660,8 @@ fn resolve_builtin_oid_alias(pg_type: &str, value: &str) -> Option<u32> {
                     }
                     match (
                         signature.as_ref(),
-                        crate::pg_large_objects::functions::argument_oids(*oid),
+                        crate::pg_large_objects::functions::argument_oids(*oid)
+                            .or_else(|| matches!(*oid, 1908 | 1909).then_some("20 23")),
                     ) {
                         (Some(actual), Some(expected)) => actual
                             .iter()

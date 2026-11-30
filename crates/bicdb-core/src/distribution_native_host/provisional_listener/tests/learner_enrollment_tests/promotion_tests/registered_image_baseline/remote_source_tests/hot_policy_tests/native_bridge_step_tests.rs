@@ -2312,4 +2312,96 @@ fn exercise_release(
         "retired_source":outsider,"source_retirement_sha256":reported.checksum_sha256,
         "phase":"Completed","stage":"Cleaned","repeated_step_same_record":true}),
     );
+
+    assert_eq!(data.activation_range().leader, target);
+    let predecessor = factory
+        .database
+        .read()
+        .current_native_range_source_lineage(selected)
+        .unwrap()
+        .range_index();
+    let failed_key = super::data_tests::new_key(&committed, selected, "joint-no-effect");
+    for member in &survivors {
+        services[index(member)]
+            .lock()
+            .test_refuse_native_prepare_after_start(true);
+    }
+    let failed = original_gateway.append("items", &failed_key, serde_json::json!({"failed":true}));
+    for member in &survivors {
+        services[index(member)]
+            .lock()
+            .test_refuse_native_prepare_after_start(false);
+    }
+    assert!(
+        failed.is_err(),
+        "the append unexpectedly acknowledged: {failed:?}"
+    );
+    let abort_index = predecessor + 1;
+    {
+        let db = factory.database.read();
+        let prefix = db.native_range_prefix_observation(selected).unwrap();
+        assert_eq!(prefix.native_applied_index, Some(predecessor));
+        assert_eq!(prefix.pending_command_index, None);
+        let slot = db
+            .native_abort_slot_inventory()
+            .unwrap()
+            .into_iter()
+            .find(|slot| slot.command.range_id == selected && slot.command.index == abort_index)
+            .expect("the failed Prepare left its protected writer slot");
+        assert!(!slot.ever_commit);
+        assert!(slot.no_effect_sha256.is_some());
+    }
+
+    let process = budget(30_000);
+    target_control.retain_data_process(&process).unwrap();
+    loop {
+        let advanced = factory.database.try_read().is_some_and(|db| {
+            db.native_range_prefix_observation(selected)
+                .is_ok_and(|prefix| {
+                    prefix.native_applied_index == Some(abort_index)
+                        && prefix.pending_command_index.is_none()
+                })
+        });
+        if advanced {
+            break;
+        }
+        assert!(
+            process.check().is_ok(),
+            "joint NoData recovery did not resolve its native slot: {:?}",
+            target_control.joined_data_status()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let prior_key = acknowledged[0]["key"].as_str().unwrap();
+    loop {
+        match original_gateway.get_strong("items", prior_key) {
+            Ok(value) => {
+                assert_eq!(
+                    serde_json::to_value(value).unwrap(),
+                    acknowledged[0]["value"]
+                );
+                break;
+            }
+            Err(error) => assert!(
+                process.check().is_ok(),
+                "joint NoData recovery did not restore Strong service: {error}, {:?}",
+                target_control.joined_data_status()
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        original_gateway.get_strong("items", &failed_key).unwrap(),
+        None
+    );
+    let fresh_key = super::data_tests::new_key(&committed, selected, "joint-no-effect-next-ack");
+    let payload = serde_json::json!({"after_joint_no_data":true});
+    assert!(original_gateway
+        .append("items", &fresh_key, payload.clone())
+        .unwrap());
+    assert_eq!(
+        original_gateway.get_strong("items", &fresh_key).unwrap(),
+        Some(payload)
+    );
+    process.cancel();
 }

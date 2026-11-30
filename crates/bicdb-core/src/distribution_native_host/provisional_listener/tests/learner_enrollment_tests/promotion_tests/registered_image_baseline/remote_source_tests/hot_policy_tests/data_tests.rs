@@ -225,7 +225,7 @@ fn client_call(
         }
     }
 }
-fn new_key(topology: &ClusterTopology, range: crate::RangeId, label: &str) -> String {
+pub(super) fn new_key(topology: &ClusterTopology, range: crate::RangeId, label: &str) -> String {
     (0..100_000)
         .map(|i| format!("original-registered-joined-{label}-{i}"))
         .find(|key| {

@@ -81,22 +81,42 @@ fn cured_by_repetition(text: &str) -> bool {
     .any(|word| text.contains(word))
 }
 
-/// The transport wraps remote errors in Cluster. Match either exact OLD
-/// observation latch refusal from this member, leaving authentication and scope failures
-/// to the existing missing-member handling.
-fn old_closure_observation_busy(member: &ClusterNodeId, error: &BicDbError) -> bool {
+fn member_decision_refusal<'a>(member: &ClusterNodeId, error: &'a BicDbError) -> Option<&'a str> {
     let BicDbError::Cluster(message) = error else {
-        return false;
+        return None;
     };
     let prefix = format!(
         "cluster node {member} rejected RPC cluster_data_operation_failed: \
          cluster error: native joint data handoff: "
     );
+    message.strip_prefix(&prefix)
+}
+
+/// A lost observation of an acknowledged publish is not a missing decision.
+fn old_closure_observation_busy(member: &ClusterNodeId, error: &BicDbError) -> bool {
     matches!(
-        message.strip_prefix(&prefix),
+        member_decision_refusal(member, error),
         Some(
             "old closure service busy during revalidation"
                 | "remote OLD decision observation service busy"
+        )
+    )
+}
+
+fn old_service_busy_for_step(
+    member: &ClusterNodeId,
+    operation: &NativeRemoteNewOperationV1,
+    error: &BicDbError,
+) -> bool {
+    matches!(
+        (operation, member_decision_refusal(member, error)),
+        (
+            NativeRemoteNewOperationV1::Materialize,
+            Some("remote NEW original OLD service busy")
+        ) | (
+            NativeRemoteNewOperationV1::PrepareDecision { .. }
+                | NativeRemoteNewOperationV1::PublishDecision { .. },
+            Some("old closure service busy during revalidation")
         )
     )
 }
@@ -150,15 +170,31 @@ impl RemoteJoinedHandoffBackend {
         operation: NativeRemoteNewOperationV1,
         token: &CancellationToken,
     ) -> Result<crate::distribution_transport::AuthenticatedNativeRemoteNewFrame> {
-        decision_exchange(
-            &self.transport,
-            metadata_leader,
-            recipient,
-            manifest,
-            phase,
-            operation,
-            token,
-        )
+        let exchange = |operation| {
+            decision_exchange(
+                &self.transport,
+                metadata_leader,
+                recipient,
+                manifest,
+                phase,
+                operation,
+                token,
+            )
+        };
+        let observed = exchange(operation.clone());
+        if token.check().is_ok()
+            && observed
+                .as_ref()
+                .is_err_and(|error| old_service_busy_for_step(recipient, &operation, error))
+        {
+            // The original OLD service may briefly serve another range. Repeat
+            // this exact member operation once, inside the same round and
+            // deadline, before restarting a sweep. The remote member proves
+            // its role again, and an already retained result must still match
+            // this phase and fact set.
+            return exchange(operation);
+        }
+        observed
     }
 
     /// Test only: see `decision_publish_fault`.
@@ -476,6 +512,29 @@ impl RemoteJoinedHandoffBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decision_materialization_retries_only_its_own_old_service_refusal() {
+        let member = ClusterNodeId::new("n1").unwrap();
+        let busy = BicDbError::Cluster(
+            "cluster node n1 rejected RPC cluster_data_operation_failed: cluster error: native joint data handoff: remote NEW original OLD service busy".into(),
+        );
+        assert!(old_service_busy_for_step(
+            &member,
+            &NativeRemoteNewOperationV1::Materialize,
+            &busy,
+        ));
+        assert!(!old_service_busy_for_step(
+            &member,
+            &NativeRemoteNewOperationV1::ObserveDecision,
+            &busy,
+        ));
+        assert!(!old_service_busy_for_step(
+            &ClusterNodeId::new("n2").unwrap(),
+            &NativeRemoteNewOperationV1::Materialize,
+            &busy,
+        ));
+    }
 
     #[test]
     fn busy_observation_retry_matches_only_the_exact_member_refusal() {

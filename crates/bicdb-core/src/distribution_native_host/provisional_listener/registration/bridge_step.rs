@@ -753,7 +753,7 @@ pub(super) fn observe_bridge_phase(
                     // the observing member validates completely, never trusts.
                     release.observe_fresh_writer_audit_phase(own, business, token)?
                 } else {
-                    release.observe_fresh_release_phase(own, business, token)?
+                    release.observe_fresh_release_phase(own, business, token, true)?
                 };
             if !release_confirmed {
                 facts.released_generation = None;
@@ -1410,7 +1410,7 @@ pub(super) fn release_member_bridge(
     if let Some(generation) = confirmed {
         // An identical retry: this member's actual armed generation, re-read
         // under its own lock by a fresh release observation.
-        let facts = release.observe_fresh_release_phase(own, business, token)?;
+        let facts = release.observe_fresh_release_phase(own, business, token, false)?;
         if facts.released_generation != Some(generation) {
             return Err(invalid(
                 "joint bridge release retained generation is absent or changed in the store",
@@ -1751,7 +1751,7 @@ pub(super) fn publish_member_writer_policy(
     if confirmed {
         // An identical retry: this member's actual armed generation and its
         // retained verified publication, re-read under its own locks.
-        let facts = release.observe_fresh_release_phase(own, business, token)?;
+        let facts = release.observe_fresh_release_phase(own, business, token, false)?;
         if facts.released_generation != Some(generation) || !published(None)? {
             return Err(invalid(
                 "joint bridge writer policy retained publication is absent or changed",
@@ -2060,7 +2060,7 @@ pub(super) fn accept_member_host_command(
             // An identical retry: this member's actual armed generation,
             // re-read under its own lock by a fresh release observation.
             let BridgeStepOwn { own, business, .. } = fresh;
-            let facts = release.observe_fresh_release_phase(own, business, token)?;
+            let facts = release.observe_fresh_release_phase(own, business, token, false)?;
             if facts.released_generation != Some(generation) {
                 return Err(invalid(
                     "joint bridge host command retained generation is absent or changed",

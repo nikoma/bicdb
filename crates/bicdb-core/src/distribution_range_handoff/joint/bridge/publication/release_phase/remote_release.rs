@@ -402,6 +402,7 @@ impl NativeJointMemberRelease {
         business: Uuid,
         token: &crate::CancellationToken,
         require_strict_release_point: bool,
+        wait_for_service_identity: bool,
     ) -> Result<ActualServiceNativeJointReleaseEvidence> {
         self.continuation.require_original()?;
         let member = self.member();
@@ -416,13 +417,31 @@ impl NativeJointMemberRelease {
                 "fresh release phase changed actual recipient/incarnation",
             ));
         }
-        // No owner/service/database/journal lock is held during MStore I/O.
-        let metadata_point = ClusterDataNodeService::capture_actual_joint_metadata_point(
-            &member.service,
-            &host,
-            business,
-            token,
-        )?;
+        // Retry the momentary service identity acquisition under the
+        // original authenticated metadata observation. No owner, service,
+        // database or journal guard is held while waiting.
+        let identity_until = Instant::now() + RELEASE_FACT_SERVICE_WAIT;
+        let metadata_point = loop {
+            match ClusterDataNodeService::capture_actual_joint_metadata_point(
+                &member.service,
+                &host,
+                business,
+                token,
+            ) {
+                Err(error)
+                    if wait_for_service_identity
+                        && Instant::now() < identity_until
+                        && error
+                            .to_string()
+                            .ends_with("joint metadata service identity busy") =>
+                {
+                    token.check()?;
+                    host.require_live_request(business)?;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                result => break result?,
+            }
+        };
         self.continuation.with_owner(&self.local, |service, owner| {
             let actual = service
                 .try_lock()
@@ -463,7 +482,7 @@ impl NativeJointMemberRelease {
             "release phase distinct local metadata observation".to_string()
         });
         let held = Instant::now();
-        let result = self.observe(host, business, token, require_strict_release_point);
+        let result = self.observe(host, business, token, require_strict_release_point, false);
         crate::distribution_native_host::range_move_trace(held, || {
             "release phase distinct local durable observation".to_string()
         });
@@ -531,10 +550,17 @@ impl NativeJointMemberRelease {
         metadata: crate::distribution_consensus::HostMetadataReadObservation,
         business: Uuid,
         parent: &crate::CancellationToken,
+        wait_for_service_identity: bool,
     ) -> Result<NativeJointReleasePhaseFacts> {
         let request = self.bound(parent);
         request.check()?;
-        let evidence = self.observe(metadata, business, &request, true)?;
+        let evidence = self.observe(
+            metadata,
+            business,
+            &request,
+            true,
+            wait_for_service_identity,
+        )?;
         let facts = self.facts_of(&evidence)?;
         request.check()?;
         Ok(facts)
@@ -551,7 +577,7 @@ impl NativeJointMemberRelease {
     ) -> Result<NativeJointReleasePhaseFacts> {
         let request = self.bound(parent);
         request.check()?;
-        let evidence = self.observe(metadata, business, &request, true)?;
+        let evidence = self.observe(metadata, business, &request, true, false)?;
         let mut facts = self.facts_of(&evidence)?;
         if facts.released_generation.is_some() {
             facts.writer_audit = Some(evidence.committed().writer_domain_metadata_audit()?);

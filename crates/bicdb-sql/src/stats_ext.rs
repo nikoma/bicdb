@@ -40,6 +40,20 @@ fn key(schema: &str, name: &str) -> String {
     format!("{schema}.{name}")
 }
 
+/// Raw before-images and replacements must have the catalog reader
+/// capability before they can enter a schema DDL batch.
+pub(crate) fn require_stats_records_reader(db: &BicDb, records: &[Record]) -> Result<()> {
+    if records.iter().any(|record| {
+        record
+            .metadata
+            .get("expression_columns")
+            .is_some_and(|columns| !columns.is_null())
+    }) {
+        db.require_sql_statistics_expression_binding_v1()?;
+    }
+    Ok(())
+}
+
 pub(crate) fn list_stats(db: &BicDb) -> Result<Vec<StatsObject>> {
     let records = match db.scan_collection(STATS_COLLECTION) {
         Ok(records) => records,
@@ -50,6 +64,12 @@ pub(crate) fn list_stats(db: &BicDb) -> Result<Vec<StatsObject>> {
         .into_iter()
         .map(|record| serde_json::from_value(record.metadata).map_err(SqlError::from))
         .collect::<Result<Vec<StatsObject>>>()?;
+    if objects
+        .iter()
+        .any(|object| object.expression_columns.is_some())
+    {
+        db.require_sql_statistics_expression_binding_v1()?;
+    }
     let mut relations = BTreeMap::new();
     if objects
         .iter()
@@ -190,6 +210,9 @@ fn reserved_table_identity(db: &BicDb, schema: &TableSchema) -> Result<Option<i6
 }
 
 fn save(db: &mut BicDb, object: &StatsObject) -> Result<()> {
+    if object.expression_columns.is_some() {
+        db.enable_sql_statistics_expression_binding_v1()?;
+    }
     db.create_collection(STATS_COLLECTION)?;
     db.insert(
         STATS_COLLECTION,
@@ -423,7 +446,13 @@ impl SqlSession<'_> {
             // may take the same statistics key. Rollback must keep the old
             // raw row so a restored table gets its original object back.
             let previous = match self.db_ref().get(STATS_COLLECTION, &key(schema, name)) {
-                Ok(Some(record)) => Some(serde_json::from_value(record.metadata.clone())?),
+                Ok(Some(record)) => {
+                    require_stats_records_reader(
+                        self.db_ref(),
+                        std::slice::from_ref(record.as_ref()),
+                    )?;
+                    Some(serde_json::from_value(record.metadata.clone())?)
+                }
                 Ok(None) | Err(BicDbError::CollectionNotFound(_)) => None,
                 Err(error) => return Err(error.into()),
             };

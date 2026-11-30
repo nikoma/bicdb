@@ -1,5 +1,6 @@
 //! Local scheduling input for hot recovery, including an unfinished append.
 use super::*;
+use crate::db::range_image_native::abort_history::{no_effect_key, NativeNoEffectIntentRecord};
 use crate::distribution_range_consensus::{RangeWriteCommand, RangeWriteStore};
 
 impl BicDb {
@@ -11,6 +12,7 @@ impl BicDb {
         store: &RangeWriteStore,
         range: &RangeDescriptor,
         command: &RangeWriteCommand,
+        no_effect_sha256: Option<&str>,
         parent: &CancellationToken,
     ) -> Result<Option<NativeJointDecisionData>> {
         parent.check()?;
@@ -42,7 +44,34 @@ impl BicDb {
         }
         let bridge = Arc::new(NativeJointServingBridgeReceipt { native, record });
         let cut = bridge.historical_cut_scope_under_journal(self, &journal)?;
-        if !cut.pending_obligation().is_some_and(|(index, checksum)| {
+        if let Some(expected) = no_effect_sha256 {
+            if cut.pending_obligation().is_some()
+                || cut.certified_contract_index().checked_add(1) != Some(command.index)
+            {
+                return Err(invalid(
+                    "hot joint no-effect intent needs its pending-free predecessor",
+                ));
+            }
+            let predecessor =
+                self.current_native_range_source_lineage_under_journal(range.id, &journal)?;
+            let actual: NativeNoEffectIntentRecord = self
+                .read_native_range_image_record(&no_effect_key(range.id, command.index))?
+                .ok_or_else(|| {
+                    invalid("hot joint no-effect intent is absent from native history")
+                })?;
+            actual.validate()?;
+            if actual.command != *command
+                || actual.checksum_sha256() != expected
+                || actual.birth_id() != bridge.native.birth_id()
+                || actual.birth_sha256() != bridge.native.birth_sha256()
+                || actual.predecessor_index() != predecessor.range_index()
+                || actual.predecessor_history_sha256() != predecessor.logical_history_sha256()
+            {
+                return Err(invalid(
+                    "hot joint no-effect intent differs from retained command or predecessor",
+                ));
+            }
+        } else if !cut.pending_obligation().is_some_and(|(index, checksum)| {
             *index == command.index && checksum == &command.checksum_sha256
         }) {
             return Err(invalid(

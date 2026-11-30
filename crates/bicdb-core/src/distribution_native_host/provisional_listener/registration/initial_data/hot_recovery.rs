@@ -506,10 +506,11 @@ impl NativeHotRecoveryMaintenance {
         scope.require_role(&role)?;
         Ok(role)
     }
-    fn fresh_forward_pending_role(
+    fn fresh_live_tail_role(
         &self,
         range: &crate::RangeDescriptor,
         command: &RangeWriteCommand,
+        no_effect_sha256: Option<&str>,
         nonce: Uuid,
         parent: &CancellationToken,
     ) -> Result<RecoveryRoleAdmission> {
@@ -525,8 +526,22 @@ impl NativeHotRecoveryMaintenance {
                 .database
                 .try_read()
                 .ok_or_else(|| invalid("hot recovery intent actual DB busy"))?;
+            if let Some(expected) = no_effect_sha256 {
+                let retained = service.observe_native_abort_no_effect(&db, range, command)?;
+                if retained.as_deref() != Some(expected) {
+                    return Err(invalid(
+                        "hot recovery lost the selected durable no-effect receipt",
+                    ));
+                }
+            }
             service.with_writer_data_domain_store(&db, |store| {
-                db.observe_hot_joint_recovery_intent(store, range, command, parent)
+                db.observe_hot_joint_recovery_intent(
+                    store,
+                    range,
+                    command,
+                    no_effect_sha256,
+                    parent,
+                )
             })?
         };
         let purpose =
@@ -1132,6 +1147,8 @@ impl NativeHotRecoveryMaintenance {
             let abort = matches!(tail, Tail::Abort | Tail::AbortWithNoEffect(_));
             let commit_redriven = matches!(tail, Tail::Redrive);
             let own_live_pending = matches!(tail, Tail::ForwardPending) && !self.source.reopened;
+            let own_live_no_effect =
+                matches!(tail, Tail::AbortWithNoEffect(_)) && !self.source.reopened;
             if commit_redriven {
                 // BEFORE the fence: every member's Commit refuses while a
                 // recovery context of the range is active.
@@ -1193,8 +1210,13 @@ impl NativeHotRecoveryMaintenance {
                 None
             };
             let nonce = Uuid::now_v7();
-            let admitted = if own_live_pending {
-                self.fresh_forward_pending_role(&range, &command, nonce, parent)
+            let no_effect_intent = if own_live_no_effect {
+                abort_candidate.as_deref()
+            } else {
+                None
+            };
+            let admitted = if own_live_pending || no_effect_intent.is_some() {
+                self.fresh_live_tail_role(&range, &command, no_effect_intent, nonce, parent)
             } else {
                 self.fresh_role(
                     &range,

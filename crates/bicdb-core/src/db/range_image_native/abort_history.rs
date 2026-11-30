@@ -8,7 +8,7 @@ use crate::distribution_range_consensus::{
 };
 pub(crate) use slot_journal::{NativeAbortPermanentPromise, NativeAbortSlotRecord};
 
-fn no_effect_key(range: RangeId, index: u64) -> String {
+pub(super) fn no_effect_key(range: RangeId, index: u64) -> String {
     format!("abort-no-effect:{range}:{index:020}")
 }
 const MAX_NO_EFFECT_BYTES: usize = 3 * 1024 * 1024;

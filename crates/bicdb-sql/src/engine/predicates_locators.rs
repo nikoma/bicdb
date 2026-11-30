@@ -1600,6 +1600,11 @@ impl<'db> SqlEngine<'db> {
                 if groups.is_empty() && modifiers.is_empty())
             || !matches!(inner_select.projection.as_slice(), [SelectItem::UnnamedExpr(value)]
                 if partition_probe_int_literal(value) == Some(1))
+            // SqlEngine's direct query entry can bypass the session operator
+            // binder. Leave operator resolution to the original executor
+            // whenever user operators exist.
+            || !crate::pg_operators::user_operators(self.db_ref())
+                .is_ok_and(|operators| operators.is_empty())
             || !super::exists_probe::probe_query_safe(self.db_ref(), query)
             || self.require_from_relations_readable(subquery).is_err()
         {
@@ -10427,7 +10432,9 @@ fn partition_probe_safe_inner_filter(
             return None;
         };
         let (alias, name) = (ident_value(alias), ident_value(name));
-        let role = aliases.iter().position(|(known, _)| known.as_str() == alias)?;
+        let role = aliases
+            .iter()
+            .position(|(known, _)| known.as_str() == alias)?;
         partition_probe_int_column(aliases[role].1, &name)?;
         Some((role, name))
     };

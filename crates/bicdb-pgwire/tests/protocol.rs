@@ -7726,7 +7726,7 @@ fn pgwire_currval_map_overage_reports_error_then_closes_without_ready() {
 }
 
 #[test]
-fn pgwire_portal_describe_persistent_guc_overage_closes_without_ready() {
+fn pgwire_portal_describe_leaves_persistent_guc_overage_to_execution() {
     let dir = tempfile::tempdir().unwrap();
     {
         let mut db = BicDb::open(dir.path()).unwrap();
@@ -7777,6 +7777,23 @@ fn pgwire_portal_describe_persistent_guc_overage_closes_without_ready() {
 
     assert_eq!(read_message(&mut client).0, b'1');
     assert_eq!(read_message(&mut client).0, b'2');
+    let (tag, payload) = read_message(&mut client);
+    assert_eq!(tag, b'T');
+    assert_eq!(
+        parse_row_description_fields(&payload),
+        vec![RowDescriptionField::new("observed", 0, 0, 25, -1, -1, 0)]
+    );
+    send_sync(&mut client);
+    assert_eq!(read_query_rows_with_status(&mut client).1, b'I');
+    send_query(
+        &mut client,
+        "SELECT current_setting('app.describe_memory', true) IS NULL",
+    );
+    assert_eq!(read_query_rows(&mut client), vec![vec!["t".to_string()]]);
+
+    // Autocommit leaves a persistent setting to account for. An Execute
+    // inside the extended transaction could roll the setting back on error.
+    send_query(&mut client, "CALL describe_memory_proc('small', NULL);");
     let (tag, payload) = read_message(&mut client);
     assert_eq!(tag, b'E');
     let error = String::from_utf8_lossy(&payload);
@@ -13508,6 +13525,11 @@ fn pgwire_buffered_transaction_replays_split_schema_chunks() {
             partition_id bigint NOT NULL,
             PRIMARY KEY(id, partition_id)
         ) PARTITION BY HASH (partition_id);
+
+        CREATE SCHEMA gitlab_partitions_static;
+        CREATE TABLE gitlab_partitions_static.analytics_cycle_analytics_issue_stage_events_00
+            PARTITION OF analytics_cycle_analytics_issue_stage_events
+            FOR VALUES WITH (MODULUS 32, REMAINDER 0);
 
         ALTER INDEX analytics_cycle_analytics_issue_stage_events_pkey
             ATTACH PARTITION gitlab_partitions_static.analytics_cycle_analytics_issue_stage_events_00_pkey;

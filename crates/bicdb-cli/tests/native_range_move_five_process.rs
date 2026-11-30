@@ -177,6 +177,7 @@ struct Cluster {
     children: Vec<(usize, Child)>,
     sequences: [u64; 6],
     addresses: Vec<String>,
+    listeners: Vec<Option<TcpListener>>,
     config: DistributionConfig,
     started: Instant,
 }
@@ -207,18 +208,26 @@ impl Drop for Cluster {
                     ),
                     Err(error) => eprintln!("XPROC_M FAILURE node{i} status unreadable: {error}"),
                 }
-                let log = self.root.join(format!("node{i}.stderr"));
-                match std::fs::read_to_string(&log) {
-                    Ok(text) => {
-                        let lines = text.lines().collect::<Vec<_>>();
-                        let tail = &lines[lines.len().saturating_sub(40)..];
-                        eprintln!(
-                            "XPROC_M FAILURE node{i} stderr tail ({} lines total):\n{}",
-                            lines.len(),
-                            tail.join("\n")
-                        );
+                eprintln!(
+                    "XPROC_M FAILURE node{i} database root exists={}",
+                    self.root.join(format!("db{i}")).is_dir()
+                );
+                for stream in ["stdout", "stderr"] {
+                    let log = self.root.join(format!("node{i}.{stream}"));
+                    match std::fs::read_to_string(&log) {
+                        Ok(text) => {
+                            let lines = text.lines().collect::<Vec<_>>();
+                            let tail = &lines[lines.len().saturating_sub(40)..];
+                            eprintln!(
+                                "XPROC_M FAILURE node{i} {stream} tail ({} lines total):\n{}",
+                                lines.len(),
+                                tail.join("\n")
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!("XPROC_M FAILURE node{i} {stream} unreadable: {error}")
+                        }
                     }
-                    Err(error) => eprintln!("XPROC_M FAILURE node{i} stderr unreadable: {error}"),
                 }
             }
             if let Some(directory) = self.directory.take() {
@@ -258,6 +267,8 @@ impl Cluster {
             .stdin(Stdio::null())
             .stdout(std::fs::File::create(self.root.join(format!("node{i}.stdout"))).unwrap())
             .stderr(std::fs::File::create(self.root.join(format!("node{i}.stderr"))).unwrap());
+        // Keep each chosen address reserved until its process can bind it.
+        drop(self.listeners[i].take());
         let child = command.spawn().unwrap();
         println!(
             "{} XPROC_M spawned node{i} pid={} {:?}",
@@ -584,13 +595,13 @@ fn start_four_initial_members() -> Cluster {
     };
     let plan_path = root.join("common-plan.json");
     std::fs::write(&plan_path, serde_json::to_vec(&plan).unwrap()).unwrap();
-    drop(listeners);
     let mut cluster = Cluster {
         directory: Some(directory),
         root,
         children: Vec::new(),
         sequences: [0; 6],
         addresses,
+        listeners: listeners.into_iter().map(Some).collect(),
         config,
         started: Instant::now(),
     };

@@ -8,8 +8,13 @@ for required in cargo rg sort; do
   }
 done
 
+keep_going=false
+if [[ ${1:-} == --keep-going ]]; then
+  keep_going=true
+  shift
+fi
 if [[ $# -ne 1 && $# -ne 3 ]]; then
-  echo "usage: $0 <workspace-package> [<zero-based-shard-index> <shard-count>]" >&2
+  echo "usage: $0 [--keep-going] <workspace-package> [<zero-based-shard-index> <shard-count>]" >&2
   exit 2
 fi
 
@@ -52,14 +57,32 @@ prune_test_executable() {
   done
 }
 
+failed_targets=()
+run_test_target() {
+  local label=$1
+  shift
+  local status
+  if cargo test -p "${package}" "$@" --locked -- --test-threads="${test_threads}"; then
+    return 0
+  else
+    status=$?
+  fi
+  if [[ $keep_going == false ]]; then
+    return "$status"
+  fi
+  # Every Cargo target uses a separate harness. Preserve its output and
+  # failing status while allowing independent targets to finish on this run.
+  failed_targets+=("$label (exit $status)")
+}
+
 if (( shard_index == 0 )); then
   unit_target=${package//-/_}
-  cargo test -p "${package}" --lib --locked -- --test-threads="${test_threads}"
+  run_test_target 'library' --lib
   prune_test_executable "${unit_target}"
 
   # `cargo test -p` also runs doctests. Keep that coverage explicit while avoiding
   # the all-integration-target link fan-out that exhausts hosted-runner storage.
-  cargo test -p "${package}" --doc --locked -- --test-threads="${test_threads}"
+  run_test_target 'doctests' --doc
 fi
 
 # Capture discovery in the main shell: process substitution would hide a
@@ -89,8 +112,7 @@ while IFS= read -r test_path; do
     esac
   fi
   if (( selected_shard == shard_index )); then
-    cargo test -p "${package}" --test "${test_target}" --locked -- \
-      --test-threads="${test_threads}"
+    run_test_target "$test_target" --test "$test_target"
     prune_test_executable "${test_target}"
     executed_targets=$((executed_targets + 1))
   fi
@@ -102,3 +124,7 @@ if (( executed_targets == 0 )); then
 fi
 printf 'Shard %s/%s ran %s of %s integration targets\n' \
   "$shard_index" "$shard_count" "$executed_targets" "$target_index"
+if (( ${#failed_targets[@]} )); then
+  printf 'Failed target: %s\n' "${failed_targets[@]}" >&2
+  exit 1
+fi

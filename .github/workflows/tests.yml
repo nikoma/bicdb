@@ -309,7 +309,7 @@ jobs:
       - name: cargo test bicdb-sql with bounded linked artifacts
         env:
           SQL_TEST_SHARD: ${{ matrix.shard }}
-        run: python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/sql.jsonl" -- ./scripts/run-cargo-test-targets-bounded.sh bicdb-sql "$SQL_TEST_SHARD" 2
+        run: python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/sql.jsonl" -- ./scripts/run-cargo-test-targets-bounded.sh --keep-going bicdb-sql "$SQL_TEST_SHARD" 2
       - name: Retain required CI memory pressure evidence
         if: always()
         uses: actions/upload-artifact@v4

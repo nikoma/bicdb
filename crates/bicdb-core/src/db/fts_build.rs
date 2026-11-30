@@ -3601,9 +3601,13 @@ mod paged_btree_writer_fence_tests {
         legacy.format_version = LEGACY_PAGED_BTREE_BUILD_FORMAT_VERSION;
         legacy.refresh_checksum().unwrap();
         db.save_paged_btree_build(&legacy).unwrap();
-        // Reproduce an old writer's page-only mutation after verification.
-        db.bulk_load_insert("items", [Record::new("legacy-bypass")])
-            .unwrap();
+        // Reproduce an old writer's durable page-only mutation. The current
+        // bulk insert API uses a logical commit on a newly created collection.
+        db.in_paged_transaction(|paged, xid| {
+            paged.put(xid, "items", &Record::new("legacy-bypass"))?;
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(db.last_commit_seq(), legacy.starting_commit_seq);
         db.close().unwrap();
 

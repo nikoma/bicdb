@@ -3247,6 +3247,16 @@ pub(crate) fn connection_catalog_read_access(
     Ok(db.enter_catalog_read_access(state.tx.as_ref())?)
 }
 
+fn typed_null_parameters(parameter_oids: &[i32]) -> Vec<String> {
+    parameter_oids
+        .iter()
+        .map(|oid| {
+            bicdb_sql::pg_type_name_by_oid(*oid)
+                .map_or_else(|| "NULL".to_string(), |name| format!("NULL::{name}"))
+        })
+        .collect()
+}
+
 pub(crate) fn prepared_catalog_result_oids(
     db: &BicDb,
     sql: &str,
@@ -3254,13 +3264,7 @@ pub(crate) fn prepared_catalog_result_oids(
     session_state: &SqlSessionGucState,
     temp_schema: Option<&str>,
 ) -> Option<Vec<i32>> {
-    let null_params = parameter_oids
-        .iter()
-        .map(|oid| {
-            bicdb_sql::pg_type_name_by_oid(*oid)
-                .map_or_else(|| "NULL".to_string(), |name| format!("NULL::{name}"))
-        })
-        .collect::<Vec<_>>();
+    let null_params = typed_null_parameters(parameter_oids);
     let sql = substitute_parameters(sql, &null_params).ok()?;
     let projection = mutating_with_describe_sql(&sql).or_else(|| {
         find_top_level_keyword(&sql, "returning")?;
@@ -3704,7 +3708,7 @@ pub(crate) fn describe_message(
                     Some(&mut state.catalog_cache),
                 )?;
             } else if is_describable_query(&statement.sql) {
-                let null_params = vec!["NULL".to_string(); statement.param_type_oids.len()];
+                let null_params = typed_null_parameters(&statement.param_type_oids);
                 let describe_sql = substitute_parameters(&statement.sql, &null_params)?;
                 let result = execute_server_sql_for_describe_with_temp(
                     server,
@@ -3719,7 +3723,7 @@ pub(crate) fn describe_message(
                     server,
                     &result,
                     &[],
-                    Some(&statement.sql),
+                    Some(&describe_sql),
                     Some(&mut state.catalog_cache),
                 )?;
             } else {
@@ -3727,16 +3731,12 @@ pub(crate) fn describe_message(
             }
         }
         b'P' => {
-            let (portal_sql, portal_source_sql, portal_result_formats) = {
+            let (portal_sql, portal_result_formats) = {
                 let portal = state
                     .portals
                     .get(&name)
                     .ok_or_else(|| undefined_portal(&name))?;
-                (
-                    portal.sql.clone(),
-                    portal.source_sql.clone(),
-                    portal.result_formats.clone(),
-                )
+                (portal.sql.clone(), portal.result_formats.clone())
             };
             let normalized = normalize_executable_sql(&portal_sql);
             if let Some(query) =
@@ -3776,7 +3776,7 @@ pub(crate) fn describe_message(
                     server,
                     &result,
                     &portal_result_formats,
-                    Some(&portal_source_sql),
+                    Some(&portal_sql),
                     Some(&mut state.catalog_cache),
                 )?;
             } else if let Some(result) = returning_describe_result(
@@ -3792,7 +3792,7 @@ pub(crate) fn describe_message(
                     server,
                     &result,
                     &portal_result_formats,
-                    Some(&portal_source_sql),
+                    Some(&portal_sql),
                     Some(&mut state.catalog_cache),
                 )?;
             } else if let Some(describe_sql) = mutating_with_describe_sql(&portal_sql) {
@@ -3809,7 +3809,7 @@ pub(crate) fn describe_message(
                     server,
                     &result,
                     &portal_result_formats,
-                    Some(&portal_source_sql),
+                    Some(&portal_sql),
                     Some(&mut state.catalog_cache),
                 )?;
             } else if is_describable_query(&portal_sql) {
@@ -3826,7 +3826,7 @@ pub(crate) fn describe_message(
                     server,
                     &result,
                     &portal_result_formats,
-                    Some(&portal_source_sql),
+                    Some(&portal_sql),
                     Some(&mut state.catalog_cache),
                 )?;
             } else {
@@ -3843,7 +3843,7 @@ pub(crate) fn describe_message(
                     server,
                     &result,
                     &portal_result_formats,
-                    Some(&portal_source_sql),
+                    Some(&portal_sql),
                     Some(&mut state.catalog_cache),
                 )?;
                 if let Some(portal) = state.portals.get_mut(&name) {
@@ -3935,7 +3935,7 @@ pub(crate) fn execute_message(
     if let Some(portal) = state.portals.get_mut(&portal_name) {
         if let Some(result) = portal.predescribed.take() {
             let result_formats = portal.result_formats.clone();
-            let source_sql = portal.source_sql.clone();
+            let source_sql = portal.sql.clone();
             return Ok(PortalExecuteResult {
                 result,
                 result_formats,
@@ -3955,16 +3955,12 @@ pub(crate) fn execute_message(
         }
     }
 
-    let (sql, result_formats, source_sql) = {
+    let (sql, result_formats) = {
         let portal = state
             .portals
             .get(&portal_name)
             .ok_or_else(|| undefined_portal(&portal_name))?;
-        (
-            portal.sql.clone(),
-            portal.result_formats.clone(),
-            portal.source_sql.clone(),
-        )
+        (portal.sql.clone(), portal.result_formats.clone())
     };
 
     // A registered subscription or an UNSUBSCRIBE is an ordinary statement
@@ -3998,7 +3994,7 @@ pub(crate) fn execute_message(
         return Ok(PortalExecuteResult {
             result,
             result_formats,
-            source_sql,
+            source_sql: sql,
             suspended: false,
         });
     }
@@ -4043,7 +4039,7 @@ pub(crate) fn execute_message(
             notices,
         },
         result_formats,
-        source_sql,
+        source_sql: sql,
         suspended,
     })
 }
@@ -4070,7 +4066,7 @@ pub(crate) fn execute_portal_stream_batch(
     let suspended = !stream.is_done();
     let command_tag = stream.command_complete_tag();
     let result_formats = portal.result_formats.clone();
-    let source_sql = portal.source_sql.clone();
+    let source_sql = portal.sql.clone();
     let previous_memory = portal.registered_stream_memory;
     let current_memory = if suspended {
         stream.memory_estimate()

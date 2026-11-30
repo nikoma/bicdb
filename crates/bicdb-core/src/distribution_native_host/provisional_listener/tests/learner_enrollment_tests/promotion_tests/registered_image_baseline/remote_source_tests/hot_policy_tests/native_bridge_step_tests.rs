@@ -2394,6 +2394,10 @@ fn exercise_release(
 
     let process = budget(60_000);
     target_control.retain_data_process(&process).unwrap();
+    target_control
+        .refresh_joined_data_registry(&budget(5000))
+        .unwrap();
+    assert!(target_control.test_joined_hot_worker_started());
     let abort_budget = process.child_with_deadline(Instant::now() + Duration::from_secs(30));
     loop {
         let advanced = factory.database.try_read().is_some_and(|db| {

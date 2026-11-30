@@ -765,6 +765,96 @@ fn alter_operator_assigns_reciprocal_links_atomically() {
 }
 
 #[test]
+fn drop_column_removes_persisted_named_statistics_and_rollback_restores_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = DbConfig::default().with_fsync(false);
+    let named = "SELECT stxname, stxstattarget FROM pg_catalog.pg_statistic_ext \
+                 WHERE stxrelid = 'ab1'::regclass ORDER BY stxname";
+    let target = "SELECT attstattarget FROM pg_catalog.pg_attribute \
+                  WHERE attrelid = 'ab1'::regclass AND attname = 'a'";
+    let original = strings(&[
+        &["ab1_a_b_c_stats", "27"],
+        &["ab1_b_a_stats", "5"],
+        &["ab1_b_c_stats", "11"],
+    ]);
+    let surviving = strings(&[&["ab1_b_c_stats", "11"]]);
+    {
+        let mut db = BicDb::open_with_config(dir.path(), config.clone()).unwrap();
+        let mut session = SqlSession::new(&mut db);
+        // The three objects and DROP come from PostgreSQL 18.4 stats_ext.sql.
+        for statement in [
+            "CREATE TABLE ab1 (a integer, b integer, c integer)",
+            "INSERT INTO ab1 VALUES (42, 2, 3)",
+            "CREATE STATISTICS ab1_b_c_stats ON b, c FROM ab1",
+            "CREATE STATISTICS ab1_a_b_c_stats ON a, b, c FROM ab1",
+            "CREATE STATISTICS ab1_b_a_stats ON b, a FROM ab1",
+            "ALTER STATISTICS ab1_a_b_c_stats SET STATISTICS 27",
+            "ALTER STATISTICS ab1_b_a_stats SET STATISTICS 5",
+            "ALTER STATISTICS ab1_b_c_stats SET STATISTICS 11",
+            "ALTER TABLE ab1 ALTER a SET STATISTICS 13",
+        ] {
+            session.execute(statement).unwrap();
+        }
+    }
+    {
+        let mut db = BicDb::open_with_config(dir.path(), config.clone()).unwrap();
+        let mut session = SqlSession::new(&mut db);
+        assert_eq!(rows(&mut session, named), original);
+        assert_eq!(
+            session.execute(target).unwrap().rows,
+            vec![vec![SqlValue::Int(13)]]
+        );
+        session.execute("BEGIN").unwrap();
+        session.execute("ALTER TABLE ab1 DROP COLUMN a").unwrap();
+        assert_eq!(rows(&mut session, named), surviving);
+        assert!(session.execute(target).unwrap().rows.is_empty());
+        session
+            .execute("ALTER TABLE ab1 ADD COLUMN a integer")
+            .unwrap();
+        assert_eq!(rows(&mut session, named), surviving);
+        assert_eq!(
+            session.execute(target).unwrap().rows,
+            vec![vec![SqlValue::Null]]
+        );
+        session.execute("ROLLBACK").unwrap();
+        assert_eq!(rows(&mut session, named), original);
+        assert_eq!(
+            session.execute(target).unwrap().rows,
+            vec![vec![SqlValue::Int(13)]]
+        );
+        assert_eq!(
+            rows(&mut session, "SELECT a,b,c FROM ab1"),
+            strings(&[&["42", "2", "3"]])
+        );
+
+        session.execute("BEGIN").unwrap();
+        session.execute("ALTER TABLE ab1 DROP COLUMN a").unwrap();
+        assert_eq!(rows(&mut session, named), surviving);
+        session
+            .execute("ALTER TABLE ab1 ADD COLUMN a integer")
+            .unwrap();
+        session.execute("COMMIT").unwrap();
+    }
+    let mut db = BicDb::open_with_config(dir.path(), config).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    assert_eq!(rows(&mut session, named), surviving);
+    assert_eq!(
+        session.execute(target).unwrap().rows,
+        vec![vec![SqlValue::Null]]
+    );
+    session
+        .execute("CREATE STATISTICS ab1_b_a_stats ON b, a FROM ab1")
+        .unwrap();
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT stxname FROM pg_catalog.pg_statistic_ext ORDER BY stxname"
+        ),
+        strings(&[&["ab1_b_a_stats"], &["ab1_b_c_stats"]])
+    );
+}
+
+#[test]
 fn column_statistics_target_is_typed_and_durable() {
     let dir = tempfile::tempdir().unwrap();
     let config = DbConfig::default().with_fsync(false);

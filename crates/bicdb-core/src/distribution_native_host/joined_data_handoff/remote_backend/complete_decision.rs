@@ -54,6 +54,13 @@ use super::*;
 use crate::distribution_range_handoff::{
     NativeRemoteJointDecisionCertificateRound, NativeRemoteNewOperationV1, NativeRemoteNewRound,
 };
+use std::collections::BTreeSet;
+
+#[derive(Default)]
+struct DecisionPublication {
+    acknowledged: BTreeSet<ClusterNodeId>,
+    failures: BTreeMap<ClusterNodeId, String>,
+}
 
 /// Publications towards the missing members inside one call when a member
 /// is missing for another reason than being slow or busy.
@@ -72,6 +79,19 @@ fn cured_by_repetition(text: &str) -> bool {
     ]
     .iter()
     .any(|word| text.contains(word))
+}
+
+/// The transport wraps remote errors in Cluster. Match the exact OLD closure
+/// latch refusal from this member, leaving authentication and scope failures
+/// to the existing missing-member handling.
+fn old_closure_observation_busy(member: &ClusterNodeId, error: &BicDbError) -> bool {
+    matches!(
+        error,
+        BicDbError::Cluster(message) if message == &format!(
+            "cluster node {member} rejected RPC cluster_data_operation_failed: \
+             cluster error: native joint data handoff: old closure service busy during revalidation"
+        )
+    )
 }
 
 /// One decision exchange with one member, as this coordinator, with its
@@ -148,12 +168,14 @@ impl RemoteJoinedHandoffBackend {
     /// certificate is built only when every one answered; otherwise the
     /// members that did not, each with its refusal. An authenticated but
     /// inconsistent observation refuses the whole collection.
+    #[allow(clippy::too_many_arguments)]
     fn observe_decision_on_every_member(
         &self,
         plan: Arc<NativeJointHandoffPlan>,
         manifest: &NativeRemoteImageManifestV1,
         phase: Uuid,
         publishers: &[ClusterNodeId],
+        acknowledged: &BTreeSet<ClusterNodeId>,
         members: &RemoteMembers,
         parent: &CancellationToken,
         token: &CancellationToken,
@@ -183,14 +205,41 @@ impl RemoteJoinedHandoffBackend {
                 Ok(frame) => round.record(frame)?,
                 Err(error) => {
                     parent.check()?;
-                    missing.push((id.clone(), format!("observe decision: {error}")));
+                    missing.push((id.clone(), error));
+                }
+            }
+        }
+        // After an acknowledged Publish, one busy OLD closure can clear
+        // while the other members are observed. Reobserve that member once
+        // before falling back to the usual Prepare/Publish retry.
+        if let [(id, error)] = missing.as_slice() {
+            if acknowledged.contains(id)
+                && old_closure_observation_busy(id, error)
+                && token.check().is_ok()
+            {
+                match self.decision_exchange(
+                    &members.metadata_leader,
+                    id,
+                    manifest,
+                    phase,
+                    NativeRemoteNewOperationV1::ObserveDecision,
+                    token,
+                ) {
+                    Ok(frame) => {
+                        round.record(frame)?;
+                        return Ok(Ok(round.finish()?));
+                    }
+                    Err(_) => parent.check()?,
                 }
             }
         }
         if missing.is_empty() {
             return Ok(Ok(round.finish()?));
         }
-        Ok(Err(missing))
+        Ok(Err(missing
+            .into_iter()
+            .map(|(id, error)| (id, format!("observe decision: {error}")))
+            .collect()))
     }
 
     /// The fact set of this phase: the one this object already used, or the
@@ -248,9 +297,9 @@ impl RemoteJoinedHandoffBackend {
         missing: &[ClusterNodeId],
         members: &RemoteMembers,
         token: &CancellationToken,
-    ) -> Result<BTreeMap<ClusterNodeId, String>> {
+    ) -> Result<DecisionPublication> {
         let facts = self.decision_fact_set(plan, manifest, phase, publishers, members, token)?;
-        let mut failures = BTreeMap::new();
+        let mut published = DecisionPublication::default();
         // Every preparation before any publication. A member publishes over
         // the fact set it fetches itself, and that set must show the
         // preparation (the pin handoff) of EVERY new member; a member asked
@@ -273,7 +322,9 @@ impl RemoteJoinedHandoffBackend {
             ) {
                 Ok(_) => prepared.push(id),
                 Err(error) => {
-                    failures.insert(id.clone(), format!("prepare: {error}"));
+                    published
+                        .failures
+                        .insert(id.clone(), format!("prepare: {error}"));
                 }
             }
         }
@@ -281,20 +332,21 @@ impl RemoteJoinedHandoffBackend {
         // prepared. While a missing NEW member has not, no publication is
         // sent in this round: its preparation may still complete on the
         // member (the reply was lost) and the next round then finds it.
-        if let Some((unprepared, refusal)) = failures
+        if let Some((unprepared, refusal)) = published
+            .failures
             .iter()
             .find(|(id, _)| manifest.new_members.contains_key(*id))
             .map(|(id, error)| (id.clone(), error.clone()))
         {
             for id in prepared {
-                failures.insert(
+                published.failures.insert(
                     id.clone(),
                     format!(
                         "publish: not sent in this round, because new member {unprepared} has not prepared ({refusal})"
                     ),
                 );
             }
-            return Ok(failures);
+            return Ok(published);
         }
         for id in prepared {
             #[cfg(test)]
@@ -303,14 +355,14 @@ impl RemoteJoinedHandoffBackend {
                 .as_ref()
                 .is_some_and(|fault| fault.lock().as_ref() == Some(id))
             {
-                failures.insert(
+                published.failures.insert(
                     id.clone(),
                     "publish: test fault: the request was not sent".into(),
                 );
                 continue;
             }
             // A lost reply may still be durable: the observation decides.
-            if let Err(error) = self.decision_exchange(
+            match self.decision_exchange(
                 &members.metadata_leader,
                 id,
                 manifest,
@@ -320,10 +372,17 @@ impl RemoteJoinedHandoffBackend {
                 },
                 token,
             ) {
-                failures.insert(id.clone(), format!("publish: {error}"));
+                Ok(_) => {
+                    published.acknowledged.insert(id.clone());
+                }
+                Err(error) => {
+                    published
+                        .failures
+                        .insert(id.clone(), format!("publish: {error}"));
+                }
             }
         }
-        Ok(failures)
+        Ok(published)
     }
 
     /// Retain the decision certificate once the decision is durable on every
@@ -344,7 +403,7 @@ impl RemoteJoinedHandoffBackend {
         let mut publishers = members.old_voters.clone();
         publishers.push(self.target.clone());
         let token = bounded(parent, DECISION_ROUND);
-        let mut published: BTreeMap<ClusterNodeId, String> = BTreeMap::new();
+        let mut published = DecisionPublication::default();
         let mut round = 0u32;
         loop {
             let Some(plan) = self.plan.clone() else {
@@ -359,6 +418,7 @@ impl RemoteJoinedHandoffBackend {
                     &manifest,
                     phase,
                     &publishers,
+                    &published.acknowledged,
                     members,
                     parent,
                     &token,
@@ -375,13 +435,13 @@ impl RemoteJoinedHandoffBackend {
             // By time while every missing member is only slow or busy: its
             // work may have completed after its reply was lost, and a
             // repetition costs it nothing. By count otherwise.
-            let curable = missing
-                .iter()
-                .all(|(id, observed)| cured_by_repetition(published.get(id).unwrap_or(observed)));
+            let curable = missing.iter().all(|(id, observed)| {
+                cured_by_repetition(published.failures.get(id).unwrap_or(observed))
+            });
             if token.check().is_err() || (round >= DECISION_PUBLICATION_ROUNDS && !curable) {
                 let named = missing
                     .iter()
-                    .map(|(id, observed)| match published.get(id) {
+                    .map(|(id, observed)| match published.failures.get(id) {
                         Some(failure) => format!("{id} ({failure}; {observed})"),
                         None => format!("{id} ({observed})"),
                     })
@@ -403,5 +463,34 @@ impl RemoteJoinedHandoffBackend {
                 .publish_decision_to(&fresh, &manifest, phase, &publishers, &ids, members, &token)
                 .map_err(|error| stage_error("joint decision", error))?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_observation_retry_matches_only_the_exact_member_refusal() {
+        let member = ClusterNodeId::new("n1").unwrap();
+        let busy_message = "cluster node n1 rejected RPC cluster_data_operation_failed: cluster error: native joint data handoff: old closure service busy during revalidation";
+        assert!(old_closure_observation_busy(
+            &member,
+            &BicDbError::Cluster(busy_message.into())
+        ));
+        assert!(!old_closure_observation_busy(
+            &ClusterNodeId::new("n2").unwrap(),
+            &BicDbError::Cluster(busy_message.into())
+        ));
+        assert!(!old_closure_observation_busy(
+            &member,
+            &BicDbError::Authorization(busy_message.into())
+        ));
+        assert!(!old_closure_observation_busy(
+            &member,
+            &BicDbError::Cluster(
+                "cluster node n1 rejected RPC cluster_data_operation_failed: cluster error: native joint data handoff: old closure pin transition busy".into()
+            )
+        ));
     }
 }

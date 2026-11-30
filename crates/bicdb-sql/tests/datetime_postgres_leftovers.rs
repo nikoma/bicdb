@@ -153,6 +153,52 @@ fn date_trunc_validates_units_before_returning_infinity() {
 }
 
 #[test]
+fn named_timezone_uses_postgres_canonical_spelling_and_transaction_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    let initial = row(&mut session, "SHOW timezone");
+    session.execute("SET TIME ZONE 'america/new_york'").unwrap();
+    let new_york = vec![SqlValue::String("America/New_York".into())];
+    assert_eq!(row(&mut session, "SHOW timezone"), new_york);
+    assert_eq!(
+        row(
+            &mut session,
+            "SELECT current_setting('timezone'), TIMESTAMPTZ '2026-07-01 12:00:00Z'::text"
+        ),
+        vec![
+            SqlValue::String("America/New_York".into()),
+            SqlValue::String("2026-07-01 08:00:00-04".into()),
+        ]
+    );
+    session.execute("BEGIN").unwrap();
+    let utc_alias = vec![SqlValue::String("Etc/UTC".into())];
+    assert_eq!(
+        row(
+            &mut session,
+            "SELECT set_config('timezone', 'etc/utc', true)"
+        ),
+        utc_alias
+    );
+    assert_eq!(row(&mut session, "SHOW timezone"), utc_alias);
+    session.execute("ROLLBACK").unwrap();
+    assert_eq!(row(&mut session, "SHOW timezone"), new_york);
+    assert_eq!(
+        row(
+            &mut session,
+            "SELECT pg_catalog.set_config('timezone', 'utc', false)"
+        ),
+        vec![SqlValue::String("UTC".into())]
+    );
+    session.execute("RESET ALL").unwrap();
+    assert_eq!(row(&mut session, "SHOW timezone"), initial);
+    let error = session
+        .execute("SET TIME ZONE 'america/not_a_zone'")
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "22023");
+}
+
+#[test]
 fn date_bin_and_input_validity_report_range_errors_instead_of_panicking() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = BicDb::open(dir.path()).unwrap();

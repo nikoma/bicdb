@@ -1525,12 +1525,17 @@ impl<'db> SqlSession<'db> {
                 timezone = format!("<{east}{text}>{west}{text}");
             }
         }
-        if !validate_timezone_name(&timezone) {
-            return Err(SqlError::invalid_parameter_value(format!(
-                "invalid value for parameter \"TimeZone\": \"{timezone}\""
-            )));
+        let normalized = if oracle::is_oracle_database(self.db_ref())? {
+            validate_timezone_name(&timezone).then(|| timezone.clone())
+        } else {
+            crate::datestyle_output::normalize_timezone_setting(&timezone)
         }
-        Arc::make_mut(&mut self.session_gucs).insert("timezone".to_string(), timezone);
+        .ok_or_else(|| {
+            SqlError::invalid_parameter_value(format!(
+                "invalid value for parameter \"TimeZone\": \"{timezone}\""
+            ))
+        })?;
+        Arc::make_mut(&mut self.session_gucs).insert("timezone".to_string(), normalized);
         Ok(())
     }
 

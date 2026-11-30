@@ -325,6 +325,13 @@ impl PagedRecords {
         self.store.page_size()
     }
 
+    pub(crate) fn collection_has_row_heads(&self, collection: &str) -> Result<bool> {
+        let physical = self.physical_collection(collection);
+        self.store
+            .has_key_with_prefix(&collection_prefix(&physical))
+            .map_err(page_error)
+    }
+
     /// Replaces the logical -> physical collection name map.
     pub(crate) fn set_collection_aliases(&self, aliases: FxHashMap<String, String>) {
         let mut guard = self.collection_aliases.write();
@@ -351,6 +358,10 @@ impl PagedRecords {
         *self.index_aliases.write() = aliases;
     }
 
+    pub(crate) fn extend_index_aliases(&self, aliases: BTreeMap<String, String>) {
+        self.index_aliases.write().extend(aliases);
+    }
+
     pub(crate) fn set_index_alias(&self, logical: &str, physical: &str) {
         self.index_aliases
             .write()
@@ -369,6 +380,23 @@ impl PagedRecords {
             .unwrap_or_else(|| index.to_string())
     }
 
+    /// Pair a detached cursor's physical index and intern namespaces with
+    /// an owned page snapshot while alias publication is excluded.
+    pub(crate) fn pin_index_read(
+        &self,
+        index: &str,
+        collection: &str,
+    ) -> (bicdb_page::PinnedSnapshot, String, String) {
+        let aliases = self.index_aliases.read();
+        let index = aliases
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| index.to_owned());
+        let collection = self.physical_collection(collection).into_owned();
+        let snapshot = self.store.pin_latest_snapshot();
+        (snapshot, index, collection)
+    }
+
     /// Begin a transaction and its read snapshot.
     pub fn begin(&self) -> (Xid, Snapshot) {
         self.store.begin_transaction()
@@ -378,6 +406,10 @@ impl PagedRecords {
     /// the same structural-cut admission as [`Self::begin`].
     pub fn begin_redo_backed(&self) -> (Xid, Snapshot) {
         self.store.begin_redo_backed()
+    }
+
+    pub(crate) fn pin_transaction_snapshot(&self) -> Arc<bicdb_page::PinnedSnapshot> {
+        Arc::new(self.store.pin_latest_snapshot())
     }
 
     pub fn latest_snapshot(&self) -> Snapshot {
@@ -595,12 +627,28 @@ impl PagedRecords {
         physical: &str,
         id: &str,
     ) -> Result<Option<Record>> {
+        self.get_physical_record_with_limit(snapshot, physical, id, None)
+    }
+
+    pub(crate) fn get_physical_record_with_limit(
+        &self,
+        snapshot: &Snapshot,
+        physical: &str,
+        id: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<Option<Record>> {
         RECORD_GETS.with(|gets| gets.set(gets.get() + 1));
         let key = record_key(physical, id);
-        match self.store.get_as_of(snapshot, &key).map_err(page_error)? {
-            Some(bytes) => Ok(Some(decode_record(&bytes)?)),
-            None => Ok(None),
+        let Some(bytes) = self.store.get_as_of(snapshot, &key).map_err(page_error)? else {
+            return Ok(None);
+        };
+        if let Some(max_bytes) = max_bytes.filter(|&limit| bytes.len() > limit) {
+            return Err(BicDbError::PagedStorage(format!(
+                "record `{id}` is {} bytes, exceeding the {max_bytes} byte batch limit",
+                bytes.len(),
+            )));
         }
+        Ok(Some(decode_record(&bytes)?))
     }
 
     /// Batch point fetch with heap-page locality: many primary keys resolve
@@ -815,7 +863,19 @@ impl PagedRecords {
         max_bytes: usize,
     ) -> Result<Vec<(Record, TupleLocator, Xid)>> {
         let physical = self.physical_collection(collection);
-        let collection: &str = &physical;
+        self.scan_physical_batch_after_with_heads(
+            snapshot, &physical, after_id, max_rows, max_bytes,
+        )
+    }
+
+    pub(crate) fn scan_physical_batch_after_with_heads(
+        &self,
+        snapshot: &Snapshot,
+        collection: &str,
+        after_id: Option<&str>,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<(Record, TupleLocator, Xid)>> {
         if max_rows == 0 || max_bytes == 0 {
             return Err(BicDbError::PagedStorage(
                 "paged row batch limits must be non-zero".to_string(),
@@ -1586,13 +1646,29 @@ impl PagedRecords {
         max_entries: usize,
         max_bytes: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>, IndexEntryRef)>> {
+        self.scan_physical_index_batch_after_raw(
+            snapshot,
+            &self.resolve_index_name(index),
+            after_raw,
+            max_entries,
+            max_bytes,
+        )
+    }
+
+    pub(crate) fn scan_physical_index_batch_after_raw(
+        &self,
+        snapshot: &Snapshot,
+        index: &str,
+        after_raw: Option<&[u8]>,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>, IndexEntryRef)>> {
         if max_entries == 0 || max_bytes == 0 {
             return Err(BicDbError::PagedStorage(
                 "paged index batch limits must be non-zero".to_string(),
             ));
         }
-        let index = self.resolve_index_name(index);
-        let prefix = index_prefix(&index);
+        let prefix = index_prefix(index);
         let mut resume = match after_raw {
             Some(raw) => {
                 let mut key = raw.to_vec();
@@ -1626,7 +1702,7 @@ impl PagedRecords {
                 break;
             }
             bytes = bytes.saturating_add(charge);
-            let (encoded, entry_ref) = decode_index_entry_key_any(&index, &key)?;
+            let (encoded, entry_ref) = decode_index_entry_key_any(index, &key)?;
             entries.push((key, encoded, entry_ref));
         }
         Ok(entries)
@@ -1735,7 +1811,15 @@ impl PagedRecords {
         index: &str,
         encoded_start: &[u8],
     ) -> Result<impl Iterator<Item = Result<(Vec<u8>, IndexEntryRef, Vec<u8>)>> + 'store> {
-        let index = self.resolve_index_name(index);
+        self.scan_physical_index_from_refs(snapshot, self.resolve_index_name(index), encoded_start)
+    }
+
+    pub(crate) fn scan_physical_index_from_refs<'store>(
+        &'store self,
+        snapshot: &Snapshot,
+        index: String,
+        encoded_start: &[u8],
+    ) -> Result<impl Iterator<Item = Result<(Vec<u8>, IndexEntryRef, Vec<u8>)>> + 'store> {
         let namespace = index_prefix(&index);
         let start = index_entry_prefix(&index, encoded_start);
         let cursor = self.store.scan_from(snapshot, &start).map_err(page_error)?;
@@ -3754,6 +3838,33 @@ impl PagedRecords {
             None => Ok(false),
         }
     }
+
+    /// Probe every index-key family of this exact physical generation.
+    /// Deleted versions remain readable through older pinned snapshots.
+    pub(crate) fn has_visible_physical_index_keys(
+        &self,
+        snapshot: &Snapshot,
+        physical: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<bool> {
+        for prefix in index_purge_prefixes(physical) {
+            let mut cursor = self
+                .store
+                .scan_visible_key_prefixes_from(snapshot, &prefix, 0)
+                .map_err(page_error)?;
+            while let Some(candidate) = cursor.next_candidate() {
+                cancellation.check()?;
+                let (key, value) = candidate.map_err(page_error)?;
+                if !key.starts_with(&prefix) {
+                    break;
+                }
+                if value.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
 fn decode_record_values_parallel(rows: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<Record>> {
@@ -4173,7 +4284,7 @@ pub enum IndexEntryFormat {
 
 const ENTRY_FORMAT_NS: [u8; 3] = [0, 0, 15];
 
-fn entry_format_key(index: &str) -> Vec<u8> {
+pub(crate) fn entry_format_key(index: &str) -> Vec<u8> {
     ns_prefix(ENTRY_FORMAT_NS, index)
 }
 
@@ -4307,8 +4418,16 @@ impl PagedRecords {
         collection: &str,
         id: u64,
     ) -> Result<Option<String>> {
-        let physical = self.physical_collection(collection);
-        let collection: &str = &physical;
+        let collection = self.physical_collection(collection);
+        self.pk_for_physical_intern_id(snapshot, &collection, id)
+    }
+
+    pub(crate) fn pk_for_physical_intern_id(
+        &self,
+        snapshot: &Snapshot,
+        collection: &str,
+        id: u64,
+    ) -> Result<Option<String>> {
         self.store
             .get_as_of(snapshot, &intern_fwd_key(collection, id))
             .map_err(page_error)?
@@ -4366,6 +4485,18 @@ impl PagedRecords {
         Ok(next)
     }
 
+    /// Whether this physical namespace still owns an entry-format record.
+    pub(crate) fn has_physical_index_entry_format(
+        &self,
+        snapshot: &Snapshot,
+        physical_index: &str,
+    ) -> Result<bool> {
+        self.store
+            .get_as_of(snapshot, &entry_format_key(physical_index))
+            .map(|record| record.is_some())
+            .map_err(page_error)
+    }
+
     /// The durable entry format of `index` plus the collection its intern ids
     /// resolve in (uncached read; [`PagedRecords`] callers go through the
     /// cached accessor). Record value: `b"3\x00{collection}"` for v3.
@@ -4421,6 +4552,10 @@ impl PagedRecords {
         let full = self.index_entry_format_full(&self.latest_snapshot(), &resolved)?;
         self.entry_formats.write().insert(resolved, full.clone());
         Ok(full)
+    }
+
+    pub(crate) fn forget_physical_index_entry_format(&self, physical: &str) {
+        self.entry_formats.write().remove(physical);
     }
 
     /// Resolve a decoded entry reference to its pk using the index's RECORDED

@@ -94,6 +94,7 @@ impl SqlSession<'_> {
                 None,
             ));
         }
+        let mut locale_notice = None;
         let (provider, locale, deterministic) = match &create.definition {
             CreateCollationDefinition::From(existing) => {
                 let (existing_schema, existing_name) = collation_identity(existing)?;
@@ -223,6 +224,11 @@ impl SqlSession<'_> {
                             None,
                         ));
                     }
+                    if locale.is_empty() || locale.starts_with('@') {
+                        locale_notice = Some(format!(
+                            "using standard form \"{canonical}\" for ICU locale \"{locale}\""
+                        ));
+                    }
                     ('i', canonical, deterministic)
                 }
             }
@@ -237,6 +243,9 @@ impl SqlSession<'_> {
             locale,
             deterministic,
         })?;
+        if let Some(notice) = locale_notice {
+            crate::statement_context::report_notice(None, "00000", notice);
+        }
         Ok(SqlResult::command("CREATE COLLATION"))
     }
 

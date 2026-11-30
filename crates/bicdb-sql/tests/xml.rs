@@ -1,5 +1,5 @@
 use bicdb_core::BicDb;
-use bicdb_sql::{SqlSession, SqlValue};
+use bicdb_sql::{infer_query_result_columns_for_describe, SqlSession, SqlValue};
 use serde_json::json;
 
 fn session_db() -> (tempfile::TempDir, BicDb) {
@@ -216,6 +216,131 @@ fn xmltable_applies_declared_namespaces() {
         result.rows,
         vec![vec![SqlValue::Int(7), SqlValue::String("A".into())]]
     );
+}
+
+#[test]
+fn xmltable_namespace_prefixes_follow_sql_identifier_case() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+    let query = |prefix, xpath_prefix| {
+        format!(
+            r#"SELECT * FROM XMLTABLE(XMLNAMESPACES('urn:x' AS {prefix}),
+                 '/{xpath_prefix}:r' PASSING '<r xmlns="urn:x"><a>1</a></r>'
+                 COLUMNS a int PATH '{xpath_prefix}:a')"#
+        )
+    };
+    for (prefix, xpath_prefix) in [("P", "p"), (r#""P""#, "P")] {
+        assert_eq!(
+            session.execute(&query(prefix, xpath_prefix)).unwrap().rows,
+            [[SqlValue::Int(1)]]
+        );
+    }
+    assert_eq!(
+        session
+            .execute(&query(r#""P""#, "p"))
+            .unwrap_err()
+            .sqlstate(),
+        "10608"
+    );
+}
+
+#[test]
+fn xmltable_validates_namespace_uris_in_declaration_order() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+    for (namespaces, row_filter, state, message) in [
+        (
+            "DEFAULT NULL",
+            "'/r'",
+            "22004",
+            "namespace URI must not be null",
+        ),
+        (
+            "NULL AS p",
+            "NULL",
+            "22004",
+            "namespace URI must not be null",
+        ),
+        (
+            "DEFAULT 'urn:x', NULL AS p",
+            "'/r'",
+            "0A000",
+            "DEFAULT namespace is not supported",
+        ),
+        (
+            "NULL AS p, DEFAULT 'urn:x'",
+            "'/r'",
+            "22004",
+            "namespace URI must not be null",
+        ),
+    ] {
+        let query = format!(
+            "SELECT * FROM XMLTABLE(XMLNAMESPACES({namespaces}), {row_filter}
+               PASSING '<r/>' COLUMNS a FOR ORDINALITY)"
+        );
+        let error = session.execute(&query).unwrap_err();
+        assert_eq!(error.sqlstate(), state, "{query}");
+        assert_eq!(error.to_string(), message, "{query}");
+    }
+    assert_eq!(
+        session
+            .execute(
+                "SELECT count(*) FROM XMLTABLE(XMLNAMESPACES(NULL AS p), NULL
+                   PASSING NULL COLUMNS a FOR ORDINALITY)"
+            )
+            .unwrap()
+            .rows,
+        [[SqlValue::Int(0)]]
+    );
+}
+
+#[test]
+fn xmltable_rejects_duplicate_prefixes_during_statement_analysis() {
+    let (_dir, mut db) = session_db();
+    for (declarations, alias, message) in [
+        (
+            "'urn:a' AS P, 'urn:b' AS p",
+            "",
+            r#"namespace name "p" is not unique"#,
+        ),
+        (
+            r#"'urn:a' AS "p", 'urn:b' AS P"#,
+            " AS x(b)",
+            r#"namespace name "p" is not unique"#,
+        ),
+        (
+            "DEFAULT NULL, DEFAULT 'urn:b'",
+            "",
+            "only one default namespace is allowed",
+        ),
+    ] {
+        // A NULL document produces no rows, so executor validation would miss this.
+        let sql = format!(
+            "SELECT * FROM XMLTABLE(XMLNAMESPACES({declarations}), '/r'
+               PASSING NULL COLUMNS a FOR ORDINALITY){alias}"
+        );
+        let inferred = bicdb_sql::infer_parameter_types(&db, &sql).unwrap_err();
+        let described = bicdb_sql::infer_query_result_columns_for_describe(&db, &sql).unwrap_err();
+        let executed = SqlSession::new(&mut db).execute(&sql).unwrap_err();
+        for error in [inferred, described, executed] {
+            assert_eq!(error.sqlstate(), "42601", "{sql}");
+            assert_eq!(error.to_string(), message, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn xmltable_duplicate_checks_respect_quoted_names_and_native_calls() {
+    let (_dir, mut db) = session_db();
+    let sql = r#"SELECT a FROM XMLTABLE(XMLNAMESPACES('urn:a' AS "P", 'urn:b' AS p),
+        '/P:r' PASSING '<r xmlns="urn:a"><a xmlns="urn:b">1</a></r>' COLUMNS a int PATH 'p:a')"#;
+    assert!(bicdb_sql::infer_parameter_types(&db, sql).is_ok());
+    let mut session = SqlSession::new(&mut db);
+    assert_eq!(session.execute(sql).unwrap().rows, [[SqlValue::Int(1)]]);
+    let native = "SELECT count(*) FROM jsonb_to_recordset(bicdb_xmltable_json(NULL, '/r',
+        '[]'::jsonb, jsonb_build_array(jsonb_build_array('p', 'urn:a'),
+                                        jsonb_build_array('p', 'urn:b')))) AS x(a int)";
+    assert_eq!(session.execute(native).unwrap().rows, [[SqlValue::Int(0)]]);
 }
 
 #[test]
@@ -1134,6 +1259,70 @@ fn xml_constructors_infer_names_from_column_references() {
         assert_eq!(
             error.to_string(),
             format!("unnamed XML {kind} value must be a column reference")
+        );
+    }
+}
+
+#[test]
+fn xmlforest_uses_its_public_name_in_execution_and_describe() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute(
+            "CREATE SCHEMA testxmlschema;
+             CREATE DOMAIN testboolxmldomain AS boolean;
+             CREATE DOMAIN testdatexmldomain AS date;
+             CREATE TABLE testxmlschema.test3 AS SELECT true AS c1,
+                 true::testboolxmldomain AS c2, '2013-02-21'::date AS c3,
+                 '2013-02-21'::testdatexmldomain AS c4;
+             CREATE VIEW legacy_xml (bicdb_xmlforest) AS SELECT xmlforest(1 AS item)",
+        )
+        .unwrap();
+    let cases = [
+        (
+            "SELECT xmlforest(c1, c2, c3, c4) FROM testxmlschema.test3",
+            "xmlforest",
+            "<c1>true</c1><c2>true</c2><c3>2013-02-21</c3><c4>2013-02-21</c4>",
+        ),
+        ("SELECT xmlforest(1 AS item)", "xmlforest", "<item>1</item>"),
+        (
+            r#"SELECT xmlforest(1 AS item) AS "Forest Label""#,
+            "Forest Label",
+            "<item>1</item>",
+        ),
+        (
+            "SELECT bicdb_xmlforest('item', 1)",
+            "bicdb_xmlforest",
+            "<item>1</item>",
+        ),
+        (
+            "SELECT pg_catalog.bicdb_xmlforest('item', (1))",
+            "bicdb_xmlforest",
+            "<item>1</item>",
+        ),
+        (
+            r#"SELECT "bicdb_xmlforest"('item', (1))"#,
+            "bicdb_xmlforest",
+            "<item>1</item>",
+        ),
+        (
+            "SELECT * FROM legacy_xml",
+            "bicdb_xmlforest",
+            "<item>1</item>",
+        ),
+    ];
+    for (query, name, xml) in cases {
+        let result = session.execute(query).unwrap();
+        assert_eq!(result.columns, [name], "{query}");
+        assert_eq!(result.rows[0][0].to_cell(), xml, "{query}");
+    }
+    drop(session);
+
+    for (query, name, _) in cases {
+        assert_eq!(
+            infer_query_result_columns_for_describe(&db, query).unwrap(),
+            Some(vec![(name.to_owned(), Some("xml".to_owned()))]),
+            "{query}"
         );
     }
 }

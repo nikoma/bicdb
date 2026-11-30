@@ -1061,32 +1061,49 @@ pub(crate) fn collect_window_functions_subscript(subscript: &Subscript, out: &mu
     }
 }
 
+pub(crate) fn is_statistical_window_aggregate(name: &str) -> bool {
+    matches!(
+        name,
+        "var_pop" | "var_samp" | "variance" | "stddev" | "stddev_pop" | "stddev_samp"
+    )
+}
+
+pub(crate) fn is_window_aggregate(name: &str) -> bool {
+    is_statistical_window_aggregate(name)
+        || matches!(
+            name,
+            "count"
+                | "sum"
+                | "avg"
+                | "min"
+                | "max"
+                | "bool_and"
+                | "bool_or"
+                | "every"
+                | "array_agg"
+        )
+}
+
 pub(crate) fn validate_window_function(function: &Function, select: &Select) -> Result<()> {
     let name = object_name(&function.name)?.to_ascii_lowercase();
     let name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
-    if !matches!(
-        name,
-        "row_number"
-            | "rank"
-            | "dense_rank"
-            | "percent_rank"
-            | "cume_dist"
-            | "ntile"
-            | "count"
-            | "sum"
-            | "avg"
-            | "min"
-            | "max"
-            | "bool_and"
-            | "bool_or"
-            | "every"
-            | "array_agg"
-            | "lag"
-            | "lead"
-            | "first_value"
-            | "last_value"
-            | "nth_value"
-    ) {
+    let aggregate = is_window_aggregate(name);
+    if !aggregate
+        && !matches!(
+            name,
+            "row_number"
+                | "rank"
+                | "dense_rank"
+                | "percent_rank"
+                | "cume_dist"
+                | "ntile"
+                | "lag"
+                | "lead"
+                | "first_value"
+                | "last_value"
+                | "nth_value"
+        )
+    {
         return Err(SqlError::Unsupported(format!(
             "window function {} is not supported",
             name.to_ascii_uppercase()
@@ -1108,24 +1125,29 @@ pub(crate) fn validate_window_function(function: &Function, select: &Select) -> 
             "WITHIN GROUP is not supported for window functions".to_string(),
         ));
     }
-    if function.filter.is_some()
-        && !matches!(
-            name,
-            "count"
-                | "sum"
-                | "avg"
-                | "min"
-                | "max"
-                | "bool_and"
-                | "bool_or"
-                | "every"
-                | "array_agg"
-        )
-    {
+    if function.filter.is_some() && !aggregate {
         return Err(SqlError::InvalidSql(format!(
             "FILTER is not valid for {}",
             name.to_ascii_uppercase()
         )));
+    }
+    if is_statistical_window_aggregate(name) {
+        if function_args_are_distinct(function) {
+            return Err(SqlError::Unsupported(
+                "DISTINCT is not implemented for window functions".into(),
+            ));
+        }
+        if let FunctionArguments::List(args) = &function.args {
+            if args
+                .clauses
+                .iter()
+                .any(|clause| matches!(clause, sqlparser::ast::FunctionArgumentClause::OrderBy(_)))
+            {
+                return Err(SqlError::Unsupported(
+                    "aggregate ORDER BY is not implemented for window functions".into(),
+                ));
+            }
+        }
     }
     let arg_count = function_args(function).len();
     let valid_arguments = match name {
@@ -1134,10 +1156,7 @@ pub(crate) fn validate_window_function(function: &Function, select: &Select) -> 
         "nth_value" => arg_count == 2,
         "lag" | "lead" => (1..=3).contains(&arg_count),
         "count" => is_count_star(function) || arg_count == 1,
-        "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every" | "array_agg" => {
-            arg_count == 1
-        }
-        _ => false,
+        _ => aggregate && arg_count == 1,
     };
     if !valid_arguments {
         return Err(SqlError::InvalidSql(format!(
@@ -1350,6 +1369,88 @@ pub(crate) fn window_keys_are_peers(left: &[SqlValue], right: &[SqlValue]) -> bo
             .iter()
             .zip(right)
             .all(|(left, right)| values_not_distinct(left, right))
+}
+
+pub(crate) fn validate_postgres_ntile(
+    db: &BicDb,
+    name: &str,
+    function: &Function,
+    args: &[Expr],
+    types: &[Option<String>],
+) -> Result<()> {
+    if let ([arg], [arg_type]) = (args, types) {
+        if crate::planner::is_unknown_literal(arg) {
+            // Unknown literals are coerced during binding, even with an empty
+            // partition. The bucket positivity check belongs to evaluation.
+            if let SqlValue::String(value) = eval_constant_expr(arg)? {
+                pg_integer_input(&value, "int4")?;
+            }
+        } else if let Some(kind) = arg_type.as_deref() {
+            if !ntile_accepts_argument(db, kind)? {
+                return Err(postgres_ntile_undefined(name, types));
+            }
+        }
+        if function.over.is_none() {
+            return Err(SqlError::data_exception_public(
+                "42809",
+                format!("window function {name} requires an OVER clause"),
+                None,
+            ));
+        }
+        return Ok(());
+    }
+    Err(postgres_ntile_undefined(name, types))
+}
+
+fn ntile_accepts_argument(db: &BicDb, kind: &str) -> Result<bool> {
+    if let Some(canonical) = canonical_scalar_pg_type_name(kind) {
+        return Ok(matches!(canonical, "int2" | "int4"));
+    }
+    if kind == "unknown" {
+        return Ok(true);
+    }
+    let mut user_type = load_user_type_column_by_name(db, kind)?;
+    while let Some(UserTypeColumnSchema {
+        array: false,
+        kind:
+            UserTypeKind::Domain {
+                base_type,
+                base_user_type,
+                ..
+            },
+        ..
+    }) = user_type
+    {
+        user_type = match base_user_type {
+            Some(nested) => Some(*nested),
+            None => {
+                return Ok(matches!(
+                    canonical_scalar_pg_type_name(&base_type),
+                    Some("int2" | "int4")
+                ))
+            }
+        };
+    }
+    Ok(false)
+}
+
+pub(crate) fn postgres_ntile_undefined(name: &str, types: &[Option<String>]) -> SqlError {
+    let types = types
+        .iter()
+        .map(|kind| {
+            let kind = kind.as_deref().unwrap_or("unknown");
+            pg_type_oid_by_name(kind)
+                .and_then(|oid| pg_format_type(oid, -1))
+                .unwrap_or_else(|| kind.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    SqlError::coded(
+        "42883",
+        format!("function {name}({types}) does not exist"),
+        None,
+        Some("No function matches the given name and argument types. You might need to add explicit type casts.".into()),
+    )
 }
 
 pub(crate) fn window_ntile(position: usize, row_count: usize, buckets: usize) -> usize {
@@ -2850,6 +2951,11 @@ pub(crate) fn row_bound_json_agg_value(
     binary: bool,
     strict: bool,
 ) -> Result<SqlValue> {
+    let record_arrays = if bound.is_none() {
+        jsonb_agg_derived_record_arrays(expr, context, binary)
+    } else {
+        Vec::new()
+    };
     let order_bounds = order_by
         .iter()
         .map(|order| scope.bind(&order.expr))
@@ -2875,7 +2981,7 @@ pub(crate) fn row_bound_json_agg_value(
             .collect::<Result<Vec<_>>>()?;
         entries.push((value, keys));
     }
-    finish_json_agg(entries, distinct, order_by, binary, strict)
+    finish_typed_json_agg(entries, distinct, order_by, binary, strict, &record_arrays)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3172,6 +3278,7 @@ pub(crate) fn row_json_agg_value(
     strict: bool,
 ) -> Result<SqlValue> {
     let (_, context) = engine.bound_row_context(columns);
+    let record_arrays = jsonb_agg_derived_record_arrays(expr, &context, binary);
     let mut entries = Vec::with_capacity(rows.len());
     for (idx, row) in rows.iter().enumerate() {
         if idx % 1024 == 0 {
@@ -3192,7 +3299,7 @@ pub(crate) fn row_json_agg_value(
             .collect::<Result<Vec<_>>>()?;
         entries.push((value, keys));
     }
-    finish_json_agg(entries, distinct, order_by, binary, strict)
+    finish_typed_json_agg(entries, distinct, order_by, binary, strict, &record_arrays)
 }
 
 pub(crate) fn row_xml_agg_value(
@@ -3494,12 +3601,45 @@ pub(crate) fn finish_string_agg(
     }
 }
 
+fn jsonb_agg_derived_record_arrays(
+    expr: &Expr,
+    context: &BoundRowContext,
+    binary: bool,
+) -> Vec<String> {
+    // The bare identifier must denote the whole derived relation. An actual
+    // column named like the relation takes precedence in the evaluator.
+    let Expr::Identifier(alias) = unwrap_nested_expr(expr) else {
+        return Vec::new();
+    };
+    if !binary
+        || alias.value.contains('.')
+        || context
+            .row_lookup
+            .slot_for_key(&ident_value(alias))
+            .is_some()
+    {
+        return Vec::new();
+    }
+    crate::slot_types::derived_record_array_fields(&alias.value).unwrap_or_default()
+}
+
 pub(crate) fn finish_json_agg(
+    entries: Vec<(SqlValue, Vec<SqlValue>)>,
+    distinct: bool,
+    order_by: &[sqlparser::ast::OrderByExpr],
+    binary: bool,
+    strict: bool,
+) -> Result<SqlValue> {
+    finish_typed_json_agg(entries, distinct, order_by, binary, strict, &[])
+}
+
+fn finish_typed_json_agg(
     mut entries: Vec<(SqlValue, Vec<SqlValue>)>,
     distinct: bool,
     order_by: &[sqlparser::ast::OrderByExpr],
     binary: bool,
     strict: bool,
+    record_arrays: &[String],
 ) -> Result<SqlValue> {
     if entries.is_empty() {
         return Ok(SqlValue::Null);
@@ -3521,7 +3661,13 @@ pub(crate) fn finish_json_agg(
     }
     if binary {
         Ok(SqlValue::Json(
-            JsonValue::Array(values.into_iter().map(sql_value_to_json).collect()).into(),
+            JsonValue::Array(
+                values
+                    .into_iter()
+                    .map(|value| jsonb_aggregate_input_value(value, record_arrays))
+                    .collect(),
+            )
+            .into(),
         ))
     } else {
         let raw = format!(
@@ -3536,6 +3682,71 @@ pub(crate) fn finish_json_agg(
             PgJsonText::parse(raw).expect("serialized JSON aggregate is valid"),
         ))
     }
+}
+
+fn jsonb_aggregate_input_value(value: SqlValue, record_arrays: &[String]) -> JsonValue {
+    if record_arrays.is_empty() {
+        return sql_value_to_json(value);
+    }
+    let SqlValue::Composite(row) = value else {
+        return sql_value_to_json(value);
+    };
+    JsonValue::Object(
+        row.fields
+            .into_iter()
+            .map(|field| {
+                let decoded = match &field.value {
+                    SqlValue::Json(array) if record_arrays.contains(&field.name) => {
+                        anonymous_record_array_json(array)
+                    }
+                    _ => None,
+                };
+                (
+                    field.name,
+                    decoded.unwrap_or_else(|| sql_value_to_json(field.value)),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn anonymous_record_array_json(array: &JsonValue) -> Option<JsonValue> {
+    array
+        .as_array()?
+        .iter()
+        .map(|element| match element {
+            JsonValue::Array(_) => anonymous_record_array_json(element),
+            value => anonymous_record_json(value),
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(JsonValue::Array)
+}
+
+fn anonymous_record_json(value: &JsonValue) -> Option<JsonValue> {
+    if value.is_null() {
+        return Some(JsonValue::Null);
+    }
+    let carrier = value.as_object()?;
+    if carrier.len() != 1 {
+        return None;
+    }
+    let record = carrier.get("$bicdb_composite")?.as_object()?;
+    if !record.get("type_oid")?.is_null() || record.get("type_name")?.as_str()? != "record" {
+        return None;
+    }
+    let mut fields = serde_json::Map::new();
+    for field in record.get("fields")?.as_array()? {
+        let name = field.get("name")?.as_str()?;
+        let input = field.get("value")?;
+        let field = match field.get("pg_type")?.as_str()? {
+            "record" => anonymous_record_json(input)?,
+            "record[]" if !input.is_null() => anonymous_record_array_json(input)?,
+            // A JSON field may itself contain an object shaped like a carrier.
+            _ => input.clone(),
+        };
+        fields.insert(name.to_string(), field);
+    }
+    Some(JsonValue::Object(fields))
 }
 
 fn json_aggregate_input_text(value: &SqlValue) -> String {
@@ -3700,6 +3911,9 @@ pub(crate) fn sql_value_distinct_key(value: &SqlValue) -> SqlValueDistinctKey {
         SqlValue::JsonText(value) => SqlValueDistinctKey::Json(value.raw().to_string()),
         SqlValue::Json(value) => SqlValueDistinctKey::Json(canonical_json_value_key(value)),
         SqlValue::Geometry(value) => SqlValueDistinctKey::Geometry(value.to_wkt()),
+        SqlValue::PgGeometric(value) => {
+            SqlValueDistinctKey::String(value.to_postgres_roundtrip_text())
+        }
         SqlValue::Composite(value) => SqlValueDistinctKey::Composite(
             value
                 .fields
@@ -3929,6 +4143,7 @@ pub(crate) fn is_virtual_table(table: &str) -> bool {
             | "pg_catalog.pg_timezone_names"
             | "pg_catalog.pg_settings"
             | "pg_catalog.pg_stat_database"
+            | "pg_catalog.pg_stat_activity"
             | "pg_catalog.pg_stat_all_tables"
             | "pg_catalog.pg_stat_user_tables"
             | "pg_catalog.pg_stats"
@@ -4008,6 +4223,7 @@ pub(crate) fn is_virtual_table(table: &str) -> bool {
             | "pg_timezone_names"
             | "pg_settings"
             | "pg_stat_database"
+            | "pg_stat_activity"
             | "pg_stat_all_tables"
             | "pg_stat_user_tables"
             | "pg_stats"
@@ -4029,7 +4245,19 @@ pub(crate) fn is_virtual_table(table: &str) -> bool {
     )
 }
 
-pub(crate) fn virtual_rows(db: &BicDb, table: &str) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+pub(crate) fn is_bound_virtual_table(db: &BicDb, table: &str) -> bool {
+    is_virtual_table(table)
+        && (!matches!(
+            table,
+            crate::stat_activity::NAME | crate::stat_activity::QUALIFIED_NAME
+        ) || resolve_relation_name_memoized(db, table).is_none())
+}
+
+pub(crate) fn virtual_rows(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+    table: &str,
+) -> Result<Vec<BTreeMap<String, SqlValue>>> {
     if oracle::invalid_routines::is_relation(table) {
         return Err(SqlError::BicDb(BicDbError::Authorization(
             "routine dictionary requires a session identity".into(),
@@ -4046,7 +4274,7 @@ pub(crate) fn virtual_rows(db: &BicDb, table: &str) -> Result<Vec<BTreeMap<Strin
     if crate::foreign_data::is_catalog_relation(table) {
         // Without a session identity: as a role that holds nothing. Session
         // reads pass the reader (`session_virtual_rows_with_selection`).
-        let mut rows = crate::foreign_data::catalog_rows(db, table, None)?;
+        let mut rows = crate::foreign_data::catalog_rows(db, transaction, table, None)?;
         if let Some(tableoid) = virtual_catalog_table_oid(table) {
             for row in &mut rows {
                 row.entry("tableoid".to_string())
@@ -4121,11 +4349,11 @@ pub(crate) fn virtual_rows(db: &BicDb, table: &str) -> Result<Vec<BTreeMap<Strin
             }
             Ok(rows)
         }
-        "pg_extension" => pg_extension_rows(db),
-        "pg_available_extensions" => pg_available_extension_rows(db),
-        "pg_class" => pg_class_rows(db),
-        "pg_attribute" => pg_attribute_rows(db),
-        "pg_type" => pg_type_rows_for_db(db),
+        "pg_extension" => pg_extension_rows(db, transaction),
+        "pg_available_extensions" => pg_available_extension_rows(db, transaction),
+        "pg_class" => pg_class_rows_in_tx(db, transaction, None, None, None),
+        "pg_attribute" => pg_attribute_rows(db, transaction),
+        "pg_type" => pg_type_rows_for_db_in_tx(db, transaction),
         "pg_proc" => pg_proc_rows(db),
         "pg_language" => pg_language_rows(db),
         "pg_trigger" => pg_trigger_rows(db),
@@ -4168,7 +4396,9 @@ pub(crate) fn virtual_rows(db: &BicDb, table: &str) -> Result<Vec<BTreeMap<Strin
                     }
                 }
             }
-            for (objoid, classoid, description) in crate::foreign_data::description_rows(db)? {
+            for (objoid, classoid, description) in
+                crate::foreign_data::description_rows(db, transaction)?
+            {
                 rows.push(description_row(objoid, classoid, 0, description));
             }
             Ok(rows)
@@ -4179,8 +4409,12 @@ pub(crate) fn virtual_rows(db: &BicDb, table: &str) -> Result<Vec<BTreeMap<Strin
         "pg_conversion" => Ok(Vec::new()),
         "pg_cast" => pg_cast_rows(db),
         "pg_init_privs" | "pg_transform" => Ok(Vec::new()),
-        "pg_depend" => pg_depend_rows(db),
-        "pg_db_role_setting" => Ok(Vec::new()),
+        "pg_depend" => {
+            let mut rows = pg_depend_rows(db)?;
+            append_postgres_fdw_dependencies(db, transaction, &mut rows)?;
+            Ok(rows)
+        }
+        "pg_db_role_setting" => pg_db_role_setting_rows(db, transaction),
         "pg_inherits" => pg_inherits_rows(db),
         "pg_largeobject_metadata" => {
             crate::pg_large_objects::functions::pg_largeobject_metadata_rows(db)
@@ -4205,8 +4439,8 @@ pub(crate) fn virtual_rows(db: &BicDb, table: &str) -> Result<Vec<BTreeMap<Strin
         "pg_default_acl" => pg_default_acl_rows(db),
         "pg_tablespace" => Ok(pg_tablespace_rows()),
         "pg_auth_members" => pg_auth_members_rows(db),
-        "pg_roles" => pg_roles_rows(db),
-        "pg_user" => pg_user_rows(db),
+        "pg_roles" => pg_roles_rows(db, transaction),
+        "pg_user" => pg_user_rows(db, transaction),
         "pg_policy" => pg_policy_rows(db),
         "pg_policies" => pg_policies_rows(db),
         "pg_subscription" | "pg_subscription_rel" => Ok(Vec::new()),
@@ -4218,6 +4452,7 @@ pub(crate) fn virtual_rows(db: &BicDb, table: &str) -> Result<Vec<BTreeMap<Strin
         "pg_statistic_ext" => crate::stats_ext::pg_statistic_ext_rows(db),
         "pg_settings" => Ok(pg_settings_rows()),
         "pg_stat_database" => pg_stat_database_rows(db),
+        "pg_stat_activity" => Ok(Vec::new()),
         "pg_stat_all_tables" | "pg_stat_user_tables" => pg_stat_table_rows(db, None),
         "pg_control_system" => Ok(vec![virtual_row([
             ("pg_control_version", SqlValue::Int(1_300)),
@@ -5328,6 +5563,12 @@ pub(crate) fn virtual_table_columns(table: &str) -> Option<Vec<String>> {
             .map(str::to_string)
             .collect(),
         ),
+        "pg_stat_activity" => Some(
+            crate::stat_activity::COLUMNS
+                .iter()
+                .map(|(name, _)| name.to_string())
+                .collect(),
+        ),
         "pg_stat_database" => Some(
             [
                 "datid",
@@ -5747,6 +5988,11 @@ pub(crate) fn virtual_table_column_types(table: &str) -> Option<Vec<(String, Opt
             ("proconfig", "text[]"),
             ("proacl", "aclitem[]"),
         ],
+        "pg_db_role_setting" => &[
+            ("setdatabase", "oid"),
+            ("setrole", "oid"),
+            ("setconfig", "text[]"),
+        ],
         "pg_database" => &[
             ("oid", "oid"),
             ("datname", "name"),
@@ -5813,39 +6059,7 @@ pub(crate) fn virtual_table_column_types(table: &str) -> Option<Vec<(String, Opt
         "pg_largeobject_metadata" => {
             &[("oid", "oid"), ("lomowner", "oid"), ("lomacl", "aclitem[]")]
         }
-        "pg_type" => &[
-            ("oid", "oid"),
-            ("typname", "name"),
-            ("typnamespace", "oid"),
-            ("typowner", "oid"),
-            ("typlen", "int2"),
-            ("typbyval", "bool"),
-            ("typtype", "char"),
-            ("typcategory", "char"),
-            ("typispreferred", "bool"),
-            ("typisdefined", "bool"),
-            ("typdelim", "char"),
-            ("typrelid", "oid"),
-            ("typelem", "oid"),
-            ("typarray", "oid"),
-            ("typinput", "regproc"),
-            ("typoutput", "regproc"),
-            ("typreceive", "regproc"),
-            ("typsend", "regproc"),
-            ("typmodin", "regproc"),
-            ("typmodout", "regproc"),
-            ("typanalyze", "regproc"),
-            ("typalign", "char"),
-            ("typstorage", "char"),
-            ("typnotnull", "bool"),
-            ("typbasetype", "oid"),
-            ("typtypmod", "int4"),
-            ("typndims", "int4"),
-            ("typcollation", "oid"),
-            ("typdefaultbin", "text"),
-            ("typdefault", "text"),
-            ("typacl", "aclitem[]"),
-        ],
+        "pg_type" => PG_TYPE_CATALOG_COLUMNS,
         "pg_cast" => &[
             ("oid", "oid"),
             ("castsource", "oid"),
@@ -6079,6 +6293,7 @@ pub(crate) fn virtual_table_column_types(table: &str) -> Option<Vec<(String, Opt
             ("owner", "name"),
             ("database", "name"),
         ],
+        "pg_stat_activity" => crate::stat_activity::COLUMNS,
         "pg_locks" => &[
             ("locktype", "text"),
             ("database", "oid"),
@@ -6163,6 +6378,7 @@ pub(crate) fn virtual_table_column_types(table: &str) -> Option<Vec<(String, Opt
 
 pub(crate) fn virtual_rows_with_selection(
     db: &BicDb,
+    transaction: Option<&Transaction>,
     table: &str,
     alias: &str,
     selection: Option<&Expr>,
@@ -6207,7 +6423,13 @@ pub(crate) fn virtual_rows_with_selection(
             merge_oid_filter(&mut oids, relid_join_oids);
         }
         if relnames.is_some() || relkinds.is_some() || oids.is_some() {
-            return pg_class_rows_filtered(db, relnames.as_ref(), relkinds.as_ref(), oids.as_ref());
+            return pg_class_rows_in_tx(
+                db,
+                transaction,
+                relnames.as_ref(),
+                relkinds.as_ref(),
+                oids.as_ref(),
+            );
         }
     }
     if stripped == "pg_attribute" {
@@ -6218,7 +6440,7 @@ pub(crate) fn virtual_rows_with_selection(
             stripped,
             &["attrelid"],
         )? {
-            return pg_attribute_rows_for_attrelids(db, &attrelids);
+            return pg_attribute_rows_for_attrelids(db, transaction, &attrelids);
         }
     }
     if stripped == "pg_attrdef" {
@@ -6319,7 +6541,7 @@ pub(crate) fn virtual_rows_with_selection(
             return pg_stat_table_rows(db, Some(&relids));
         }
     }
-    virtual_rows(db, table)
+    virtual_rows(db, transaction, table)
 }
 
 pub(crate) fn relation_oid_filters_from_selection_and_pg_class_join(

@@ -656,6 +656,7 @@ pub(crate) enum BoundExpr {
         left: Box<BoundExpr>,
         op: BinaryOperator,
         right: Box<BoundExpr>,
+        numeric: bool,
     },
     TemporalBinary {
         left: Box<BoundExpr>,
@@ -2152,6 +2153,24 @@ impl BoundExprScope {
                     {
                         return None;
                     }
+                    let numeric_operand = |expr: &Expr, pg_type: Option<&str>| {
+                        matches!(pg_type, Some("numeric" | "int2" | "int4" | "int8"))
+                            || (pg_type.is_none_or(|pg_type| pg_type == "unknown")
+                                && is_unknown_literal(expr))
+                    };
+                    let numeric = !oracle::simple_case::enabled()
+                        && matches!(
+                            op,
+                            BinaryOperator::Plus
+                                | BinaryOperator::Minus
+                                | BinaryOperator::Multiply
+                                | BinaryOperator::Divide
+                                | BinaryOperator::Modulo
+                        )
+                        && (left_type.as_deref() == Some("numeric")
+                            || right_type.as_deref() == Some("numeric"))
+                        && numeric_operand(left, left_type.as_deref())
+                        && numeric_operand(right, right_type.as_deref());
                     let left = Box::new(self.bind_in(left, ctx)?);
                     let right = Box::new(self.bind_in(right, ctx)?);
                     if temporal_binary_result_type(left_type.as_deref(), op, right_type.as_deref())
@@ -2169,6 +2188,7 @@ impl BoundExprScope {
                             left,
                             op: op.clone(),
                             right,
+                            numeric,
                         })
                     }
                 }
@@ -2563,11 +2583,11 @@ impl<'a> BoundValue<'a> {
         matches!(self, Self::Scalar(value) if matches!(value.as_ref(), SqlValue::Int(_)))
     }
 
-    fn binary(self, op: &BinaryOperator, right: Self) -> Result<Self> {
+    fn binary(self, op: &BinaryOperator, right: Self, numeric: bool) -> Result<Self> {
         if matches!(
             op,
             BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply
-        ) && !(self.is_integer() && right.is_integer())
+        ) && (numeric || !(self.is_integer() && right.is_integer()))
         {
             if let Some(result) = self
                 .decimal()
@@ -2577,8 +2597,18 @@ impl<'a> BoundValue<'a> {
                 return Ok(Self::Decimal(result));
             }
         }
-        eval_binary_borrowed(self.into_cow(), op, right.into_cow())
-            .map(|value| Self::Scalar(std::borrow::Cow::Owned(value)))
+        let left = self.into_cow();
+        let right = right.into_cow();
+        let value = if numeric {
+            if matches!(left.as_ref(), SqlValue::Null) || matches!(right.as_ref(), SqlValue::Null) {
+                SqlValue::Null
+            } else {
+                eval_pg_numeric_arithmetic(left.into_owned(), op, right.into_owned())?
+            }
+        } else {
+            eval_binary_borrowed(left, op, right)?
+        };
+        Ok(Self::Scalar(std::borrow::Cow::Owned(value)))
     }
 }
 
@@ -2626,8 +2656,16 @@ impl BoundExpr {
                         )
                     })
             }
-            Self::Binary { left, op, right } => {
-                return left.eval_value(frame)?.binary(op, right.eval_value(frame)?);
+            Self::Binary {
+                left,
+                op,
+                right,
+                numeric,
+            } => {
+                let numeric = *numeric && !oracle::simple_case::enabled();
+                return left
+                    .eval_value(frame)?
+                    .binary(op, right.eval_value(frame)?, numeric);
             }
             Self::TemporalBinary {
                 left,
@@ -5144,13 +5182,15 @@ pub(crate) fn pg_class_index_row(
     schema_name: &str,
     relnatts: i64,
     relam: i64,
+    partitioned: bool,
+    attached: bool,
 ) -> BTreeMap<String, SqlValue> {
     pg_class_row(
         oid,
         name,
         namespace_oid(schema_name),
         None,
-        "i",
+        if partitioned { "I" } else { "i" },
         relnatts,
         false,
         false,
@@ -5158,7 +5198,7 @@ pub(crate) fn pg_class_index_row(
         0,
         false,
         false,
-        false,
+        attached,
         SqlValue::Null,
         SqlValue::Null,
         relam,
@@ -5426,6 +5466,7 @@ mod bound_builtin_tests {
             left: Box::new(BoundExpr::Var(VarId(0))),
             op: BinaryOperator::Plus,
             right: Box::new(BoundExpr::Literal(SqlValue::String("2.25".into()))),
+            numeric: false,
         };
         assert_eq!(sum.eval(&frame).unwrap(), SqlValue::String("14.75".into()));
         assert_eq!(vars[0], SqlValue::String("12.50".into()));

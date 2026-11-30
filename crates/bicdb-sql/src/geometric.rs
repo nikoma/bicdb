@@ -9,6 +9,26 @@ pub(crate) fn is_geometric_type(pg_type: Option<&str>) -> bool {
     )
 }
 
+/// A bare stored column supplies the same canonical value to its index
+/// projection and query predicate. An expression can still depend on the
+/// reader's display settings through an explicit text conversion.
+pub(crate) fn stored_geometric_index_column_type<'a>(
+    mut source: &Expr,
+    schema: &'a TableSchema,
+) -> Option<&'a str> {
+    while let Expr::Nested(inner) = source {
+        source = inner;
+    }
+    let Expr::Identifier(column) = source else {
+        return None;
+    };
+    let column = schema.column(&column.value)?;
+    (!column.hidden
+        && !schema.virtual_generated_columns.contains(&column.name)
+        && is_geometric_type(Some(&column.pg_type)))
+    .then_some(column.pg_type.as_str())
+}
+
 pub(crate) fn geometric_index_default_opclass(
     access_method: &str,
     pg_type: &str,
@@ -190,10 +210,37 @@ pub(crate) fn geometric_index_projection(
     })))
 }
 
+fn geometric_send_argument_type(name: &str) -> Option<&'static str> {
+    match name {
+        "point_send" => Some("point"),
+        "line_send" => Some("line"),
+        "lseg_send" => Some("lseg"),
+        "box_send" => Some("box"),
+        "path_send" => Some("path"),
+        "poly_send" => Some("polygon"),
+        "circle_send" => Some("circle"),
+        _ => None,
+    }
+}
+
 pub(crate) fn geometric_function_pg_type(
     name: &str,
     arg_types: &[Option<String>],
 ) -> Option<String> {
+    if let Some(expected) =
+        geometric_send_argument_type(name.strip_prefix("pg_catalog.").unwrap_or(name))
+    {
+        return match arg_types {
+            [actual]
+                if actual
+                    .as_deref()
+                    .is_none_or(|actual| actual == expected || actual == "unknown") =>
+            {
+                Some("bytea".into())
+            }
+            _ => None,
+        };
+    }
     let name = unqualified_name(name);
     let types = arg_types
         .iter()
@@ -500,12 +547,19 @@ pub(crate) fn eval_geometric_function_value(
     args: &[SqlValue],
     arg_types: &[Option<String>],
 ) -> Result<Option<SqlValue>> {
-    let name = unqualified_name(name);
     if geometric_function_pg_type(name, arg_types).is_none() {
         return Ok(None);
     }
+    let name = unqualified_name(name);
     if args.iter().any(|value| matches!(value, SqlValue::Null)) {
         return Ok(Some(SqlValue::Null));
+    }
+    if let Some(argument_type) = geometric_send_argument_type(name) {
+        require_geometric_args(name, args, 1)?;
+        let geometry = geometric_argument(&args[0], argument_type)?;
+        return Ok(Some(SqlValue::String(format_bytea_hex(
+            &geometry.to_postgres_binary(),
+        ))));
     }
     let result = match name {
         "area" => {
@@ -773,6 +827,16 @@ fn geometric_intersection_pair(left: &str, right: &str) -> bool {
 }
 
 fn geometric_argument(value: &SqlValue, pg_type: &str) -> Result<PgGeometric> {
+    if let SqlValue::PgGeometric(value) = value {
+        if value.pg_type() == pg_type {
+            return Ok((**value).clone());
+        }
+        return Err(SqlError::invalid_text_representation(
+            pg_type,
+            format!("expected {pg_type}, found {}", value.pg_type()),
+        ));
+    }
+
     match parse_pg_canonical_special(pg_type, &value.to_cell()) {
         Ok(Some(PgCanonicalValue::Geometric(value))) => Ok(value),
         _ => Err(SqlError::invalid_text_representation(
@@ -835,8 +899,8 @@ fn typed_parallel_arguments(
     ))
 }
 
-fn geometric_sql_value(value: PgGeometric) -> SqlValue {
-    SqlValue::String(value.to_postgres_text())
+pub(crate) fn geometric_sql_value(value: PgGeometric) -> SqlValue {
+    SqlValue::PgGeometric(value.into())
 }
 
 fn point_sql_value(value: PgPoint) -> SqlValue {

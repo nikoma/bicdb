@@ -159,6 +159,24 @@ fn copy_from_header_match_checks_the_column_names() {
 }
 
 #[test]
+fn binary_copy_select_matches_postgresql_18_wire_bytes() {
+    let (mut client, server, _dir) = serve();
+    send_query(
+        &mut client,
+        "COPY (SELECT 1 AS a) TO STDOUT WITH (FORMAT binary)",
+    );
+    let messages = read_until_ready(&mut client);
+    assert!(error_text(&messages).is_none(), "{messages:?}");
+    let (_, response) = messages.iter().find(|(tag, _)| *tag == b'H').unwrap();
+    assert_eq!(response[0], 1, "overall binary format");
+
+    let expected = b"PGCOPY\n\xff\r\n\0\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x01\x00\x00\x00\x04\x00\x00\x00\x01\xff\xff";
+    assert_eq!(copy_data(&messages), expected);
+    finish(client, server);
+}
+
+#[test]
 fn binary_copy_round_trips() {
     let (mut client, server, _dir) = serve();
     send_query(

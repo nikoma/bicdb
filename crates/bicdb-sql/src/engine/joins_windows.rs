@@ -1114,6 +1114,13 @@ impl<'db> SqlEngine<'db> {
                 .iter()
                 .position(|call| call.projection_index == projection_index)
             {
+                calls[call_index].require_argument_type(|expr| {
+                    row_columns_expr_pg_type(
+                        self.db_ref(),
+                        expr,
+                        row_columns.iter().map(String::as_str),
+                    )
+                })?;
                 let (expr, alias) = match item {
                     SelectItem::UnnamedExpr(expr) => (expr, None),
                     SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
@@ -1997,6 +2004,9 @@ impl<'db> SqlEngine<'db> {
                 return Ok(value);
             }
         }
+        if let Some(value) = eval_integer_float8_call(function, &name, &args, &arg_types)? {
+            return Ok(value);
+        }
         if let Some(value) = eval_network_function_value(&name, &args, &arg_types)?
             .or(eval_user_range_function_value_for(
                 self.db_ref(),
@@ -2016,7 +2026,7 @@ impl<'db> SqlEngine<'db> {
             return Ok(value);
         }
         if let Some(value) =
-            eval_privilege_function_value(self.db_ref(), &name, &args, &self.session_gucs)?
+            eval_privilege_function_value(self.db_ref(), self.tx, &name, &args, &self.session_gucs)?
         {
             return Ok(value);
         }
@@ -2042,7 +2052,7 @@ impl<'db> SqlEngine<'db> {
         )? {
             return Ok(value);
         }
-        if let Some(value) = eval_json_function_call_value(function, &args)? {
+        if let Some(value) = eval_json_function_call_value(function, &args, &arg_types)? {
             return Ok(value);
         }
         if let Some(value) = crate::eval_xml_function_value(&name, &args, Some(&arg_types))? {
@@ -2860,6 +2870,18 @@ impl<'db> SqlEngine<'db> {
                 .unwrap_or(Ordering::Equal)
         });
 
+        let name = object_name(&function.name)?.to_ascii_lowercase();
+        let postgres_ntile = matches!(name.as_str(), "ntile" | "pg_catalog.ntile")
+            && !oracle::is_oracle_database(self.db_ref())?;
+        let bucket_arg = if postgres_ntile {
+            let args = function_args(function);
+            let [arg] = args.as_slice() else {
+                return Err(postgres_ntile_undefined(&name, &vec![None; args.len()]));
+            };
+            Some(arg.clone())
+        } else {
+            None
+        };
         let mut result = vec![SqlValue::Null; rows.len()];
         let mut start = 0;
         while start < indices.len() {
@@ -2872,19 +2894,82 @@ impl<'db> SqlEngine<'db> {
             {
                 end += 1;
             }
-            self.evaluate_row_window_partition(
-                function,
-                &spec,
-                rows,
-                columns,
-                &context,
-                &indices[start..end],
-                &order_keys,
-                &mut result,
-            )?;
+            let partition = &indices[start..end];
+            if let Some(arg) = &bucket_arg {
+                self.evaluate_postgres_ntile_partition(
+                    &name,
+                    arg,
+                    rows,
+                    &context,
+                    partition,
+                    &mut result,
+                )?;
+            } else {
+                self.evaluate_row_window_partition(
+                    function,
+                    &spec,
+                    rows,
+                    columns,
+                    &context,
+                    partition,
+                    &order_keys,
+                    &mut result,
+                )?;
+            }
             start = end;
         }
         Ok((result, indices))
+    }
+
+    fn evaluate_postgres_ntile_partition(
+        &self,
+        name: &str,
+        arg: &Expr,
+        rows: &[SlotRow],
+        context: &BoundRowContext,
+        partition: &[usize],
+        result: &mut [SqlValue],
+    ) -> Result<()> {
+        let mut buckets = None;
+        for (position, &index) in partition.iter().enumerate() {
+            if position % 1024 == 0 {
+                self.check_cancellation()?;
+            }
+            let (start, count) = match buckets {
+                Some(initialized) => initialized,
+                None => {
+                    let count = match self.eval_slot_row_value(&rows[index], context, arg)? {
+                        SqlValue::Null => continue,
+                        SqlValue::Int(value) => i32::try_from(value).map_err(|_| {
+                            SqlError::numeric_value_out_of_range("integer out of range")
+                        })?,
+                        SqlValue::String(value) if crate::planner::is_unknown_literal(arg) => {
+                            pg_integer_input(&value, "int4")? as i32
+                        }
+                        _ => {
+                            let kind =
+                                self.infer_slot_row_expr_type(context.row_lookup.columns(), arg);
+                            return Err(postgres_ntile_undefined(name, &[kind]));
+                        }
+                    };
+                    if count <= 0 {
+                        return Err(SqlError::data_exception_public(
+                            "22014",
+                            "argument of ntile must be greater than zero",
+                            None,
+                        ));
+                    }
+                    // PostgreSQL starts at bucket 1 on the first non-NULL
+                    // row. Bucket sizes still use the entire partition.
+                    let initialized = (position, count as usize);
+                    buckets = Some(initialized);
+                    initialized
+                }
+            };
+            result[index] =
+                SqlValue::Int(window_ntile(position - start, partition.len(), count) as i64);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2902,20 +2987,9 @@ impl<'db> SqlEngine<'db> {
         let raw_name = object_name(&function.name)?.to_ascii_lowercase();
         let name = raw_name.strip_prefix("pg_catalog.").unwrap_or(&raw_name);
         let args = function_args(function);
-        let aggregate = matches!(
-            name,
-            "count"
-                | "sum"
-                | "avg"
-                | "min"
-                | "max"
-                | "bool_and"
-                | "bool_or"
-                | "every"
-                | "array_agg"
-        )
-        .then(|| RowAggregate::from_function(function))
-        .transpose()?;
+        let aggregate = is_window_aggregate(name)
+            .then(|| RowAggregate::from_function(function))
+            .transpose()?;
         let ignore_nulls = matches!(function.null_treatment, Some(NullTreatment::IgnoreNulls));
         let mut rank = 1usize;
         let mut dense_rank = 1usize;
@@ -3100,8 +3174,7 @@ impl<'db> SqlEngine<'db> {
                         SqlValue::Null
                     }
                 }
-                "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every"
-                | "array_agg" => {
+                _ if aggregate.is_some() => {
                     let frame = self
                         .window_frame_range(spec, rows, context, partition, order_keys, position)?;
                     if let Some((frame_start, frame_end)) = frame {
@@ -3119,9 +3192,12 @@ impl<'db> SqlEngine<'db> {
                             })
                             .map(|target| rows[partition[target]].clone())
                             .collect::<Vec<_>>();
-                        if let Some(filter) = &function.filter {
-                            frame_rows =
-                                self.filter_bound_row_predicate(frame_rows, columns, filter)?;
+                        // The statistics reducer evaluates its own FILTER.
+                        if !is_statistical_window_aggregate(name) {
+                            if let Some(filter) = &function.filter {
+                                frame_rows =
+                                    self.filter_bound_row_predicate(frame_rows, columns, filter)?;
+                            }
                         }
                         aggregate
                             .as_ref()

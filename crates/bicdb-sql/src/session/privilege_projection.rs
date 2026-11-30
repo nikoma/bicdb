@@ -56,17 +56,35 @@ impl<'db> SqlSession<'db> {
                 });
             }
         }
-        let grantor = current_user_from_gucs(&self.session_gucs);
-        for grantee in ddl.grantees {
-            for privilege in &ddl.privileges {
+        self.update_default_privileges(
+            &current_user_from_gucs(&self.session_gucs),
+            &ddl.schema_name,
+            ddl.object_type,
+            &ddl.grantees,
+            &ddl.privileges,
+            ddl.grant,
+        )
+    }
+
+    pub(super) fn update_default_privileges(
+        &mut self,
+        owner: &str,
+        schema: &str,
+        object_type: PrivilegeObjectType,
+        grantees: &[String],
+        privileges: &[String],
+        is_grant: bool,
+    ) -> Result<()> {
+        for grantee in grantees {
+            for privilege in privileges {
                 let grant = DefaultPrivilegeGrant {
-                    grantor: grantor.clone(),
-                    schema_name: ddl.schema_name.clone(),
-                    object_type: ddl.object_type,
+                    grantor: owner.to_string(),
+                    schema_name: schema.to_string(),
+                    object_type,
                     grantee: grantee.clone(),
                     privilege: privilege.clone(),
                 };
-                if ddl.grant {
+                if is_grant {
                     self.save_session_default_privilege(&grant)?;
                 } else {
                     self.delete_session_default_privilege(&grant)?;
@@ -479,7 +497,9 @@ impl<'db> SqlSession<'db> {
                 true,
             )?;
         }
-        let relation_exists = load_schema(self.db_ref(), &table)?.is_some()
+        let relation_exists = (!oracle::is_oracle_database(self.db_ref())?
+            && relation_namespace_occupied(self.db_ref(), &schema_name, &table)?)
+            || load_schema(self.db_ref(), &table)?.is_some()
             || load_sequence(self.db_ref(), &table)?.is_some()
             || load_view(self.db_ref(), &table)?.is_some()
             || load_user_type(self.db_ref(), &schema_name, &table)?.is_some()
@@ -538,7 +558,11 @@ impl<'db> SqlSession<'db> {
         let mut merged_names = BTreeSet::new();
         let mut primary_key_name = None;
         for (local_position, column) in create_table.columns.iter().enumerate() {
-            let mut column_schema = column_schema_from_def(self.db_ref(), column)?;
+            let mut column_schema = if postgres {
+                crate::citext::heap_column_from_def(self.db_ref(), column)?
+            } else {
+                column_schema_from_def(self.db_ref(), column)?
+            };
             if let Some(compression) = compression
                 .iter()
                 .find(|compression| compression.column == column_schema.name)
@@ -975,6 +999,10 @@ impl<'db> SqlSession<'db> {
         super::not_null_constraints::validate_declared_not_null_names(&schema)?;
         partition::validate_new_key(self.db_ref(), &schema)?;
         partition::validate_definition(&schema)?;
+        crate::citext::validate_heap_schema(self.db_ref(), &schema)?;
+        if crate::citext::has_heap_columns(&schema) {
+            self.db_mut()?.enable_sql_citext_heap_v1()?;
+        }
         self.create_session_collection(&table)?;
         let (row_type_oid, row_array_type_oid) =
             reserve_relation_type_oids(self.db_mut()?, &schema_name, &table)?;
@@ -2721,6 +2749,9 @@ impl<'db> SqlSession<'db> {
         previous: &UserTypeSchema,
         updated: &UserTypeSchema,
     ) -> Result<()> {
+        if crate::citext::is_member(&previous.kind) {
+            return Err(crate::citext::unsupported());
+        }
         save_user_type(self.db_mut()?, updated)?;
         if let Err(error) = delete_user_type(self.db_mut()?, &previous.schema_name, &previous.name)
         {
@@ -2792,6 +2823,15 @@ impl<'db> SqlSession<'db> {
     }
 
     pub(crate) fn save_session_user_type(&mut self, user_type: &UserTypeSchema) -> Result<()> {
+        crate::foreign_data::require_unclaimed_type_names(
+            self.db_ref(),
+            self.read_tx(),
+            &user_type.schema_name,
+            &user_type.name,
+        )?;
+        if crate::citext::is_member(&user_type.kind) {
+            return Err(crate::citext::unsupported());
+        }
         let previous = if self.tx.is_some() {
             load_user_type(self.db_ref(), &user_type.schema_name, &user_type.name)?
         } else {
@@ -2817,11 +2857,16 @@ impl<'db> SqlSession<'db> {
         schema_name: &str,
         name: &str,
     ) -> Result<bool> {
-        let previous = if self.tx.is_some() {
-            load_user_type(self.db_ref(), schema_name, name)?
-        } else {
-            None
-        };
+        let previous = load_user_type(self.db_ref(), schema_name, name)?;
+        if previous
+            .as_ref()
+            .is_some_and(|ty| crate::citext::is_member(&ty.kind))
+        {
+            return Err(SqlError::dependent_objects_still_exist(
+                "cannot drop type citext because extension citext requires it",
+            ));
+        }
+        let previous = previous.filter(|_| self.tx.is_some());
         let existed = delete_user_type(self.db_mut()?, schema_name, name)?;
         if let Some(user_type) = previous {
             self.ddl_undo.push(DdlUndo::RestoreUserType { user_type });

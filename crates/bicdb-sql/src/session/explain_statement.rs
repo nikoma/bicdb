@@ -3,9 +3,10 @@
 //! for an option list (`EXPLAIN (COSTS OFF) ...`, `(FORMAT JSON)`), a
 //! `FORMAT` clause, and every statement kind the native report does not
 //! cover (INSERT/UPDATE/DELETE, CREATE TABLE AS, set operations, ...).
-use crate::explain_format::{ExplainOptions, Format, PlanNode};
+use crate::explain_format::{ExplainOptions, Format, PlanNode, Prop};
 use crate::*;
 use sqlparser::ast::{FromTable, TableObject};
+use std::time::Duration;
 
 /// Rows of a command tag such as `INSERT 0 3` or `UPDATE 2`.
 fn command_rows(result: &SqlResult) -> u64 {
@@ -15,6 +16,14 @@ fn command_rows(result: &SqlResult) -> u64 {
         .and_then(|tag| tag.rsplit(' ').next())
         .and_then(|count| count.parse().ok())
         .unwrap_or(result.rows.len() as u64)
+}
+
+fn summary_time(duration: Duration, format: Format) -> Prop {
+    let milliseconds = duration.as_secs_f64() * 1_000.0;
+    match format {
+        Format::Text => Prop::Text(format!("{milliseconds:.3} ms")),
+        _ => Prop::Number(format!("{milliseconds:.3}")),
+    }
 }
 
 /// The only node of `plan` that is not a ModifyTable, when the plan is one
@@ -89,11 +98,73 @@ fn mark_disabled_nodes(plan: &mut PlanNode, gucs: &std::collections::HashMap<Str
     }
 }
 
+fn explain_column_type(format: Format) -> &'static str {
+    match format {
+        Format::Xml => "xml",
+        Format::Json => "json",
+        Format::Text | Format::Yaml => "text",
+    }
+}
+
+fn parse_explain_options(explain: &Statement) -> Result<ExplainOptions> {
+    let Statement::Explain {
+        analyze,
+        verbose,
+        format,
+        options,
+        ..
+    } = explain
+    else {
+        unreachable!("parse_explain_options on a non-EXPLAIN statement");
+    };
+    let mut parsed = match options {
+        Some(options) => ExplainOptions::parse(options)?,
+        None => ExplainOptions::legacy(*analyze, *verbose),
+    };
+    if let Some(format) = format {
+        let text = format.to_string().to_ascii_uppercase();
+        let text = text
+            .trim_start_matches("FORMAT")
+            .trim_start_matches(['=', ' '])
+            .to_string();
+        parsed.format = match text.as_str() {
+            "TEXT" => Format::Text,
+            "JSON" => Format::Json,
+            other => {
+                return Err(SqlError::data_exception_public(
+                    "22023",
+                    format!(
+                        "unrecognized value for EXPLAIN option \"format\": \"{}\"",
+                        other.to_ascii_lowercase()
+                    ),
+                    None,
+                ))
+            }
+        };
+    }
+    Ok(parsed)
+}
+
+/// EXPLAIN result metadata without planning or executing the input statement.
+pub fn describe_postgres_explain(sql: &str) -> Result<Option<SqlResult>> {
+    if !leading_sql_keyword(sql).is_some_and(|keyword| keyword.eq_ignore_ascii_case("explain")) {
+        return Ok(None);
+    }
+    let statements = parse_statements(sql)?;
+    let [explain @ Statement::Explain { .. }] = statements.as_slice() else {
+        return Ok(None);
+    };
+    let options = parse_explain_options(explain)?;
+    Ok(Some(
+        SqlResult::empty(vec!["QUERY PLAN".into()])
+            .with_column_types(vec![Some(explain_column_type(options.format).into())]),
+    ))
+}
+
 impl SqlSession<'_> {
     pub(crate) fn execute_explain_statement(&mut self, explain: &Statement) -> Result<SqlResult> {
         let Statement::Explain {
             analyze,
-            verbose,
             statement,
             format,
             options,
@@ -112,37 +183,21 @@ impl SqlSession<'_> {
                 other => return other,
             }
         }
-        let mut parsed = match options {
-            Some(options) => ExplainOptions::parse(options)?,
-            None => ExplainOptions::legacy(*analyze, *verbose),
-        };
-        if let Some(format) = format {
-            let text = format.to_string().to_ascii_uppercase();
-            let text = text
-                .trim_start_matches("FORMAT")
-                .trim_start_matches(['=', ' '])
-                .to_string();
-            parsed.format = match text.as_str() {
-                "TEXT" => Format::Text,
-                "JSON" => Format::Json,
-                other => {
-                    return Err(SqlError::data_exception_public(
-                        "22023",
-                        format!(
-                            "unrecognized value for EXPLAIN option \"format\": \"{}\"",
-                            other.to_ascii_lowercase()
-                        ),
-                        None,
-                    ))
-                }
-            };
-        }
+        let parsed = parse_explain_options(explain)?;
         self.authorize_explained_statement(statement)?;
+        let mut trailer = Vec::new();
+        let planning_started = parsed.summary.then(Instant::now);
         let mut plan = {
             let engine = self.sql_engine();
             let mut builder = crate::engine::ExplainBuilder::new(&engine, &parsed, statement);
             builder.statement(statement)?
         };
+        if let Some(started) = planning_started {
+            trailer.push((
+                "Planning Time",
+                summary_time(started.elapsed(), parsed.format),
+            ));
+        }
         mark_disabled_nodes(&mut plan, &self.session_gucs);
         if parsed.analyze {
             // Only plans whose every node's row count the execution itself
@@ -155,8 +210,15 @@ impl SqlSession<'_> {
                     None,
                 ));
             }
+            let execution_started = parsed.summary.then(Instant::now);
             let (result, decisions) =
                 crate::plan_diagnostics::capture(|| self.execute_statement(statement));
+            if let Some(started) = execution_started {
+                trailer.push((
+                    "Execution Time",
+                    summary_time(started.elapsed(), parsed.format),
+                ));
+            }
             let result = result?;
             let collected = decisions
                 .iter()
@@ -176,7 +238,7 @@ impl SqlSession<'_> {
                 plan.actual = Some((result.rows.len() as f64, 1.0));
             }
         }
-        let lines = crate::explain_format::render(&parsed, &plan, &[]);
+        let lines = crate::explain_format::render(&parsed, &plan, &trailer);
         let mut result = SqlResult::new(
             vec!["QUERY PLAN".to_string()],
             lines
@@ -184,14 +246,7 @@ impl SqlSession<'_> {
                 .map(|line| vec![SqlValue::String(line)])
                 .collect(),
         );
-        result.column_types = vec![Some(
-            if parsed.format == Format::Json {
-                "json"
-            } else {
-                "text"
-            }
-            .to_string(),
-        )];
+        result.column_types = vec![Some(explain_column_type(parsed.format).into())];
         Ok(result)
     }
 

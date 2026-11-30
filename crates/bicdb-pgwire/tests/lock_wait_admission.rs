@@ -204,6 +204,105 @@ async fn constraint_waiter_allows_owner_savepoint_rollback() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_wait_uses_the_earlier_lock_or_statement_timeout() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = PgWireServer::open(
+        root.path(),
+        PgWireConfig {
+            max_active_queries: 1,
+            max_active_reads: 1,
+            max_active_writes: 1,
+            automatic_paged_checkpoint: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let serving = server.clone();
+    let serving_thread =
+        thread::spawn(move || bicdb_pgwire::serve_existing_listener(serving, listener));
+    let config = format!("host=127.0.0.1 port={port} user=bicdb dbname=bicdb");
+    let (owner, connection) = tokio_postgres::connect(&config, NoTls).await.unwrap();
+    let owner_connection = tokio::spawn(connection);
+    let (waiter, connection) = tokio_postgres::connect(&config, NoTls).await.unwrap();
+    let waiter_connection = tokio::spawn(connection);
+    owner
+        .batch_execute("CREATE TABLE timeout_rows(id INT PRIMARY KEY, n INT)")
+        .await
+        .unwrap();
+    owner
+        .batch_execute("INSERT INTO timeout_rows VALUES (1, 0), (2, 0)")
+        .await
+        .unwrap();
+    owner
+        .batch_execute("BEGIN; UPDATE timeout_rows SET n=1 WHERE id=1")
+        .await
+        .unwrap();
+
+    for (settings, statement, sqlstate, message) in [
+        (
+            "SET LOCAL lock_timeout='100ms'; SET LOCAL statement_timeout='5s'",
+            "DELETE FROM timeout_rows WHERE id=1",
+            "55P03",
+            "canceling statement due to lock timeout",
+        ),
+        (
+            "SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='100ms'",
+            "DELETE FROM timeout_rows WHERE id=1",
+            "57014",
+            "canceling statement due to statement timeout",
+        ),
+        (
+            "SET LOCAL lock_timeout='100ms'",
+            "SELECT id FROM timeout_rows WHERE id=1 FOR UPDATE",
+            "55P03",
+            "canceling statement due to lock timeout",
+        ),
+    ] {
+        waiter.batch_execute("BEGIN").await.unwrap();
+        waiter.batch_execute(settings).await.unwrap();
+        waiter.batch_execute("SAVEPOINT before_wait").await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(3), waiter.batch_execute(statement))
+            .await
+            .expect("the waiter must time out while the owner still holds the row")
+            .unwrap_err();
+        let error = error.as_db_error().unwrap();
+        assert_eq!(error.code().code(), sqlstate);
+        assert_eq!(error.message(), message);
+        waiter
+            .batch_execute("ROLLBACK TO SAVEPOINT before_wait")
+            .await
+            .unwrap();
+        waiter
+            .batch_execute("UPDATE timeout_rows SET n=n+1 WHERE id=2")
+            .await
+            .unwrap();
+        waiter.batch_execute("COMMIT").await.unwrap();
+    }
+
+    owner.batch_execute("COMMIT").await.unwrap();
+    waiter
+        .batch_execute("UPDATE timeout_rows SET n=n+1 WHERE id=1")
+        .await
+        .unwrap();
+    let values: Vec<i32> = waiter
+        .query("SELECT n FROM timeout_rows ORDER BY id", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(values, vec![2, 3]);
+    drop(owner);
+    drop(waiter);
+    owner_connection.await.unwrap().unwrap();
+    waiter_connection.await.unwrap().unwrap();
+    server.request_shutdown();
+    serving_thread.join().unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn definitive_unique_error_does_not_wait_for_an_unrelated_reader() {
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -18,9 +18,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|value| value.parse::<usize>())
         .transpose()?;
     let storage_mode = args.next();
+    let activate_identity = args.next();
     if max_active_queries.is_some_and(|limit| limit == 0 || limit > 256)
         || max_connections.is_some_and(|limit| limit == 0 || limit > 1000)
         || args.next().is_some()
+        || activate_identity.as_deref().is_some_and(|option| {
+            option != "local_namespace_identity_v1"
+                || profile != bicdb_sql::oracle::POSTGRES_PROFILE
+                || storage_mode.as_deref() != Some("server_paged")
+        })
         || storage_mode
             .as_deref()
             .is_some_and(|mode| !matches!(mode, "embedded_memory" | "server_paged"))
@@ -28,7 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             && !bicdb_sql::oracle::is_oracle_profile(&profile))
     {
         return Err(
-            "expected: oracle_server PATH PORT [oracle-preview-v1|oracle-hr-v1|postgres] [MAX_CONNECTIONS(1..1000)] [MAX_ACTIVE_QUERIES(1..256)] [embedded_memory|server_paged]".into(),
+            "expected: oracle_server PATH PORT [oracle-preview-v1|oracle-hr-v1|postgres] [MAX_CONNECTIONS(1..1000)] [MAX_ACTIVE_QUERIES(1..256)] [embedded_memory|server_paged] [local_namespace_identity_v1]".into(),
         );
     }
     let mut config = PgWireConfig {
@@ -56,11 +62,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // core API. Existing stores must match it; this never migrates a database.
     // Without the argument, the server keeps detecting the persisted mode.
     if let Some(mode) = storage_mode {
-        let db = bicdb_core::BicDb::open_with_config(
+        let mut db = bicdb_core::BicDb::open_with_config(
             &path,
             bicdb_core::DbConfig::default()
                 .with_storage_mode(bicdb_core::StorageMode::from_name(&mode)),
         )?;
+        if activate_identity.is_some() {
+            db.activate_local_namespace_identity_v1()?;
+        }
         drop(db);
     }
     let server = PgWireServer::open(path, config)?;

@@ -80,7 +80,15 @@ while IFS= read -r test_path; do
   else
     test_target=${relative%.rs}
   fi
-  if (( target_index % shard_count == shard_index )); then
+  selected_shard=$((target_index % shard_count))
+  if [[ $package == bicdb-sql ]] && (( shard_count == 2 )); then
+    # These fixtures took about nine minutes together in hosted CI. Run
+    # them on the shard without the SQL library tests and doctests.
+    case "$test_target" in
+      fts_direct_build|explain_matches_execution) selected_shard=1 ;;
+    esac
+  fi
+  if (( selected_shard == shard_index )); then
     cargo test -p "${package}" --test "${test_target}" --locked -- \
       --test-threads="${test_threads}"
     prune_test_executable "${test_target}"

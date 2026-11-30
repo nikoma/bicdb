@@ -128,7 +128,7 @@ jobs:
       # --all-targets is the point: `cargo build` alone would not have caught
       # bicdb-sql's unit tests failing to compile against a changed signature.
       - name: cargo check --workspace --all-targets
-        run: python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/alltargets.jsonl" -- cargo check --workspace --all-targets --locked
+        run: python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/alltargets.jsonl" -- cargo check --workspace --all-targets --locked --keep-going
       # Workspace feature unification enables TLS in Core. Check this actual
       # consumer separately so TLS-only APIs cannot leak into its Core build.
       - name: Workflow consumer compiles without Core defaults
@@ -342,7 +342,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [cli, engine-consumers, app-runtime, remaining]
+        shard: [cli, engine-consumers, bench, app-runtime, remaining]
     # Preserve the broker-backed test environment from the unsharded job.
     services:
       redis:
@@ -390,7 +390,7 @@ jobs:
         shell: bash
         run: |
           options=()
-          if [[ "$WORKSPACE_TEST_SHARD" == cli || "$WORKSPACE_TEST_SHARD" == app-runtime ]]; then
+          if [[ "$WORKSPACE_TEST_SHARD" == cli || "$WORKSPACE_TEST_SHARD" == app-runtime || "$WORKSPACE_TEST_SHARD" == bench ]]; then
             options+=(--keep-going)
           fi
           python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/workspace.jsonl" -- python3 scripts/platform/run_workspace_tests_bounded.py \
@@ -458,8 +458,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build projection chaos helper
-        run: cargo build --config 'profile.dev.package."*".opt-level=2' -p bicdb-core --example chaos_child --locked
+      - name: Select the Core library test profile
+        shell: bash
+        run: |
+          # The list and execution must use the same profile so Cargo
+          # links the library test executable only once.
+          case "$BICDB_CORE_TEST_FILTER" in
+            *distribution_native_host*|*rf3_fixture*|*native_registered_fifth*|*hot_policy_tests*|*learner_enrollment_tests*|*registered_image_baseline*|*fifth_data_path*)
+              printf '%s\n' 'CARGO_PROFILE_DEV_OPT_LEVEL=1' 'RUST_TEST_THREADS=1' >> "$GITHUB_ENV" ;;
+          esac
       - name: Record source and list selected Core library tests
         shell: bash
         run: |
@@ -487,18 +494,7 @@ jobs:
           export BICDB_TEST_EVIDENCE_ROOT="$RUNNER_TEMP/native-core-evidence/fault-state"
           export BICDB_TEST_SOURCE_SHA="$GITHUB_SHA"
           mkdir -p "$BICDB_TEST_EVIDENCE_ROOT"
-          # Multi-node fixtures are qualified one at a time, as in the serial job.
-          # They also build the workspace crates lightly optimized, as the
-          # serial job does: their phase budgets are wall-clock bounds sized
-          # for product builds, and unoptimized record validation exceeds them.
-          threads=4
-          opt=()
-          case "$BICDB_CORE_TEST_FILTER" in
-            *distribution_native_host*|*rf3_fixture*|*native_registered_fifth*|*hot_policy_tests*|*learner_enrollment_tests*|*registered_image_baseline*|*fifth_data_path*)
-              threads=1
-              opt=(--config profile.dev.opt-level=1) ;;
-          esac
-          cargo test --config 'profile.dev.package."*".opt-level=2' "${opt[@]}" -p bicdb-core --lib --locked "$BICDB_CORE_TEST_FILTER" -- --test-threads="$threads" --show-output \
+          cargo test --config 'profile.dev.package."*".opt-level=2' -p bicdb-core --lib --locked "$BICDB_CORE_TEST_FILTER" -- --test-threads="$RUST_TEST_THREADS" --show-output \
             2>&1 | tee "$RUNNER_TEMP/native-core-evidence/tests.log"
       - name: Retain focused source, log and opted-in fault-state evidence
         if: always()
@@ -523,17 +519,29 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # Selecting one target does not build the examples that Core's
-      # out-of-process tests run as children (a plain `cargo test` does).
-      - name: Build Core child-process examples
-        run: cargo build --config 'profile.dev.package."*".opt-level=2' -p bicdb-core --examples --locked
+      # These test targets launch a Cargo example as a child process.
+      - name: Build the selected Core test's child process
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$BICDB_CORE_TEST_TARGET" in
+            projection_chaos) child=chaos_child ;;
+            commit_durability_crash) child=durability_child ;;
+            ha_state_crash) child=ha_state_child ;;
+            *) exit 0 ;;
+          esac
+          evidence="$RUNNER_TEMP/core-target-evidence"
+          mkdir -p "$evidence"
+          python3 scripts/qualification/guard-build-memory.py --log "$evidence/child-build-pressure.jsonl" -- cargo build \
+            --config 'profile.dev.package."*".opt-level=2' -p bicdb-core --example "$child" --locked
       - name: Build and list the selected Core integration target
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/core-target-evidence"
           git rev-parse HEAD > "$RUNNER_TEMP/core-target-evidence/source-revision.txt"
-          cargo test --config 'profile.dev.package."*".opt-level=2' -p bicdb-core --test "$BICDB_CORE_TEST_TARGET" --locked -- --list \
+          python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/core-target-evidence/build-pressure.jsonl" -- cargo test \
+            --config 'profile.dev.package."*".opt-level=2' -p bicdb-core --test "$BICDB_CORE_TEST_TARGET" --locked -- --list \
             2>&1 | tee "$RUNNER_TEMP/core-target-evidence/selected-tests.log"
       - name: Execute the selected Core integration target
         shell: bash

@@ -155,6 +155,102 @@ fn jsonb_path_query_is_set_returning_in_projection_and_from() {
 }
 
 #[test]
+fn jsonpath_recursive_descent_last_selects_only_scalar_descendants_in_jsonb_order() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+
+    let original = session
+        .execute(r#"SELECT jsonb_path_query('{"a": {"b": 1}}', 'lax $.**{last}')"#)
+        .unwrap();
+    assert_eq!(original.rows, vec![vec![SqlValue::json(json!(1))]]);
+
+    let leaves = [
+        json!(1),
+        json!(3),
+        json!(2),
+        json!(9),
+        json!(4),
+        json!(null),
+        json!("tail"),
+        json!(false),
+    ];
+    let expected: Vec<_> = leaves
+        .into_iter()
+        .zip(1_i64..)
+        .map(|(value, ordinality)| vec![SqlValue::json(value), SqlValue::Int(ordinality)])
+        .collect();
+    for mode in ["lax", "strict"] {
+        let result = session
+            .execute(&format!(
+                r#"SELECT value, ordinality FROM jsonb_path_query(
+                       '{{"aa":false,"a":[1,{{"ba":9,"z":2,"y":3,"empty":[]}},[4,null]],"z":"tail","e":{{}},"f":[]}}',
+                       '{mode} $.**{{last}}'
+                   ) WITH ORDINALITY AS q(value, ordinality) ORDER BY ordinality"#,
+            ))
+            .unwrap();
+        assert_eq!(result.rows, expected, "{mode}");
+    }
+
+    let controls = session
+        .execute(
+            r#"SELECT '$.**{LAST to last}'::jsonpath,
+                      '$.**{last to 2}'::jsonpath,
+                      '$.**{0 to last}'::jsonpath,
+                      jsonb_path_query_array('{"a": [1, {"b": 2}]}', '$.**{last to last}'),
+                      jsonb_path_query_array('{"a": [1, {"b": 2}]}', '$.**{last to 2}'),
+                      jsonb_path_query_array('{"a": [1, {"b": 2}]}', '$.**{1 to 2}'),
+                      jsonb_path_query_array('1', '$.**{last}'),
+                      jsonb_path_query_array('[]', '$.**{last}'),
+                      jsonb_path_query_array('{}', '$.**{last}'),
+                      jsonb_path_query_array('{"a":1}', '$.a.**{last}')"#,
+        )
+        .unwrap();
+    assert_eq!(
+        controls.rows,
+        vec![vec![
+            SqlValue::String("$.**{last}".to_owned()),
+            SqlValue::String("$.**{last to 2}".to_owned()),
+            SqlValue::String("$.**".to_owned()),
+            SqlValue::json(json!([1, 2])),
+            SqlValue::json(json!([])),
+            SqlValue::json(json!([[1, {"b": 2}], 1, {"b": 2}])),
+            SqlValue::json(json!([])),
+            SqlValue::json(json!([])),
+            SqlValue::json(json!([])),
+            SqlValue::json(json!([])),
+        ]],
+    );
+}
+
+#[test]
+fn jsonpath_recursive_descent_reversed_finite_bounds_are_empty() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+
+    let result = session
+        .execute(
+            r#"SELECT '$.**{2 to 1}'::jsonpath, 'strict $.**{3 to 0}'::jsonpath,
+                      jsonb_path_query_array('{"a":[1,{"b":2}],"x":3}', '$.**{2 to 1}'),
+                      jsonb_path_query_array('{"a":[1,{"b":2}],"x":3}', 'strict $.**{3 to 0}')"#,
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            SqlValue::String("$.**{2 to 1}".into()),
+            SqlValue::String("strict $.**{3 to 0}".into()),
+            SqlValue::json(json!([])),
+            SqlValue::json(json!([])),
+        ]],
+    );
+
+    let error = session
+        .execute("SELECT jsonb_path_query_array('{}', 'strict $.missing.**{2 to 1}')")
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "2203A");
+}
+
+#[test]
 fn jsonpath_input_is_validated() {
     let (_dir, mut db) = session_db();
     let mut session = SqlSession::new(&mut db);

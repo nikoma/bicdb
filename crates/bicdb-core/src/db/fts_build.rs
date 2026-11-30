@@ -2,6 +2,258 @@
 //! unchanged — a separate `impl` block on the same type.
 use super::*;
 
+/// Own the source namespace and page snapshot until the scan batch is
+/// applied. The caller still owns catalog access while capturing the source
+/// and applying the batch. The snapshot enumerates candidates and the page
+/// writer gate establishes which heap versions are safe to index.
+pub(super) struct PagedBTreeBackfillSource {
+    paged: Arc<crate::paged_collection::PagedRecords>,
+    physical_collection: String,
+    source: Arc<bicdb_page::PinnedSnapshot>,
+}
+
+pub(super) struct PagedBTreeBackfillBatch {
+    paged: Arc<crate::paged_collection::PagedRecords>,
+    physical_collection: String,
+    source: Arc<bicdb_page::PinnedSnapshot>,
+    rows: Vec<(Record, bicdb_page::TupleLocator, bicdb_page::Xid)>,
+    max_row_bytes: usize,
+}
+
+impl PagedBTreeBackfillSource {
+    pub(super) fn pin(paged: Arc<crate::paged_collection::PagedRecords>, collection: &str) -> Self {
+        let physical_collection = paged.physical_collection(collection).into_owned();
+        let source = paged.pin_transaction_snapshot();
+        Self {
+            paged,
+            physical_collection,
+            source,
+        }
+    }
+
+    pub(super) fn scan_index(
+        &self,
+        physical_index: &str,
+        after_raw: Option<&[u8]>,
+        limits: PagedBTreeBuildLimits,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>, crate::paged_collection::IndexEntryRef)>> {
+        self.paged.scan_physical_index_batch_after_raw(
+            self.source.snapshot(),
+            physical_index,
+            after_raw,
+            limits.max_batch_rows,
+            limits.max_batch_bytes,
+        )
+    }
+
+    pub(super) fn belongs_to_page_store(
+        &self,
+        paged: &Arc<crate::paged_collection::PagedRecords>,
+    ) -> bool {
+        Arc::ptr_eq(&self.paged, paged)
+    }
+
+    pub(super) fn scan(
+        &self,
+        after_id: Option<&str>,
+        limits: PagedBTreeBuildLimits,
+    ) -> Result<PagedBTreeBackfillBatch> {
+        let rows = self.paged.scan_physical_batch_after_with_heads(
+            self.source.snapshot(),
+            &self.physical_collection,
+            after_id,
+            limits.max_batch_rows,
+            limits.max_batch_bytes,
+        )?;
+        Ok(PagedBTreeBackfillBatch {
+            paged: self.paged.clone(),
+            physical_collection: self.physical_collection.clone(),
+            source: self.source.clone(),
+            rows,
+            max_row_bytes: limits.max_batch_bytes,
+        })
+    }
+}
+
+impl PagedBTreeBackfillBatch {
+    fn scan(
+        paged: Arc<crate::paged_collection::PagedRecords>,
+        collection: &str,
+        after_id: Option<&str>,
+        limits: PagedBTreeBuildLimits,
+    ) -> Result<Self> {
+        PagedBTreeBackfillSource::pin(paged, collection).scan(after_id, limits)
+    }
+
+    pub(super) fn last_id(&self) -> Option<&str> {
+        self.rows.last().map(|(record, _, _)| record.id.as_str())
+    }
+
+    pub(super) fn belongs_to_page_store(
+        &self,
+        paged: &Arc<crate::paged_collection::PagedRecords>,
+    ) -> bool {
+        Arc::ptr_eq(&self.paged, paged)
+    }
+
+    fn apply(
+        self,
+        db: &BicDb,
+        definition: &IndexDefinition,
+        durable: &PagedDurableIndexDef,
+    ) -> Result<u64> {
+        self.apply_cancellable(db, definition, durable, None, false)
+    }
+
+    pub(super) fn apply_cancellable(
+        self,
+        db: &BicDb,
+        definition: &IndexDefinition,
+        durable: &PagedDurableIndexDef,
+        cancellation: Option<&CancellationToken>,
+        only_missing: bool,
+    ) -> Result<u64> {
+        let mut indexed = 0;
+        let applied = db.in_paged_transaction(|paged, xid| {
+            let collection = &definition.collection;
+            if !std::ptr::eq(paged, self.paged.as_ref())
+                || paged.physical_collection(collection).as_ref()
+                    != self.physical_collection.as_str()
+            {
+                return Err(BicDbError::Index(
+                    "paged B-tree backfill source collection changed".to_string(),
+                ));
+            }
+            let source = self.source.snapshot();
+            // If no XID could have changed visibility since the scan, keep the
+            // scanned records and TID hints without another descent. Otherwise
+            // select the latest committed row under the same writer gate as
+            // the entry insert. A deleted row must not be reintroduced.
+            let latest = (only_missing || source.xmax != xid || !source.in_flight.is_empty())
+                .then(|| paged.latest_snapshot());
+            for (scanned, head, head_xmin) in self.rows {
+                if let Some(cancellation) = cancellation {
+                    cancellation.check()?;
+                }
+                let (record, hint) = match &latest {
+                    None => (scanned, Some((head, head_xmin))),
+                    Some(snapshot) => {
+                        let Some(record) = paged.get_physical_record_with_limit(
+                            snapshot,
+                            &self.physical_collection,
+                            &scanned.id,
+                            Some(self.max_row_bytes),
+                        )?
+                        else {
+                            continue;
+                        };
+                        (record, None)
+                    }
+                };
+                if !record_matches_index_predicate(&record, definition)? {
+                    continue;
+                }
+                if only_missing {
+                    let key = encode_index_key(&record_index_key(&record, &durable.fields));
+                    if paged
+                        .get_index_entry(
+                            latest.as_ref().expect("latest snapshot for repair"),
+                            &durable.name,
+                            &key,
+                            &record.id,
+                        )?
+                        .is_some()
+                    {
+                        continue;
+                    }
+                }
+                apply_paged_index_upsert(
+                    paged,
+                    xid,
+                    collection,
+                    std::slice::from_ref(durable),
+                    None,
+                    &record,
+                    hint,
+                )?;
+                indexed += 1;
+            }
+            if let Some(cancellation) = cancellation {
+                cancellation.check()?;
+            }
+            Ok(())
+        })?;
+        if applied.is_none() {
+            return Err(BicDbError::Index(
+                "paged B-tree backfill lost its page store".to_string(),
+            ));
+        }
+        Ok(indexed)
+    }
+}
+
+pub(super) fn new_paged_btree_build_state(
+    definition: IndexDefinition,
+    limits: PagedBTreeBuildLimits,
+    now_ms: u64,
+    starting_commit_seq: u64,
+    run_id: Uuid,
+) -> Result<PagedBTreeBuildState> {
+    let mut state = PagedBTreeBuildState {
+        format_version: PAGED_BTREE_BUILD_FORMAT_VERSION,
+        run_id,
+        phase: PagedBTreeBuildPhase::Building,
+        physical_name: format!("{}.__btree.{run_id}", definition.name),
+        definition,
+        limits,
+        starting_commit_seq,
+        resume_after_id: None,
+        verify_after_id: None,
+        count_after_key_hex: None,
+        count_after_pk: None,
+        expected_entries: 0,
+        verified_entries: 0,
+        physical_entries: 0,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        checksum_sha256: String::new(),
+    };
+    state.refresh_checksum()?;
+    Ok(state)
+}
+
+pub(super) fn read_paged_btree_state_file(path: &Path, max_state_bytes: u64) -> Result<Vec<u8>> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() == 0
+        || metadata.len() > max_state_bytes
+    {
+        return Err(BicDbError::Index(
+            "paged B-tree build state is unsafe or outside its bound".to_string(),
+        ));
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path)?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(max_state_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != metadata.len() || bytes.len() as u64 > max_state_bytes {
+        return Err(BicDbError::Index(
+            "paged B-tree build state changed or grew while reading".to_string(),
+        ));
+    }
+    Ok(bytes)
+}
+
 impl BicDb {
     /// Continue an interrupted full-text build rather than refusing the retry.
     ///
@@ -20,12 +272,7 @@ impl BicDb {
         // `open_existing` already refuses a mismatched checkpoint version, a
         // different logical index, and a `Complete` phase, so `Some` here means
         // genuinely unfinished work for THIS index.
-        if crate::fts_build::FtsBuildWorkspace::open_existing(
-            &root,
-            &definition.name,
-            self.config.fsync,
-        )?
-        .is_none()
+        if crate::fts_build::FtsBuildWorkspace::inspect_existing(&root, &definition.name)?.is_none()
         {
             return Ok(None);
         }
@@ -128,6 +375,92 @@ impl BicDb {
             .join(format!("{digest}.json"))
     }
 
+    pub(super) fn ensure_paged_btree_build_directory(&self) -> Result<()> {
+        let root = self.path.join(DEFAULT_PAGED_BTREE_BUILD_DIR);
+        if let Ok(metadata) = fs::symlink_metadata(&root) {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(BicDbError::Index(
+                    "refusing unsafe paged B-tree build directory".to_string(),
+                ));
+            }
+        } else {
+            fs::create_dir_all(&root)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_paged_btree_writer_fence(&self, collection: Option<&str>) -> Result<bool> {
+        if self.paged_records.is_none() {
+            return Ok(false);
+        }
+        let mut fences = self.paged_btree_writer_fences.lock();
+        if fences.is_none() {
+            *fences = Some(self.load_paged_btree_writer_fences()?);
+        }
+        let fences = fences.as_ref().expect("loaded paged B-tree writer fences");
+        Ok(match collection {
+            Some(collection) => fences.values().any(|name| name == collection),
+            None => !fences.is_empty(),
+        })
+    }
+
+    fn load_paged_btree_writer_fences(&self) -> Result<BTreeMap<String, String>> {
+        let root = self.path.join(DEFAULT_PAGED_BTREE_BUILD_DIR);
+        let metadata = match fs::symlink_metadata(&root) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeMap::new());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(BicDbError::Index(
+                "refusing unsafe paged B-tree build directory".into(),
+            ));
+        }
+        let mut fences = BTreeMap::new();
+        for entry in fs::read_dir(root)? {
+            let path = entry?.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("json")
+                || !path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| {
+                        stem.len() == 64 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+            {
+                continue;
+            }
+            let bytes = read_paged_btree_state_file(&path, MAX_PAGED_BTREE_BUILD_STATE_BYTES)?;
+            let state: PagedBTreeBuildState = serde_json::from_slice(&bytes)?;
+            state.validate()?;
+            if path != self.paged_btree_build_path(&state.definition.name) {
+                return Err(BicDbError::Index(
+                    "paged B-tree build checkpoint name changed".into(),
+                ));
+            }
+            if state.format_version == PAGED_BTREE_BUILD_FORMAT_VERSION
+                && state.phase != PagedBTreeBuildPhase::Complete
+            {
+                fences.insert(state.definition.name, state.definition.collection);
+            }
+        }
+        Ok(fences)
+    }
+
+    fn require_paged_btree_writer_fence(&self) -> Result<()> {
+        if self
+            .paged_records
+            .as_ref()
+            .is_some_and(|paged| paged.raw_row_capability_issued())
+        {
+            return Err(BicDbError::Unsupported(
+                "paged B-tree build cannot run after issuing raw paged row access".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Prepare a crash-resumable paged B-tree generation without making the
     /// logical index visible. Reopening with the same definition returns the
     /// existing durable checkpoint.
@@ -148,6 +481,7 @@ impl BicDb {
         owner: Option<TransactionId>,
     ) -> Result<PagedBTreeBuildState> {
         self.ensure_writable("begin paged B-tree build")?;
+        self.require_unreserved_paged_index_name(&definition.name)?;
         limits.validate()?;
         validate_index_definition(&definition)?;
         self.ensure_collection(&definition.collection)?;
@@ -170,17 +504,9 @@ impl BicDb {
                 definition.name
             )));
         }
+        self.require_paged_btree_writer_fence()?;
         self.ensure_no_other_pending_transactions(owner)?;
-        let root = self.path.join(DEFAULT_PAGED_BTREE_BUILD_DIR);
-        if let Ok(metadata) = fs::symlink_metadata(&root) {
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(BicDbError::Index(
-                    "refusing unsafe paged B-tree build directory".to_string(),
-                ));
-            }
-        } else {
-            fs::create_dir_all(&root)?;
-        }
+        self.ensure_paged_btree_build_directory()?;
         let path = self.paged_btree_build_path(&definition.name);
         if path.exists() {
             let existing = self.load_paged_btree_build(&definition.name, limits)?;
@@ -191,14 +517,21 @@ impl BicDb {
             // would "complete" instantly without re-registering the logical
             // index, and a definition mismatch would refuse the create
             // outright. Either way the file no longer describes live work:
-            // discard it and build fresh. An IN-FLIGHT state is still adopted
-            // or refused exactly as before — that is the resumable contract.
+            // discard it and build fresh. A fenced, unchanged in-flight
+            // build still resumes from its checkpoint.
             if existing.phase == PagedBTreeBuildPhase::Complete
                 && !self.indexes.contains_key(&definition.name)
             {
                 fs::remove_file(&path)?;
             } else if existing.definition == definition {
-                return Ok(existing);
+                if existing.format_version == PAGED_BTREE_BUILD_FORMAT_VERSION
+                    && self.last_commit_seq() == existing.starting_commit_seq
+                {
+                    return Ok(existing);
+                }
+                // Existing work may have missed a direct writer or may have
+                // been invalidated by a logical commit. Start from current rows.
+                self.discard_paged_btree_build(&definition.name, limits)?;
             } else {
                 return Err(BicDbError::Index(format!(
                     "another paged B-tree build for `{}` is active",
@@ -206,6 +539,7 @@ impl BicDb {
                 )));
             }
         }
+        format::enable_paged_btree_build_writer_fence(&self.path, &self.durability)?;
         let run_id = Uuid::now_v7();
         let physical_name = format!("{}.__btree.{}", definition.name, run_id);
         // A brand-new build owns a fresh physical namespace: publish its
@@ -223,26 +557,13 @@ impl BicDb {
                 paged.commit(xid)?;
             }
         }
-        let mut state = PagedBTreeBuildState {
-            format_version: PAGED_BTREE_BUILD_FORMAT_VERSION,
-            run_id,
-            phase: PagedBTreeBuildPhase::Building,
-            physical_name,
+        let state = new_paged_btree_build_state(
             definition,
             limits,
-            starting_commit_seq: self.last_commit_seq(),
-            resume_after_id: None,
-            verify_after_id: None,
-            count_after_key_hex: None,
-            count_after_pk: None,
-            expected_entries: 0,
-            verified_entries: 0,
-            physical_entries: 0,
-            created_at_ms: now_ms,
-            updated_at_ms: now_ms,
-            checksum_sha256: String::new(),
-        };
-        state.refresh_checksum()?;
+            now_ms,
+            self.last_commit_seq(),
+            run_id,
+        )?;
         self.save_paged_btree_build(&state)?;
         Ok(state)
     }
@@ -254,34 +575,7 @@ impl BicDb {
     ) -> Result<PagedBTreeBuildState> {
         limits.validate()?;
         let path = self.paged_btree_build_path(index);
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_symlink()
-            || !metadata.is_file()
-            || metadata.len() == 0
-            || metadata.len() > limits.max_state_bytes
-        {
-            return Err(BicDbError::Index(
-                "paged B-tree build state is unsafe or outside its bound".to_string(),
-            ));
-        }
-        #[cfg(unix)]
-        let file = {
-            use std::os::unix::fs::OpenOptionsExt;
-            fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&path)?
-        };
-        #[cfg(not(unix))]
-        let file = File::open(&path)?;
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        file.take(limits.max_state_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != metadata.len() || bytes.len() as u64 > limits.max_state_bytes {
-            return Err(BicDbError::Index(
-                "paged B-tree build state changed or grew while reading".to_string(),
-            ));
-        }
+        let bytes = read_paged_btree_state_file(&path, limits.max_state_bytes)?;
         let state: PagedBTreeBuildState = serde_json::from_slice(&bytes)?;
         if state.limits != limits || state.definition.name != index {
             return Err(BicDbError::Index(
@@ -300,11 +594,30 @@ impl BicDb {
                 "paged B-tree build state exceeds its write bound".to_string(),
             ));
         }
-        storage::write_atomic(
+        let mut fences = self.paged_btree_writer_fences.lock();
+        if let Err(error) = storage::write_atomic(
             &self.paged_btree_build_path(&state.definition.name),
             &bytes,
             self.config.fsync,
-        )
+        ) {
+            // An atomic replace may be visible even if its directory sync
+            // failed. Re-read before admitting the next raw or bulk writer.
+            *fences = None;
+            return Err(error);
+        }
+        if let Some(fences) = fences.as_mut() {
+            if state.format_version == PAGED_BTREE_BUILD_FORMAT_VERSION
+                && state.phase != PagedBTreeBuildPhase::Complete
+            {
+                fences.insert(
+                    state.definition.name.clone(),
+                    state.definition.collection.clone(),
+                );
+            } else {
+                fences.remove(&state.definition.name);
+            }
+        }
+        Ok(())
     }
 
     /// Advance exactly one bounded scan/verification batch or one publication
@@ -330,9 +643,16 @@ impl BicDb {
         now_ms: u64,
         owner: Option<TransactionId>,
     ) -> Result<PagedBTreeBuildAdvance> {
+        self.require_unreserved_paged_index_name(index)?;
         let mut state = self.load_paged_btree_build(index, limits)?;
         if state.phase == PagedBTreeBuildPhase::Complete {
             return Ok(PagedBTreeBuildAdvance::Complete(state));
+        }
+        self.require_paged_btree_writer_fence()?;
+        if state.format_version != PAGED_BTREE_BUILD_FORMAT_VERSION {
+            return Err(BicDbError::Index(
+                "legacy paged B-tree build must be restarted before publication".into(),
+            ));
         }
         if now_ms < state.updated_at_ms {
             return Err(BicDbError::Index(
@@ -356,165 +676,11 @@ impl BicDb {
         let paged = Arc::clone(self.paged_records.as_ref().ok_or_else(|| {
             BicDbError::Index("paged B-tree build lost its page store".to_string())
         })?);
-        let snapshot = paged.latest_snapshot();
         match state.phase {
-            PagedBTreeBuildPhase::Building => {
-                let rows = paged.scan_batch_after_with_heads(
-                    &snapshot,
-                    &state.definition.collection,
-                    state.resume_after_id.as_deref(),
-                    limits.max_batch_rows,
-                    limits.max_batch_bytes,
-                )?;
-                if rows.is_empty() {
-                    state.phase = PagedBTreeBuildPhase::VerifyingRows;
-                } else {
-                    let entry_format = paged.entry_format_cached(&state.physical_name)?;
-                    let def = PagedDurableIndexDef {
-                        nulls_not_distinct: false,
-                        name: state.physical_name.clone(),
-                        fields: state.definition.fields.clone(),
-                        kind: IndexKind::BTree,
-                        predicate: state.definition.predicate.clone(),
-                        entry_format,
-                        // The build scans a write-fenced collection; there is
-                        // nothing concurrent to guard against, and a
-                        // pre-existing duplicate must surface as the build's
-                        // verification error, not an apply abort.
-                        unique: false,
-                    };
-                    let indexed = rows
-                        .iter()
-                        .map(|(record, _, _)| {
-                            record_matches_index_predicate(record, &state.definition)
-                        })
-                        .collect::<Result<Vec<_>>>()?
-                        .into_iter()
-                        .filter(|matches| *matches)
-                        .count() as u64;
-                    self.in_paged_transaction(|paged, xid| {
-                        for (record, head, head_xmin) in &rows {
-                            apply_paged_index_upsert(
-                                paged,
-                                xid,
-                                &state.definition.collection,
-                                std::slice::from_ref(&def),
-                                None,
-                                record,
-                                Some((*head, *head_xmin)),
-                            )?;
-                        }
-                        Ok(())
-                    })?;
-                    state.expected_entries = state.expected_entries.saturating_add(indexed);
-                    state.resume_after_id = rows.last().map(|(record, _, _)| record.id.clone());
-                }
-            }
-            PagedBTreeBuildPhase::VerifyingRows => {
-                let rows = paged.scan_batch_after(
-                    &snapshot,
-                    &state.definition.collection,
-                    state.verify_after_id.as_deref(),
-                    limits.max_batch_rows,
-                    limits.max_batch_bytes,
-                )?;
-                if rows.is_empty() {
-                    if state.verified_entries != state.expected_entries {
-                        return Err(BicDbError::Index(
-                            "paged B-tree source verification count mismatch".to_string(),
-                        ));
-                    }
-                    state.phase = PagedBTreeBuildPhase::CountingEntries;
-                } else {
-                    for record in &rows {
-                        if !record_matches_index_predicate(record, &state.definition)? {
-                            continue;
-                        }
-                        let key =
-                            encode_index_key(&record_index_key(record, &state.definition.fields));
-                        // Point probe for the exact (key, pk) entry — one
-                        // B-tree descent. Scanning the key's whole run here
-                        // made verification O(rows-per-key) per row, which on
-                        // a low-cardinality index turned the build quadratic:
-                        // measured 2.7 s per 4096-row verify batch at 100k
-                        // rows over 36 distinct keys.
-                        let present = paged
-                            .get_index_entry(&snapshot, &state.physical_name, &key, &record.id)?
-                            .is_some();
-                        if !present {
-                            return Err(BicDbError::Index(format!(
-                                "paged B-tree verification found missing row `{}`",
-                                record.id
-                            )));
-                        }
-                        state.verified_entries = state.verified_entries.saturating_add(1);
-                    }
-                    state.verify_after_id = rows.last().map(|record| record.id.clone());
-                }
-            }
-            PagedBTreeBuildPhase::CountingEntries => {
-                // The cursor is the RAW store key of the last counted entry —
-                // format-agnostic, so v3 (intern-keyed) entries resume
-                // exactly. `count_after_pk` is legacy state (pre-v3 builds);
-                // a build that stored it resumes correctly because raw keys
-                // strictly extend the (key, pk) ordering it encoded.
-                let after_raw = state
-                    .count_after_key_hex
-                    .as_deref()
-                    .map(hex::decode)
-                    .transpose()
-                    .map_err(|_| {
-                        BicDbError::Index("invalid paged B-tree count cursor".to_string())
-                    })?;
-                let entries = paged.scan_index_batch_after_raw(
-                    &snapshot,
-                    &state.physical_name,
-                    after_raw.as_deref(),
-                    limits.max_batch_rows,
-                    limits.max_batch_bytes,
-                )?;
-                if entries.is_empty() {
-                    if state.physical_entries != state.expected_entries {
-                        return Err(BicDbError::Index(format!(
-                            "paged B-tree physical count {} differs from expected {}",
-                            state.physical_entries, state.expected_entries
-                        )));
-                    }
-                    state.phase = PagedBTreeBuildPhase::Publishing;
-                } else {
-                    let mut previous: Option<Vec<u8>> = after_raw
-                        .as_deref()
-                        .map(|raw| {
-                            crate::paged_collection::decode_index_entry_key_any(
-                                &state.physical_name,
-                                raw,
-                            )
-                            .map(|(encoded, _)| encoded)
-                        })
-                        .transpose()
-                        .unwrap_or(None);
-                    for (_, encoded, _) in &entries {
-                        if state.definition.unique
-                            && previous.as_deref() == Some(encoded.as_slice())
-                            && state
-                                .definition
-                                .enforces_unique_key(&decode_index_key(encoded))
-                        {
-                            return Err(BicDbError::Index(format!(
-                                "unique index `{}` has duplicate keys",
-                                state.definition.name
-                            )));
-                        }
-                        previous = Some(encoded.clone());
-                    }
-                    state.physical_entries =
-                        state.physical_entries.saturating_add(entries.len() as u64);
-                    if let Some((raw, _, _)) = entries.last() {
-                        state.count_after_key_hex = Some(hex::encode(raw));
-                        // Empty sentinel keeps the paired-cursor invariant.
-                        state.count_after_pk = Some(String::new());
-                    }
-                }
+            PagedBTreeBuildPhase::Building
+            | PagedBTreeBuildPhase::VerifyingRows
+            | PagedBTreeBuildPhase::CountingEntries => {
+                self.advance_paged_btree_data_phase(&paged, &mut state)?
             }
             PagedBTreeBuildPhase::Publishing => {
                 if self.last_commit_seq() != state.starting_commit_seq {
@@ -606,6 +772,158 @@ impl BicDb {
         }
     }
 
+    pub(super) fn advance_paged_btree_data_phase(
+        &self,
+        paged: &Arc<crate::paged_collection::PagedRecords>,
+        state: &mut PagedBTreeBuildState,
+    ) -> Result<()> {
+        let limits = state.limits;
+        match state.phase {
+            PagedBTreeBuildPhase::Building => {
+                let batch = PagedBTreeBackfillBatch::scan(
+                    Arc::clone(paged),
+                    &state.definition.collection,
+                    state.resume_after_id.as_deref(),
+                    limits,
+                )?;
+                if let Some((record, _, _)) = batch.rows.last() {
+                    let resume_after = record.id.clone();
+                    let entry_format = paged.entry_format_cached(&state.physical_name)?;
+                    let def = PagedDurableIndexDef {
+                        nulls_not_distinct: false,
+                        name: state.physical_name.clone(),
+                        fields: state.definition.fields.clone(),
+                        kind: IndexKind::BTree,
+                        predicate: state.definition.predicate.clone(),
+                        entry_format,
+                        // Report a pre-existing duplicate in verification,
+                        // rather than aborting its backfill page transaction.
+                        unique: false,
+                    };
+                    let indexed = batch.apply(self, &state.definition, &def)?;
+                    state.expected_entries = state.expected_entries.saturating_add(indexed);
+                    state.resume_after_id = Some(resume_after);
+                } else {
+                    state.phase = PagedBTreeBuildPhase::VerifyingRows;
+                }
+            }
+            PagedBTreeBuildPhase::VerifyingRows => {
+                let snapshot = paged.latest_snapshot();
+                let rows = paged.scan_batch_after(
+                    &snapshot,
+                    &state.definition.collection,
+                    state.verify_after_id.as_deref(),
+                    limits.max_batch_rows,
+                    limits.max_batch_bytes,
+                )?;
+                if rows.is_empty() {
+                    if state.verified_entries != state.expected_entries {
+                        return Err(BicDbError::Index(
+                            "paged B-tree source verification count mismatch".to_string(),
+                        ));
+                    }
+                    state.phase = PagedBTreeBuildPhase::CountingEntries;
+                } else {
+                    for record in &rows {
+                        if !record_matches_index_predicate(record, &state.definition)? {
+                            continue;
+                        }
+                        let key =
+                            encode_index_key(&record_index_key(record, &state.definition.fields));
+                        // Point probe for the exact (key, pk) entry — one
+                        // B-tree descent. Scanning the key's whole run here
+                        // made verification O(rows-per-key) per row, which on
+                        // a low-cardinality index turned the build quadratic:
+                        // measured 2.7 s per 4096-row verify batch at 100k
+                        // rows over 36 distinct keys.
+                        let present = paged
+                            .get_index_entry(&snapshot, &state.physical_name, &key, &record.id)?
+                            .is_some();
+                        if !present {
+                            return Err(BicDbError::Index(format!(
+                                "paged B-tree verification found missing row `{}`",
+                                record.id
+                            )));
+                        }
+                        state.verified_entries = state.verified_entries.saturating_add(1);
+                    }
+                    state.verify_after_id = rows.last().map(|record| record.id.clone());
+                }
+            }
+            PagedBTreeBuildPhase::CountingEntries => {
+                let snapshot = paged.latest_snapshot();
+                // The cursor is the RAW store key of the last counted entry —
+                // format-agnostic, so v3 (intern-keyed) entries resume
+                // exactly. `count_after_pk` is legacy state (pre-v3 builds);
+                // a build that stored it resumes correctly because raw keys
+                // strictly extend the (key, pk) ordering it encoded.
+                let after_raw = state
+                    .count_after_key_hex
+                    .as_deref()
+                    .map(hex::decode)
+                    .transpose()
+                    .map_err(|_| {
+                        BicDbError::Index("invalid paged B-tree count cursor".to_string())
+                    })?;
+                let entries = paged.scan_index_batch_after_raw(
+                    &snapshot,
+                    &state.physical_name,
+                    after_raw.as_deref(),
+                    limits.max_batch_rows,
+                    limits.max_batch_bytes,
+                )?;
+                if entries.is_empty() {
+                    if state.physical_entries != state.expected_entries {
+                        return Err(BicDbError::Index(format!(
+                            "paged B-tree physical count {} differs from expected {}",
+                            state.physical_entries, state.expected_entries
+                        )));
+                    }
+                    state.phase = PagedBTreeBuildPhase::Publishing;
+                } else {
+                    let mut previous: Option<Vec<u8>> = after_raw
+                        .as_deref()
+                        .map(|raw| {
+                            crate::paged_collection::decode_index_entry_key_any(
+                                &state.physical_name,
+                                raw,
+                            )
+                            .map(|(encoded, _)| encoded)
+                        })
+                        .transpose()
+                        .unwrap_or(None);
+                    for (_, encoded, _) in &entries {
+                        if state.definition.unique
+                            && previous.as_deref() == Some(encoded.as_slice())
+                            && state
+                                .definition
+                                .enforces_unique_key(&decode_index_key(encoded))
+                        {
+                            return Err(BicDbError::Index(format!(
+                                "unique index `{}` has duplicate keys",
+                                state.definition.name
+                            )));
+                        }
+                        previous = Some(encoded.clone());
+                    }
+                    state.physical_entries =
+                        state.physical_entries.saturating_add(entries.len() as u64);
+                    if let Some((raw, _, _)) = entries.last() {
+                        state.count_after_key_hex = Some(hex::encode(raw));
+                        // Empty sentinel keeps the paired-cursor invariant.
+                        state.count_after_pk = Some(String::new());
+                    }
+                }
+            }
+            PagedBTreeBuildPhase::Publishing | PagedBTreeBuildPhase::Complete => {
+                return Err(BicDbError::Index(
+                    "paged B-tree data work has already finished".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Validate and remove an incomplete build and its unreachable physical
     /// namespace. Published indexes are never removed by this operation.
     pub fn discard_paged_btree_build(
@@ -654,8 +972,21 @@ impl BicDb {
                 paged.remove_index_alias(index);
             }
         }
+        self.require_unbound_index_generation(&paged, &state.physical_name)?;
         self.remove_physical_index_entries(&paged, &state.physical_name)?;
-        fs::remove_file(path)?;
+        self.remove_raw_prefix(
+            &paged,
+            &crate::paged_collection::entry_format_key(&state.physical_name),
+        )?;
+        paged.forget_physical_index_entry_format(&state.physical_name);
+        let mut fences = self.paged_btree_writer_fences.lock();
+        fs::remove_file(&path)?;
+        if self.config.fsync {
+            storage::sync_parent_directory(&path)?;
+        }
+        if let Some(fences) = fences.as_mut() {
+            fences.remove(index);
+        }
         Ok(true)
     }
 
@@ -729,14 +1060,37 @@ impl BicDb {
     }
 
     /// Open or resume the disk-backed build generation for one logical GIN
-    /// index. The signature is the SQL source expression; changing it safely
-    /// discards incompatible temporary runs.
+    /// index. A different signature discards incompatible temporary runs.
     pub fn prepare_full_text_build(
         &self,
         index: &str,
         collection: &str,
         source_signature: &str,
     ) -> Result<FullTextBuildProgress> {
+        self.prepare_full_text_build_inner(index, collection, source_signature, false)
+    }
+
+    /// Prepare a build from SQL-evaluated documents, preserving an unfinished
+    /// generation if its expression or normalization binding cannot be verified.
+    pub fn prepare_sql_full_text_build(
+        &self,
+        index: &str,
+        collection: &str,
+        source_signature: &str,
+    ) -> Result<FullTextBuildProgress> {
+        self.prepare_full_text_build_inner(index, collection, source_signature, true)
+    }
+
+    fn prepare_full_text_build_inner(
+        &self,
+        index: &str,
+        collection: &str,
+        source_signature: &str,
+        require_matching_source: bool,
+    ) -> Result<FullTextBuildProgress> {
+        self.require_unreserved_paged_index_name(index)?;
+        let _build = self.lock_full_text_build(index);
+        self.check_recovery_state()?;
         if self.paged_records.is_none() {
             return Ok(FullTextBuildProgress {
                 needs_tokenization: false,
@@ -751,6 +1105,7 @@ impl BicDb {
             collection,
             source_signature,
             self.config.fsync,
+            require_matching_source,
         )?;
         if workspace.checkpoint().progressive_subs > 0
             && workspace.checkpoint().progressive_old_generation.is_some()
@@ -799,6 +1154,7 @@ impl BicDb {
         index: &str,
         blobs: &[(String, Vec<u8>)],
     ) -> Result<()> {
+        let _build = self.lock_full_text_build(index);
         self.append_full_text_build_batch_inner(index, blobs, None, true)
     }
 
@@ -860,6 +1216,8 @@ impl BicDb {
         if documents.is_empty() {
             return Ok(());
         }
+        let _build = self.lock_full_text_build(index);
+        self.check_recovery_state()?;
         let workspace = crate::fts_build::FtsBuildWorkspace::open_existing(
             &self.path.join(DEFAULT_FTS_BUILD_DIR),
             index,
@@ -999,6 +1357,7 @@ impl BicDb {
         if blobs.is_empty() || self.paged_records.is_none() {
             return Ok(());
         }
+        self.check_recovery_state()?;
         if stored_text.is_some_and(|stored| stored.len() != blobs.len()) {
             return Err(BicDbError::Index(
                 "stored-text batch does not match document batch".to_string(),
@@ -1106,6 +1465,8 @@ impl BicDb {
     }
 
     pub fn finish_full_text_tokenization(&self, index: &str) -> Result<()> {
+        let _build = self.lock_full_text_build(index);
+        self.check_recovery_state()?;
         let Some(mut workspace) = crate::fts_build::FtsBuildWorkspace::open_existing(
             &self.path.join(DEFAULT_FTS_BUILD_DIR),
             index,
@@ -1139,10 +1500,21 @@ impl BicDb {
             .max(1)
     }
 
+    pub(super) fn lock_full_text_build(&self, index: &str) -> parking_lot::MutexGuard<'_, ()> {
+        use std::hash::{Hash, Hasher};
+
+        let mut hash = rustc_hash::FxHasher::default();
+        index.hash(&mut hash);
+        let slot = (hash.finish() % self.fts_build_locks.len() as u64) as usize;
+        self.fts_build_locks[slot].lock()
+    }
+
     /// Explicitly abandon a resumable build and reclaim its unpublished
     /// generation. Completed runs are otherwise retained after failure so a
     /// repeated CREATE can resume.
     pub fn discard_full_text_build(&self, index: &str) -> Result<bool> {
+        let _build = self.lock_full_text_build(index);
+        self.check_recovery_state()?;
         let Some(workspace) = crate::fts_build::FtsBuildWorkspace::open_existing(
             &self.path.join(DEFAULT_FTS_BUILD_DIR),
             index,
@@ -1151,11 +1523,10 @@ impl BicDb {
         else {
             return Ok(false);
         };
-        let physical = workspace.physical_index().to_string();
-        workspace.remove()?;
         if let Some(paged) = &self.paged_records {
-            self.remove_physical_index_entries(paged, &physical)?;
+            self.reclaim_unbound_full_text_generation(paged, workspace.physical_index())?;
         }
+        workspace.remove()?;
         Ok(true)
     }
 
@@ -1163,6 +1534,8 @@ impl BicDb {
     /// the engine hook used by resumable rebuild orchestration; the currently
     /// published generation remains readable until this returns successfully.
     pub fn complete_prepared_full_text_build(&self, index: &str) -> Result<()> {
+        let _build = self.lock_full_text_build(index);
+        self.check_recovery_state()?;
         let definition = self
             .indexes
             .get(index)
@@ -1211,11 +1584,8 @@ impl BicDb {
             Some((IndexKind::FullText, true)) => Some(self.full_text_published_generation(index)?),
             _ => None,
         };
-        let workspace = FtsBuildWorkspace::open_existing(
-            &self.path.join(DEFAULT_FTS_BUILD_DIR),
-            index,
-            self.config.fsync,
-        )?;
+        let workspace =
+            FtsBuildWorkspace::inspect_existing(&self.path.join(DEFAULT_FTS_BUILD_DIR), index)?;
 
         let Some(workspace) = workspace else {
             let (state, reason_code) = if published.is_some() {
@@ -1343,8 +1713,7 @@ impl BicDb {
 
         let before = self.full_text_build_lifecycle(index)?;
         let root = self.path.join(DEFAULT_FTS_BUILD_DIR);
-        let Some(workspace) = FtsBuildWorkspace::open_existing(&root, index, self.config.fsync)?
-        else {
+        let Some(workspace) = FtsBuildWorkspace::inspect_existing(&root, index)? else {
             let outcome = if before.state == FullTextBuildLifecycleState::Published {
                 FullTextBuildReconcileOutcome::AlreadyPublished
             } else {
@@ -1833,6 +2202,7 @@ impl BicDb {
         budget_documents: u64,
     ) -> Result<FullTextBuildStep> {
         self.ensure_writable("full-text build step")?;
+        self.require_unreserved_paged_index_name(&definition.name)?;
         if definition.kind != IndexKind::FullText {
             return Err(BicDbError::Index(format!(
                 "index `{}` is not full-text",
@@ -1914,6 +2284,8 @@ impl BicDb {
     ) -> Result<ExternalFullTextBuildOutcome> {
         use crate::fts_build::{FtsBuildPhase, FtsBuildWorkspace};
 
+        let _build = self.lock_full_text_build(&definition.name);
+        self.check_recovery_state()?;
         let root = self.path.join(DEFAULT_FTS_BUILD_DIR);
         let mut workspace =
             match FtsBuildWorkspace::open_existing(&root, &definition.name, self.config.fsync)? {
@@ -1924,6 +2296,7 @@ impl BicDb {
                     &definition.collection,
                     &format!("core:{:?}", def.fields),
                     self.config.fsync,
+                    false,
                 )?,
             };
         if workspace.checkpoint().progressive_subs > 0
@@ -2171,7 +2544,7 @@ impl BicDb {
         }
         if workspace.phase() == FtsBuildPhase::Publishing {
             let publish_started = Instant::now();
-            if self.config.fts_packed_segments {
+            if self.config.fts_packed_segments && !workspace.checkpoint().final_segment_empty {
                 // Publish the packed segment BEFORE the generation flip: the
                 // alias still points at the old generation, so the segment is
                 // invisible until the flip makes it authoritative. An empty
@@ -2183,8 +2556,11 @@ impl BicDb {
                 if term_count > 0 {
                     paged.register_fts_segment(&physical)?;
                 } else {
-                    paged.drop_fts_segment(&physical);
+                    workspace.record_empty_final_segment()?;
                 }
+            }
+            if workspace.checkpoint().final_segment_empty {
+                paged.drop_fts_segment(&physical);
             }
             let snapshot = paged.latest_snapshot();
             let initial_empty = workspace.checkpoint().next_run == 0
@@ -2196,42 +2572,66 @@ impl BicDb {
                 && !paged.index_has_entries(&snapshot, &definition.name)?
                 && !paged.index_has_any_posting_blocks(&snapshot, &definition.name)?
                 && !paged.index_has_doc_terms(&snapshot, &definition.name)?;
-            let old = if initial_empty {
+            if initial_empty {
                 // Keep an index-first empty index in its logical namespace.
                 // Subsequent transactional inserts then remain compatible
                 // with pre-generation databases and raw page-store tooling.
                 self.in_paged_transaction(|paged, xid| {
                     paged.put_index_v2_sentinel(xid, &definition.name)
                 })?;
-                None
             } else {
+                let current = paged.resolve_index_name(&definition.name);
+                if workspace
+                    .checkpoint()
+                    .previous_published_generation
+                    .is_none()
+                    && current != physical
+                {
+                    workspace.record_previous_published_generation(current.clone())?;
+                }
                 self.in_paged_transaction(|paged, xid| {
                     paged.put_index_v2_sentinel(xid, &physical)
                 })?;
-                self.publish_full_text_generation(&definition.name, &physical)?
-            };
+                let expected = workspace
+                    .checkpoint()
+                    .previous_published_generation
+                    .as_deref()
+                    .unwrap_or(&current);
+                self.publish_full_text_generation_if_current(
+                    &definition.name,
+                    &physical,
+                    expected,
+                )?;
+            }
+            if !initial_empty && test_fts_build_abort_matches(&definition.name, "after_alias_swap")
+            {
+                return Err(BicDbError::Index(format!(
+                    "injected full-text build abort after alias swap for `{}` (test)",
+                    definition.name
+                )));
+            }
             // A progressive build already flipped at its first sub; the true
             // displaced generation was recorded then. Delete the disposable
             // sub-segments only now, after the final manifest made the
             // single segment authoritative and the registry re-opened it.
-            let progressive_old = workspace
+            let previous = workspace
                 .checkpoint()
-                .progressive_old_generation
-                .clone()
-                .filter(|old| old != &physical);
+                .previous_published_generation
+                .as_ref()
+                .or(workspace.checkpoint().progressive_old_generation.as_ref())
+                .filter(|old| *old != &physical);
             if workspace.checkpoint().progressive_subs > 0 {
                 crate::fts_segment::remove_progressive_subs(paged.fts_segments_root(), &physical);
                 paged.register_fts_segment(&physical)?;
                 self.fts_block_cache.purge_generation(&physical);
             }
+            if let Some(previous) = previous {
+                // Retain the checkpoint until retirement succeeds. A retry
+                // consults the alias and reclaims only the same old namespace.
+                self.reclaim_unbound_full_text_generation(paged, previous)?;
+            }
             workspace.set_phase(FtsBuildPhase::Complete)?;
             workspace.remove()?;
-            if let Some(old) = old.filter(|old| old != &physical).or(progressive_old) {
-                // Publication already succeeded. Old-generation reclamation
-                // is deliberately after the swap, so a cleanup interruption
-                // can waste disk but can never make the logical index invalid.
-                let _ = self.remove_physical_index_entries(paged, &old);
-            }
             fts_build_trace(&definition.name, "publish", publish_started);
             if std::env::var("BICDB_FTS_BUILD_TRACE").as_deref() == Ok("1") {
                 eprintln!(
@@ -2498,13 +2898,28 @@ impl BicDb {
         physical: &str,
         order: crate::fts_build::RunOrder,
     ) -> Result<()> {
+        self.merge_external_posting_blocks_with_storage(
+            workspace,
+            physical,
+            order,
+            self.config.fts_packed_segments,
+            &CancellationToken::uncancelable(),
+        )
+    }
+
+    pub(super) fn merge_external_posting_blocks_with_storage(
+        &self,
+        workspace: &crate::fts_build::FtsBuildWorkspace,
+        physical: &str,
+        order: crate::fts_build::RunOrder,
+        packed_segments: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
         use crate::fts_build::RunOrder;
         debug_assert!(matches!(order, RunOrder::Pk), "the merge is single-pass");
         // Parallel range merge: segment mode only (range workers are pure
         // file writers), opted out with BICDB_FTS_PARALLEL_MERGE=0.
-        if self.config.fts_packed_segments
-            && std::env::var("BICDB_FTS_PARALLEL_MERGE").as_deref() != Ok("0")
-        {
+        if packed_segments && std::env::var("BICDB_FTS_PARALLEL_MERGE").as_deref() != Ok("0") {
             let workers = self.effective_full_text_build_workers();
             if let Some((paths, splits)) =
                 workspace.plan_term_ranges(workers, self.config.fts_build_memory_bytes)?
@@ -2524,7 +2939,7 @@ impl BicDb {
         let sinks: Option<(
             std::cell::RefCell<crate::fts_segment::FtsSegmentWriter>,
             std::cell::RefCell<crate::fts_segment::FtsSegmentWriter>,
-        )> = if self.config.fts_packed_segments {
+        )> = if packed_segments {
             let root = self
                 .paged_records
                 .as_ref()
@@ -2761,6 +3176,10 @@ impl BicDb {
                         impact_blocks_stored += 1;
                         writes.push((term.clone(), Suffix::Impact(sequence), bytes));
                         sequence += 1;
+                        if writes.len() >= 4096 {
+                            cancellation.check()?;
+                            flush_writes(writes)?;
+                        }
                         Ok(())
                     },
                 )?;
@@ -2815,6 +3234,7 @@ impl BicDb {
             self.config.fts_build_memory_bytes,
             |event| match event {
                 crate::fts_build::TermStreamEvent::Term(term) => {
+                    cancellation.check()?;
                     if let Some(previous) = current_term.as_ref() {
                         finish_term(
                             previous,
@@ -2850,6 +3270,7 @@ impl BicDb {
                     impact_bucket,
                     impact_rank,
                 } => {
+                    cancellation.check()?;
                     let posting_bytes = 8 + posting.packed_positions.len() * 2 + 12;
                     if !block.is_empty()
                         && (block.len() >= FTS_BLOCK_DOC_CAP
@@ -2940,5 +3361,246 @@ impl BicDb {
             self.write_full_text_collection_statistics(workspace, physical, dictionary_term_count)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod btree_backfill_tests {
+    use super::*;
+
+    #[test]
+    fn pinned_backfill_batch_refetches_updated_rows_and_skips_deleted_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let mut db = BicDb::open_with_config(
+            root.path(),
+            DbConfig::default()
+                .with_fsync(false)
+                .with_storage_mode(StorageMode::ServerPaged),
+        )
+        .unwrap();
+        db.create_collection("items").unwrap();
+        let row = |id, bucket| Record::new(id).with_metadata(serde_json::json!({"bucket": bucket}));
+        db.insert("items", row("deleted", 1)).unwrap();
+        db.insert("items", row("updated", 2)).unwrap();
+        let definition = IndexDefinition {
+            name: "item_bucket".to_string(),
+            collection: "items".to_string(),
+            fields: vec![IndexField::MetadataPath(vec!["bucket".to_string()])],
+            unique: false,
+            nulls_not_distinct: false,
+            kind: IndexKind::BTree,
+            predicate: None,
+            exclusion: None,
+        };
+        let limits = PagedBTreeBuildLimits::default();
+        let state = db.begin_paged_btree_build(definition, limits, 100).unwrap();
+        let paged = db.paged_records.as_ref().unwrap().clone();
+        let source = PagedBTreeBackfillBatch::scan(paged.clone(), "items", None, limits).unwrap();
+        assert_eq!(source.rows.len(), 2);
+
+        // Run genuine committed row changes between the off-gate scan and
+        // its page write. The ordinary builder's publication still requires
+        // its unchanged Core commit fence.
+        assert!(db.delete("items", "deleted").unwrap());
+        db.insert("items", row("updated", 3)).unwrap();
+        paged.store().vacuum(10_000).unwrap();
+        for id in ["deleted", "updated"] {
+            assert!(paged
+                .get(source.source.snapshot(), "items", id)
+                .unwrap()
+                .is_some());
+        }
+
+        let durable = PagedDurableIndexDef {
+            name: state.physical_name.clone(),
+            fields: state.definition.fields.clone(),
+            kind: IndexKind::BTree,
+            predicate: None,
+            entry_format: paged.entry_format_cached(&state.physical_name).unwrap(),
+            unique: false,
+            nulls_not_distinct: false,
+        };
+        assert_eq!(source.apply(&db, &state.definition, &durable).unwrap(), 1);
+        let latest = paged.latest_snapshot();
+        for (id, bucket, present) in [
+            ("deleted", 1, false),
+            ("updated", 2, false),
+            ("updated", 3, true),
+        ] {
+            let key = encode_index_key(&[IndexValue::from(bucket)]);
+            assert_eq!(
+                paged
+                    .get_index_entry(&latest, &state.physical_name, &key, id)
+                    .unwrap()
+                    .is_some(),
+                present,
+            );
+        }
+        assert!(db
+            .lookup_index(&state.definition.name, &[IndexValue::from(3)])
+            .is_err());
+    }
+}
+
+#[cfg(test)]
+mod paged_btree_writer_fence_tests {
+    use super::*;
+
+    fn fixture() -> (tempfile::TempDir, DbConfig, BicDb, IndexDefinition) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = DbConfig::default()
+            .with_fsync(false)
+            .with_storage_mode(StorageMode::ServerPaged);
+        let mut db = BicDb::open_with_config(dir.path(), config.clone()).unwrap();
+        db.create_collection("items").unwrap();
+        db.create_collection("unrelated").unwrap();
+        db.bulk_load_insert("items", [Record::new("before")])
+            .unwrap();
+        let definition = IndexDefinition {
+            name: "items_by_id".into(),
+            collection: "items".into(),
+            fields: vec![IndexField::Id],
+            unique: false,
+            nulls_not_distinct: false,
+            kind: IndexKind::BTree,
+            predicate: None,
+            exclusion: None,
+        };
+        (dir, config, db, definition)
+    }
+
+    fn advance(db: &mut BicDb, state: &PagedBTreeBuildState) -> Result<PagedBTreeBuildAdvance> {
+        let now = state.updated_at_ms + 1000;
+        let governor = ResourceGovernor::new(crate::ResourceGovernorConfig::default(), now)?;
+        db.advance_paged_btree_build_governed(
+            &state.definition.name,
+            state.limits,
+            &governor,
+            ResourceDemand {
+                memory_bytes: state.limits.max_batch_bytes as u64,
+                io_bytes: 64 * 1024,
+                cpu_slots: 1,
+                io_charge_bytes: 1,
+            },
+            now,
+        )
+    }
+
+    fn reach_publish_cut(db: &mut BicDb, mut state: PagedBTreeBuildState) -> PagedBTreeBuildState {
+        for _ in 0..32 {
+            if state.phase == PagedBTreeBuildPhase::Publishing {
+                return state;
+            }
+            let PagedBTreeBuildAdvance::Progress(next) = advance(db, &state).unwrap() else {
+                panic!("unexpected publication");
+            };
+            state = next;
+        }
+        panic!("bounded build did not reach publication")
+    }
+
+    #[test]
+    fn stepped_build_rejects_raw_access_and_detects_bulk_between_verify_and_publish() {
+        let (dir, config, mut db, definition) = fixture();
+        let state = db
+            .begin_paged_btree_build(definition.clone(), Default::default(), 100)
+            .unwrap();
+        let state = reach_publish_cut(&mut db, state);
+        assert!(db.paged_records_handle().is_none());
+        db.close().unwrap();
+
+        let mut db = BicDb::open_with_config(dir.path(), config).unwrap();
+        assert!(db.paged_records_handle().is_none());
+        db.bulk_load_insert("unrelated", [Record::new("direct")])
+            .unwrap();
+        assert_eq!(db.last_commit_seq(), state.starting_commit_seq);
+        db.bulk_load_insert("items", [Record::new("after-verification")])
+            .unwrap();
+        assert!(db.last_commit_seq() > state.starting_commit_seq);
+        assert!(advance(&mut db, &state)
+            .unwrap_err()
+            .to_string()
+            .contains("database changed"));
+        assert!(db.index_definitions().is_empty());
+
+        db.create_index(definition).unwrap();
+        assert_eq!(
+            db.lookup_index("items_by_id", &[IndexValue::from("after-verification")])
+                .unwrap(),
+            ["after-verification"]
+        );
+        assert!(db.paged_records_handle().is_some());
+    }
+
+    #[test]
+    fn issued_raw_capability_prevents_a_build_until_a_fresh_open() {
+        let (dir, config, mut db, definition) = fixture();
+        let raw = db.paged_records_handle().unwrap();
+        drop(raw);
+        let error = db
+            .begin_paged_btree_build(definition.clone(), Default::default(), 100)
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("after issuing raw paged row access"));
+        assert!(db.create_index(definition.clone()).is_err());
+        db.close().unwrap();
+
+        let mut db = BicDb::open_with_config(dir.path(), config).unwrap();
+        db.create_index(definition).unwrap();
+        assert_eq!(
+            db.lookup_index("items_by_id", &[IndexValue::from("before")])
+                .unwrap(),
+            ["before"]
+        );
+    }
+
+    #[test]
+    fn an_unpublished_legacy_checkpoint_restarts_and_retires_its_shadow() {
+        let (dir, config, mut db, definition) = fixture();
+        let state = db
+            .begin_paged_btree_build(definition.clone(), Default::default(), 100)
+            .unwrap();
+        let mut legacy = reach_publish_cut(&mut db, state);
+        legacy.format_version = LEGACY_PAGED_BTREE_BUILD_FORMAT_VERSION;
+        legacy.refresh_checksum().unwrap();
+        db.save_paged_btree_build(&legacy).unwrap();
+        // Reproduce an old writer's page-only mutation after verification.
+        db.bulk_load_insert("items", [Record::new("legacy-bypass")])
+            .unwrap();
+        assert_eq!(db.last_commit_seq(), legacy.starting_commit_seq);
+        db.close().unwrap();
+
+        let mut db = BicDb::open_with_config(dir.path(), config).unwrap();
+        assert!(advance(&mut db, &legacy)
+            .unwrap_err()
+            .to_string()
+            .contains("must be restarted"));
+        let restarted = db
+            .begin_paged_btree_build(
+                definition.clone(),
+                legacy.limits,
+                legacy.updated_at_ms + 1000,
+            )
+            .unwrap();
+        assert_ne!(restarted.physical_name, legacy.physical_name);
+        assert_eq!(restarted.phase, PagedBTreeBuildPhase::Building);
+        let paged = db.paged_records.as_ref().unwrap();
+        assert!(paged
+            .scan_index_batch_after_raw(
+                &paged.latest_snapshot(),
+                &legacy.physical_name,
+                None,
+                1,
+                64 * 1024
+            )
+            .unwrap()
+            .is_empty());
+        db.create_index(definition).unwrap();
+        assert_eq!(
+            db.lookup_index("items_by_id", &[IndexValue::from("legacy-bypass")])
+                .unwrap(),
+            ["legacy-bypass"]
+        );
     }
 }

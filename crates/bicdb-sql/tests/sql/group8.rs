@@ -1599,6 +1599,160 @@ fn views_are_exposed_through_information_schema_and_pg_catalog() {
 }
 
 #[test]
+fn postgres_pg_get_viewdef_text_resolves_names_and_requires_schema_usage() {
+    let (_dir, mut db) = empty_test_db();
+    let mut session = SqlSession::new(&mut db);
+    for statement in [
+        "CREATE SCHEMA viewdef_probe",
+        "CREATE SCHEMA viewdef_shadow",
+        "CREATE TABLE viewdef_probe.base(a int)",
+        r#"CREATE VIEW viewdef_probe."Mixed View" AS SELECT a FROM viewdef_probe.base"#,
+        r#"CREATE TABLE viewdef_shadow."Mixed View"(a int)"#,
+        "SET search_path = viewdef_probe, pg_catalog",
+    ] {
+        session.execute(statement).unwrap();
+    }
+    let expected = session
+        .execute(r#"SELECT pg_get_viewdef('"Mixed View"'::regclass)"#)
+        .unwrap()
+        .rows;
+    assert!(matches!(expected[0][0], SqlValue::String(_)));
+    for statement in [
+        r#"SELECT pg_get_viewdef('  "Mixed View"  '::text)"#,
+        r#"SELECT pg_get_viewdef('viewdef_probe . "Mixed View"'::text)"#,
+        r#"SELECT pg_get_viewdef((current_database() || '.viewdef_probe."Mixed View"')::text)"#,
+    ] {
+        assert_eq!(
+            session.execute(statement).unwrap().rows,
+            expected,
+            "{statement}"
+        );
+    }
+    for statement in [
+        "SELECT pg_get_viewdef('viewdef_probe.base'::text)",
+        "SELECT pg_get_viewdef(999999999::oid)",
+        r#"SELECT pg_get_viewdef('"Mixed View"'::text, NULL::boolean)"#,
+    ] {
+        assert_eq!(
+            session.execute(statement).unwrap().rows,
+            vec![vec![SqlValue::Null]]
+        );
+    }
+    session
+        .execute("SET search_path = viewdef_shadow, viewdef_probe, pg_catalog")
+        .unwrap();
+    assert_eq!(
+        session
+            .execute(r#"SELECT pg_get_viewdef('"Mixed View"'::text)"#)
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::Null]]
+    );
+    for (name, sqlstate) in [
+        ("missing_view", "42P01"),
+        ("123", "42P01"),
+        ("a..b", "42602"),
+        ("a.b.c", "0A000"),
+        ("a.b.c.d", "42601"),
+        ("missing_schema.v", "3F000"),
+    ] {
+        let sql = format!("SELECT pg_get_viewdef('{name}'::text)");
+        assert_eq!(
+            session.execute(&sql).unwrap_err().sqlstate(),
+            sqlstate,
+            "{sql}"
+        );
+    }
+    session.execute("CREATE ROLE viewdef_probe_reader").unwrap();
+    session.execute("SET ROLE viewdef_probe_reader").unwrap();
+    assert_eq!(
+        session
+            .execute(r#"SELECT pg_get_viewdef('viewdef_probe."Mixed View"'::text)"#)
+            .unwrap_err()
+            .sqlstate(),
+        "42501"
+    );
+}
+
+#[test]
+fn postgres_pg_get_viewdef_wraps_targets_at_the_requested_byte_width() {
+    let (_dir, mut db) = empty_test_db();
+    let mut session = SqlSession::new(&mut db);
+    for statement in [
+        r#"CREATE TABLE src(alpha int, beta int, gamma int, delta int, epsilon int, "é" int)"#,
+        "CREATE VIEW wrap_q AS
+         SELECT alpha, beta, gamma, delta, epsilon FROM src WHERE alpha > 0
+         GROUP BY alpha, beta, gamma, delta, epsilon ORDER BY alpha DESC, beta, epsilon",
+        r#"CREATE VIEW unicode_q AS SELECT "é", beta FROM src"#,
+    ] {
+        session.execute(statement).unwrap();
+    }
+
+    let suffix = "\n   FROM src\n  WHERE alpha > 0\n  GROUP BY alpha, beta, gamma, delta, epsilon\n  ORDER BY alpha DESC, beta, epsilon;";
+    for (width, targets) in [
+        (-1, "alpha, beta, gamma, delta, epsilon"),
+        (0, "alpha,\n    beta,\n    gamma,\n    delta,\n    epsilon"),
+        (15, "alpha,\n    beta, gamma,\n    delta,\n    epsilon"),
+        (18, "alpha,\n    beta, gamma,\n    delta, epsilon"),
+        (20, "alpha, beta,\n    gamma, delta,\n    epsilon"),
+        (80, "alpha, beta, gamma, delta, epsilon"),
+    ] {
+        let sql = format!("SELECT pg_get_viewdef('wrap_q'::regclass::oid, {width}::integer)");
+        assert_eq!(
+            session.execute(&sql).unwrap().rows,
+            vec![vec![SqlValue::String(format!(" SELECT {targets}{suffix}"))]],
+            "{sql}"
+        );
+    }
+    for (width, expected) in [
+        (17, " SELECT \"é\",\n    beta\n   FROM src;"),
+        (18, " SELECT \"é\", beta\n   FROM src;"),
+    ] {
+        let sql = format!("SELECT pg_get_viewdef('unicode_q'::regclass::oid, {width}::integer)");
+        assert_eq!(
+            session.execute(&sql).unwrap().rows,
+            vec![vec![SqlValue::String(expected.to_string())]],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn postgres_pg_get_viewdef_distinguishes_default_and_pretty_operator_layout() {
+    let (_dir, mut db) = empty_test_db();
+    let mut session = SqlSession::new(&mut db);
+    for statement in [
+        "CREATE TABLE vd_ops_src(a int, b int, c int, d bool)",
+        "CREATE VIEW vd_ops AS SELECT a + b * c AS product, b FROM vd_ops_src
+         WHERE (a > 0 OR b > 1) AND NOT c = 2",
+        "CREATE VIEW vd_tests AS SELECT b FROM vd_ops_src
+         WHERE a IS NULL OR d IS NOT TRUE OR a IS DISTINCT FROM b",
+    ] {
+        session.execute(statement).unwrap();
+    }
+
+    let plain = " SELECT (a + (b * c)) AS product,\n    b\n   FROM vd_ops_src\n  WHERE (((a > 0) OR (b > 1)) AND (NOT (c = 2)));";
+    let pretty = " SELECT a + b * c AS product,\n    b\n   FROM vd_ops_src\n  WHERE (a > 0 OR b > 1) AND NOT c = 2;";
+    for (sql, expected) in [
+        ("SELECT pg_get_viewdef('vd_ops'::regclass)", plain),
+        ("SELECT pg_get_viewdef('vd_ops'::regclass, false)", plain),
+        ("SELECT pg_get_viewdef('vd_ops'::text, false)", plain),
+        ("SELECT pg_get_viewdef('vd_ops'::regclass, true)", pretty),
+        ("SELECT definition FROM pg_catalog.pg_views WHERE viewname = 'vd_ops'", plain),
+        (
+            "SELECT pg_get_viewdef('vd_tests'::regclass)",
+            " SELECT b\n   FROM vd_ops_src\n  WHERE ((a IS NULL) OR (d IS NOT TRUE) OR (a IS DISTINCT FROM b));",
+        ),
+    ] {
+        assert_eq!(
+            session.execute(sql).unwrap().rows,
+            vec![vec![SqlValue::String(expected.to_string())]],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
 fn postgres_pg_get_viewdef_renders_stored_and_virtual_view_definitions() {
     let (_dir, mut db) = empty_test_db();
     let mut session = SqlSession::new(&mut db);

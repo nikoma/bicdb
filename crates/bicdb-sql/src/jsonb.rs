@@ -4,7 +4,7 @@
 //! it does not recognize return `Ok(None)` so the evaluator can continue
 //! dispatching through the other function families.
 
-use crate::{JsonPathElement, PgJsonText, Result, SqlError, SqlValue};
+use crate::{JsonPathElement, PgJsonText, PgTimestamp, Result, SqlError, SqlValue};
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 use sqlparser::ast::{
     BinaryOperator, DataType, Expr, Function, FunctionArg, FunctionArgumentClause,
@@ -317,6 +317,10 @@ pub(crate) fn eval_json_function_value(name: &str, args: &[SqlValue]) -> Result<
             }
         }
         "json_array_length" | "jsonb_array_length" => json_array_length(name, args)?,
+        "json_typeof" | "jsonb_typeof" => {
+            expect_exact_args(name, args, 1)?;
+            crate::json_typeof_value(&args[0])
+        }
         "json_extract_path"
         | "json_extract_path_text"
         | "jsonb_extract_path"
@@ -358,13 +362,53 @@ pub(crate) fn eval_json_function_value(name: &str, args: &[SqlValue]) -> Result<
     Ok(Some(value))
 }
 
+/// PostgreSQL JSON uses an ISO date/time separator and at least hours and
+/// minutes in the numeric timezone offset, regardless of DateStyle.
+fn json_timestamp_text(value: &str, pg_type: &str) -> Result<Option<String>> {
+    let text = match pg_type {
+        "timestamp" => PgTimestamp::from_postgres_text(value, false)
+            .map_err(|error| crate::eval::postgres_timestamp_input_error(value, error))?
+            .to_iso_text(false),
+        "timestamptz" => {
+            let timestamp = crate::eval::parse_timestamptz(value)
+                .map_err(|error| crate::eval::postgres_timestamptz_input_error(value, error))?;
+            crate::eval::render_timestamptz(timestamp)
+        }
+        _ => return Ok(None),
+    };
+    let Some((date, time)) = text.split_once(' ') else {
+        return Ok(Some(text)); // infinity and -infinity
+    };
+    let (clock, era) = time
+        .strip_suffix(" BC")
+        .map_or((time, ""), |clock| (clock, " BC"));
+    let minutes = if pg_type == "timestamptz"
+        && clock
+            .rfind(['+', '-'])
+            .is_some_and(|sign| clock.len() - sign == 3)
+    {
+        ":00"
+    } else {
+        ""
+    };
+    Ok(Some(format!("{date}T{clock}{minutes}{era}")))
+}
+
 pub(crate) fn eval_json_function_call_value(
     function: &Function,
     args: &[SqlValue],
+    argument_types: &[Option<String>],
 ) -> Result<Option<SqlValue>> {
     let name = function.name.to_string().to_ascii_lowercase();
     let bare_name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
-    let normalized_args = normalize_jsonb_literal_arguments(function, bare_name, args)?
+    if let ("to_json" | "to_jsonb", [SqlValue::String(value)], [Some(pg_type)]) =
+        (bare_name, args, argument_types)
+    {
+        if let Some(text) = json_timestamp_text(value, pg_type)? {
+            return eval_json_function_value(bare_name, &[SqlValue::String(text)]);
+        }
+    }
+    let normalized_args = normalize_json_literal_arguments(function, bare_name, args)?
         .or_else(|| numeric_arguments_as_json_numbers(function, bare_name, args));
     let args = normalized_args.as_deref().unwrap_or(args);
     if bare_name.ends_with("_encoding_error") {
@@ -540,11 +584,31 @@ fn numeric_json_expr(expr: &Expr) -> bool {
     args.len() == 2 && args.first().is_some_and(numeric_json_expr)
 }
 
-fn normalize_jsonb_literal_arguments(
+fn normalize_json_literal_arguments(
     function: &Function,
     name: &str,
     args: &[SqlValue],
 ) -> Result<Option<Vec<SqlValue>>> {
+    let introspection_input = match name {
+        "json_array_length" | "json_typeof" => Some("json"),
+        "jsonb_array_length" | "jsonb_typeof" => Some("jsonb"),
+        _ => None,
+    };
+    if let Some(target) = introspection_input {
+        // Each of these functions has one JSON argument type. Unknown string
+        // literals invoke that type's input function before evaluation.
+        let expressions = crate::function_arg_list(function);
+        if let [SqlValue::String(raw)] = args {
+            if expressions
+                .first()
+                .is_some_and(crate::is_string_literal_expr)
+            {
+                return crate::cast_value_to_pg_type(SqlValue::String(raw.clone()), target)
+                    .map(|value| Some(vec![value]));
+            }
+        }
+        return Ok(None);
+    }
     let jsonb_positions: &[usize] = match name {
         "jsonb_insert" | "jsonb_set" | "jsonb_set_lax" => &[0, 2],
         "jsonb_contains" | "jsonb_contained" | "jsonb_concat" | "jsonb_cmp" | "jsonb_eq"
@@ -1104,23 +1168,26 @@ fn sql_value_to_json_text(value: &SqlValue) -> String {
 
 fn json_array_length(name: &str, args: &[SqlValue]) -> Result<SqlValue> {
     expect_exact_args(name, args, 1)?;
-    match &args[0] {
-        SqlValue::Null => Ok(SqlValue::Null),
-        SqlValue::JsonText(value) => match value.parsed() {
-            JsonValue::Array(values) => Ok(SqlValue::Int(values.len() as i64)),
-            _ => Err(data_error(
-                "22023",
-                "cannot get array length of a non-array",
-            )),
-        },
-        SqlValue::Json(json) if json.is_array() => {
-            Ok(SqlValue::Int(json.as_array().map_or(0, Vec::len) as i64))
+    let json = match &args[0] {
+        SqlValue::Null => return Ok(SqlValue::Null),
+        SqlValue::JsonText(value) => value.parsed(),
+        SqlValue::Json(value) => &**value,
+        _ => {
+            let target = if name == "json_array_length" {
+                "json"
+            } else {
+                "jsonb"
+            };
+            return Err(argument_type_error(name, 1, target));
         }
-        SqlValue::Json(_) => Err(data_error(
+    };
+    match json {
+        JsonValue::Array(values) => Ok(SqlValue::Int(values.len() as i64)),
+        JsonValue::Object(_) => Err(data_error(
             "22023",
             "cannot get array length of a non-array",
         )),
-        _ => Err(argument_type_error(name, 1, "jsonb")),
+        _ => Err(data_error("22023", "cannot get array length of a scalar")),
     }
 }
 
@@ -1912,6 +1979,7 @@ pub(crate) fn sql_value_to_json(value: &SqlValue) -> JsonValue {
         SqlValue::JsonText(value) => value.parsed().clone(),
         SqlValue::Json(value) => (**value).clone(),
         SqlValue::Geometry(value) => JsonValue::String(value.to_wkt()),
+        SqlValue::PgGeometric(value) => JsonValue::String(value.to_postgres_text()),
         SqlValue::Composite(value) => JsonValue::Object(
             value
                 .fields

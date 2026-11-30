@@ -1338,6 +1338,7 @@ impl BicDb {
     /// recovers them through the page WAL rather than the segment log.
     pub(crate) fn apply_record_writes_to_paged(
         &self,
+        commit_seq: u64,
         writes_by_collection: &BTreeMap<&str, Vec<&TxWrite>>,
         deferred_page_commit: Option<&mut Option<bicdb_page::Lsn>>,
     ) -> Result<Option<bicdb_page::Xid>> {
@@ -1359,7 +1360,7 @@ impl BicDb {
                 Ok((
                     collection,
                     writes,
-                    self.paged_durable_index_defs(collection)?,
+                    self.paged_durable_index_defs(collection, commit_seq)?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1436,11 +1437,13 @@ impl BicDb {
     pub(crate) fn paged_durable_index_defs(
         &self,
         collection: &str,
+        commit_seq: u64,
     ) -> Result<Vec<PagedDurableIndexDef>> {
         if self.paged_records.is_none() {
             return Ok(Vec::new());
         }
-        self.indexes
+        let mut definitions = self
+            .indexes
             .values()
             .filter_map(|state| {
                 let state = state.read();
@@ -1472,7 +1475,11 @@ impl BicDb {
                         })
                     })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(ready) = self.ready_private_index_for_write(collection, commit_seq)? {
+            definitions.push(ready);
+        }
+        Ok(definitions)
     }
 
     /// Run `apply` against the paged store inside one transaction, committing on
@@ -1599,6 +1606,48 @@ impl BicDb {
         let pre = Arc::new(move |pk: &str| paged.get_physical_record(&pre_snapshot, &physical, pk))
             as PagedStubFetch;
         Some(PagedApplyCtx { xid, post, pre })
+    }
+
+    /// Prove that a ServerPaged collection's resolved storage prefix has
+    /// no row heads. Shared allocator pages and WAL have no per-collection
+    /// owner. This does not measure a nonempty prefix or count its live rows.
+    pub fn paged_collection_has_no_row_heads(&self, collection: &str) -> Result<bool> {
+        self.check_recovery_state()?;
+        let Some(paged) = self.paged_records.as_ref() else {
+            return Ok(false);
+        };
+        if !self.collections.contains_key(collection) || paged.raw_row_capability_issued() {
+            return Ok(false);
+        }
+        Ok(!paged.collection_has_row_heads(collection)?)
+    }
+
+    /// Physical length of the collection's embedded append segment. Paged
+    /// stores share their heap across collections and have no such segment.
+    /// A collection with only WAL-backed rows has zero segment bytes until
+    /// checkpoint materializes them.
+    pub fn embedded_collection_size_bytes(&self, collection: &str) -> Result<Option<u64>> {
+        self.check_recovery_state()?;
+        let Some(state) = self.collections.get(collection) else {
+            return Ok(None);
+        };
+        if self.paged_records.is_some() {
+            return Ok(None);
+        }
+        let path = self.segment_path(collection);
+        // Check the frame count and file in this order. Checkpoint publishes the
+        // count after writing the segment.
+        let state = state.read();
+        match fs::metadata(path) {
+            Ok(metadata) => Ok(Some(metadata.len())),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && state.segment_frame_count == 0 =>
+            {
+                Ok(Some(0))
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn stats(&self) -> Result<DbStats> {

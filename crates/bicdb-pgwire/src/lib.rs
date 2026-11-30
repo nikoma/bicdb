@@ -9,6 +9,7 @@ pub use delegation::{set_user_delegation_policy, DelegationPolicy};
 mod server_cluster;
 pub use server_cluster::PgWireCluster;
 pub(crate) use server_cluster::*;
+mod extended_transaction;
 mod function_call;
 mod query_exec;
 mod routine_outcome_trace;
@@ -25,9 +26,12 @@ mod error_position;
 mod protocol_wire;
 pub(crate) use protocol_wire::*;
 mod checkpoint_driver;
+mod concurrent_index;
 pub mod connectors;
 mod distribution_controller;
 mod embedded_ha;
+mod postgres_fdw_route;
+pub mod postgres_fdw_transport;
 pub use distribution_controller::BalancedDistributionHostService;
 mod high_availability;
 pub use embedded_ha::{EmbeddedHaDatabase, HaWriterLease};
@@ -90,17 +94,18 @@ use bicdb_core::{
 };
 use bicdb_sql::{
     copy_cluster_role_catalog, ensure_primary_key_indexes, ensure_unique_constraint_indexes,
-    format_pg_lsn, infer_parameter_types, infer_query_result_column_metadata,
-    infer_query_result_columns_for_describe, infer_query_result_types, is_role_membership_ddl,
-    parse_database_ddl, parse_pg_canonical_special, parse_transaction_control_for_profile,
-    pg_type_from_data_type, postgres_jsonb_text, routine_exception_counts_snapshot,
-    split_sql_statements, DatabaseDdl, PgBinaryCodec, PgBitString, PgCanonicalValue, PgDate,
-    PgFloat8, PgGeometric, PgInterval, PgIpAddress, PgMacAddress, PgNetwork, PgNetworkKind,
-    PgNumeric, PgPoint, PgRange, PgRangeBound, PgSnapshot, PgTime, PgTimeTz, PgTimestamp,
-    PgTsQuery, PgTsVector, PreparedStatementCatalog, PreparedStatementCatalogEntry,
-    PreparedStatementCatalogScope, SqlError, SqlErrorField, SqlResult, SqlRowStream, SqlSession,
-    SqlSessionCatalogCache, SqlSessionDdlUndoLog, SqlSessionGucState, SqlSessionRuntime, SqlValue,
-    TransactionControl, POSTGRES_COMPATIBILITY_VERSION, POSTGRES_COMPATIBILITY_VERSION_NUM,
+    format_pg_lsn, infer_query_result_column_metadata,
+    infer_query_result_columns_for_describe_with_session, infer_query_result_types,
+    is_role_membership_ddl, parse_database_ddl, parse_pg_canonical_special,
+    parse_transaction_control_for_profile, pg_type_from_data_type, postgres_jsonb_text,
+    routine_exception_counts_snapshot, split_sql_statements, DatabaseDdl, PgBinaryCodec,
+    PgBitString, PgCanonicalValue, PgDate, PgFloat8, PgGeometric, PgInterval, PgIpAddress,
+    PgMacAddress, PgNetwork, PgNetworkKind, PgNumeric, PgPoint, PgRange, PgRangeBound, PgSnapshot,
+    PgTime, PgTimeTz, PgTimestamp, PgTsQuery, PgTsVector, PreparedStatementCatalog,
+    PreparedStatementCatalogEntry, PreparedStatementCatalogScope, SqlBackendActivity, SqlError,
+    SqlErrorField, SqlResult, SqlRowStream, SqlSession, SqlSessionCatalogCache,
+    SqlSessionDdlUndoLog, SqlSessionGucState, SqlSessionRuntime, SqlValue, TransactionControl,
+    POSTGRES_COMPATIBILITY_VERSION, POSTGRES_COMPATIBILITY_VERSION_NUM,
 };
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
@@ -947,12 +952,52 @@ pub struct ServerConnectionSnapshot {
     pub in_transaction: bool,
 }
 
+fn truncate_activity_text(value: &str, max_bytes: usize) -> &str {
+    let mut end = value.len().min(max_bytes);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+/// Permanent disconnect state is separate from the one-shot query
+/// cancellation token, which the protocol loop may clear at a boundary.
+#[derive(Debug)]
+struct BackendTermination {
+    requested: AtomicBool,
+    cancel: Arc<AtomicBool>,
+    socket: Arc<TcpStream>,
+}
+
+impl BackendTermination {
+    fn request(&self) -> bool {
+        if self.requested.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.cancel.store(true, Ordering::Release);
+        self.socket.shutdown(std::net::Shutdown::Both).is_ok()
+    }
+}
+
+#[derive(Debug)]
+struct RegisteredConnectionSnapshot {
+    operational: ServerConnectionSnapshot,
+    database: Option<String>,
+    application_name: String,
+    failed_transaction: bool,
+    delegation_protected: bool,
+    termination: Option<Arc<BackendTermination>>,
+}
+
+type ConnectionRegistry = Arc<Mutex<HashMap<u64, RegisteredConnectionSnapshot>>>;
+
 #[derive(Debug)]
 pub struct PgWireServer {
     path: PathBuf,
     auth_path: PathBuf,
     config: PgWireConfig,
     db: Arc<RwLock<BicDb>>,
+    postgres_fdw: OnceLock<Arc<postgres_fdw_transport::PgForeignRead>>,
     /// Optional distributed point router shared by all sessions on this
     /// gateway. Generic transport execution lives in `ClusterPointGateway`;
     /// pgwire sessions use these hooks to route and destination-fence work.
@@ -990,7 +1035,7 @@ pub struct PgWireServer {
     /// A handle to each session's socket, so `DROP DATABASE ... WITH (FORCE)`
     /// can terminate the database's other sessions, including idle ones
     /// blocked in a read.
-    terminable_sessions: Mutex<HashMap<u64, TcpStream>>,
+    terminable_sessions: Mutex<HashMap<u64, Arc<TcpStream>>>,
     /// Status of the connectors this server runs.
     connectors: connectors::ConnectorRegistry,
     active_connections_by_ip: Mutex<HashMap<IpAddr, usize>>,
@@ -1059,7 +1104,7 @@ pub struct PgWireServer {
     cursor_memory_bytes: AtomicUsize,
     spilled_to_disk_bytes: AtomicU64,
     last_checkpoint: Mutex<Option<i64>>,
-    connections: Mutex<HashMap<u64, ServerConnectionSnapshot>>,
+    connections: ConnectionRegistry,
     cancel_tokens: Mutex<HashMap<(i32, i32), Arc<AtomicBool>>>,
     /// Open `SUBSCRIBE` statements.
     live_subscriptions: AtomicU64,
@@ -1809,7 +1854,8 @@ fn handle_client_with_server_admitted(
             let _control_server = initialized.control_server;
             let mut stream = ClientStream::plain(initialized.stream);
             let mut state = initialized.state;
-            let result = handle_client_loop(&mut stream, &data_server, &mut state);
+            let result = handle_client_loop(&mut stream, &data_server, &mut state)
+                .and(extended_transaction::abort(&data_server, &mut state));
             cleanup_portals(&data_server, &mut state);
             // Unregistration is the RAII guard's job (it also covers the
             // panic and early-return paths this call never did).
@@ -1822,7 +1868,8 @@ fn handle_client_with_server_admitted(
             let _control_server = initialized.control_server;
             let mut stream = initialized.stream;
             let mut state = initialized.state;
-            let result = handle_client_loop(&mut stream, &data_server, &mut state);
+            let result = handle_client_loop(&mut stream, &data_server, &mut state)
+                .and(extended_transaction::abort(&data_server, &mut state));
             cleanup_portals(&data_server, &mut state);
             // Unregistration is the RAII guard's job (it also covers the
             // panic and early-return paths this call never did).
@@ -1863,7 +1910,7 @@ fn initialize_client_with_server_admitted(
     admission: ConnectionAdmission,
 ) -> Result<InitializedClient> {
     configure_accepted_socket(&stream);
-    let terminator = stream.try_clone().ok();
+    let terminator = stream.try_clone().ok().map(Arc::new);
     let mut stream = ClientStream::plain(stream);
     stream.set_nonblocking(false)?;
     let authentication_deadline = Instant::now() + server.config.authentication_timeout;
@@ -1894,10 +1941,7 @@ fn initialize_client_with_server_admitted(
     stream.set_read_deadline(None);
     stream.set_read_timeout(Some(Duration::from_millis(250)))?;
 
-    let data_server = match server.cluster.as_ref().and_then(Weak::upgrade) {
-        Some(cluster) => cluster.server_for_database(&startup.database)?,
-        None => server.clone(),
-    };
+    let data_server = startup.data_server;
 
     let security_context = startup.security_context;
     let mut state = ConnectionState::new_with_security_context(
@@ -1906,40 +1950,31 @@ fn initialize_client_with_server_admitted(
         Some(peer_addr.to_string()),
         security_context,
     );
+    state.database = Some(startup.database.clone());
     state
         .session_state
         .insert_session_guc("database".to_string(), startup.database.clone());
-    // Role defaults (ALTER ROLE ... SET) apply first; the client's startup
-    // parameters override them.
-    if let Ok(db) = data_server.read_db() {
-        if let Ok(settings) = bicdb_sql::role_session_settings(&db, &state.user) {
-            for (key, value) in settings {
-                if !bicdb_sql::is_protected_security_setting(&key) {
-                    state.session_state.insert_session_guc(key, value);
-                }
-            }
-        }
+    state.reported_application_name = startup
+        .session_gucs
+        .get("application_name")
+        .cloned()
+        .unwrap_or_default();
+    if let Some(path) = startup.session_gucs.get("search_path") {
+        state.reported_search_path = path.clone();
     }
-    // Merge startup-parameter GUCs without letting them override the
-    // authenticated identity seeded by ConnectionState::new.
-    for (key, value) in startup.session_gucs {
-        if !bicdb_sql::is_protected_security_setting(&key)
-            && !matches!(
-                key.as_str(),
-                "session_authorization"
-                    | "role"
-                    | "bicdb.initial_session_authorization"
-                    | "bicdb.connection_client_address"
-                    | "bicdb.connection_client_host"
-                    | "bicdb.rls_check_as"
-                    | "bicdb_version"
-                    | "server_version"
-                    | "server_version_num"
-            )
-        {
-            state.session_state.insert_session_guc(key, value);
-        }
+    if let Some(style) = startup.session_gucs.get("datestyle") {
+        state.reported_date_style = style.clone();
     }
+    if let Some(style) = startup.session_gucs.get("intervalstyle") {
+        state.reported_interval_style = style.clone();
+    }
+    if let Some(zone) = startup.session_gucs.get("timezone") {
+        state.reported_time_zone = zone.clone();
+    }
+    if let Some(conforming) = startup.session_gucs.get("standard_conforming_strings") {
+        state.reported_standard_conforming_strings = conforming.clone();
+    }
+    state.session_state.set_startup_gucs(startup.session_gucs);
     state.session_state.insert_session_guc(
         "server_version".to_string(),
         data_server.config.postgres_server_version.clone(),
@@ -1963,6 +1998,14 @@ fn initialize_client_with_server_admitted(
         peer_addr.ip().to_string(),
     );
     state.cancel_token = cancel_token;
+    state.backend_termination = terminator.as_ref().map(|socket| {
+        Arc::new(BackendTermination {
+            requested: AtomicBool::new(false),
+            cancel: Arc::clone(&state.cancel_token),
+            socket: Arc::clone(socket),
+        })
+    });
+
     data_server
         .connections
         .lock()
@@ -2123,7 +2166,8 @@ async fn handle_client_async_with_admission(
             let _control_server = initialized.control_server;
             let mut stream = ClientStream::plain(initialized.stream);
             let mut state = initialized.state;
-            let result = handle_client_loop(&mut stream, &data_server, &mut state);
+            let result = handle_client_loop(&mut stream, &data_server, &mut state)
+                .and(extended_transaction::abort(&data_server, &mut state));
             cleanup_portals(&data_server, &mut state);
             // Unregistration is the RAII guard's job (it also covers the
             // panic and early-return paths this call never did).
@@ -2138,7 +2182,8 @@ async fn handle_client_async_with_admission(
             let _control_server = initialized.control_server;
             let mut stream = initialized.stream;
             let mut state = initialized.state;
-            let result = handle_client_loop(&mut stream, &data_server, &mut state);
+            let result = handle_client_loop(&mut stream, &data_server, &mut state)
+                .and(extended_transaction::abort(&data_server, &mut state));
             cleanup_portals(&data_server, &mut state);
             // Unregistration is the RAII guard's job (it also covers the
             // panic and early-return paths this call never did).
@@ -2184,7 +2229,14 @@ async fn handle_plain_client_async(
         // Push-style LISTEN/NOTIFY delivery: pending notifications are
         // written while the connection is idle (the read below polls at
         // 250ms), so a listening client wakes without issuing a query.
-        if let Err(error) = flush_notifications_async(&mut stream, &server, connection_id).await {
+        if let Err(error) = flush_notifications_async(
+            &mut stream,
+            &server,
+            connection_id,
+            state.as_ref().is_some_and(|state| state.in_transaction),
+        )
+        .await
+        {
             result = Err(error);
             break;
         }
@@ -2241,6 +2293,10 @@ async fn handle_plain_client_async(
             let mut client_stream = ClientStream::plain(std_stream);
             let mut keep_open = true;
             for (tag, payload) in messages {
+                if message_state.termination_requested() {
+                    keep_open = false;
+                    break;
+                }
                 message_state.observe_request(payload.len());
                 enforce_connection_memory(&message_state, &server_for_message.config)?;
                 server_for_message
@@ -2290,6 +2346,7 @@ async fn handle_plain_client_async(
     }
 
     if let Some(state) = state.as_mut() {
+        result = result.and(extended_transaction::abort(&server, state));
         cleanup_portals(&server, state);
     }
     // Unregistration happens when `_registration` drops.
@@ -2302,10 +2359,11 @@ async fn handle_plain_client_async(
 fn drain_checked_notifications(
     server: &PgWireServer,
     connection_id: u64,
+    defer_public: bool,
 ) -> Result<Vec<(String, String, i32)>> {
     server.tx_log.check_recovery_state()?;
     let pending = match server.notifications.lock() {
-        Ok(mut bus) => bus.drain(connection_id),
+        Ok(mut bus) => bus.drain(connection_id, defer_public),
         Err(_) => return Ok(Vec::new()),
     };
     server.tx_log.check_recovery_state()?;
@@ -2317,6 +2375,29 @@ mod notification_fence_tests {
     use super::*;
 
     #[test]
+    fn busy_listener_retains_public_events_while_private_events_pass() {
+        let mut bus = NotificationBus::default();
+        let listener = 4;
+        bus.listen(listener, "zebra");
+        bus.listen(listener, "alpha");
+        bus.listen(listener, "zebra");
+        assert_eq!(bus.listening_channels(listener), vec!["zebra", "alpha"]);
+
+        bus.notify("zebra", "first public", 12);
+        assert!(bus.notify_private_batch(listener, "zebra", vec!["private".into()]));
+        bus.notify("alpha", "public broker", 0);
+        assert_eq!(
+            bus.drain(listener, true),
+            vec![("zebra".into(), "private".into(), 0)]
+        );
+        bus.unlisten(listener, Some("alpha"));
+        assert_eq!(
+            bus.drain(listener, false),
+            vec![("zebra".into(), "first public".into(), 12)]
+        );
+    }
+
+    #[test]
     fn queued_notification_is_refused_after_durability_failure() {
         let dir = tempfile::tempdir().unwrap();
         let server = PgWireServer::open(dir.path(), PgWireConfig::default()).unwrap();
@@ -2325,7 +2406,12 @@ mod notification_fence_tests {
             bus.listen(7, "business");
             bus.notify("business", "committed row", 1);
         }
-        assert_eq!(drain_checked_notifications(&server, 7).unwrap().len(), 1);
+        assert_eq!(
+            drain_checked_notifications(&server, 7, false)
+                .unwrap()
+                .len(),
+            1
+        );
         server
             .notifications
             .lock()
@@ -2337,13 +2423,13 @@ mod notification_fence_tests {
             .durability_health_for_test()
             .record_failure("test.notification_fence", &"injected");
         assert!(matches!(
-            drain_checked_notifications(&server, 7),
+            drain_checked_notifications(&server, 7, false),
             Err(PgWireError::BicDb(
                 bicdb_core::BicDbError::WriteFailed { .. }
             ))
         ));
         assert!(matches!(
-            drain_checked_notifications(&server, 8),
+            drain_checked_notifications(&server, 8, false),
             Err(PgWireError::BicDb(
                 bicdb_core::BicDbError::WriteFailed { .. }
             ))
@@ -2355,8 +2441,9 @@ async fn flush_notifications_async(
     stream: &mut TokioTcpStream,
     server: &PgWireServer,
     connection_id: u64,
+    defer_public: bool,
 ) -> Result<()> {
-    let pending = drain_checked_notifications(server, connection_id)?;
+    let pending = drain_checked_notifications(server, connection_id, defer_public)?;
     if pending.is_empty() {
         return Ok(());
     }
@@ -2504,7 +2591,7 @@ fn handle_client_loop(
 ) -> Result<()> {
     let mut last_activity = Instant::now();
     loop {
-        if server.is_shutdown_requested() {
+        if server.is_shutdown_requested() || state.termination_requested() {
             let _ = stream.flush();
             cleanup_portals(server, state);
             return Ok(());
@@ -2512,7 +2599,7 @@ fn handle_client_loop(
         // Push-style LISTEN/NOTIFY delivery: pending notifications are
         // written while the connection is idle (the read below polls on a
         // timeout), so a listening client wakes without issuing a query.
-        flush_notifications(stream, server, state.connection_id)?;
+        flush_notifications(stream, server, state)?;
         let (tag, payload) = match read_frontend_message(stream, server.config.max_request_bytes)? {
             FrontendMessageRead::Message(tag, payload) => {
                 last_activity = Instant::now();
@@ -2570,6 +2657,27 @@ fn handle_frontend_message(
     tag: u8,
     payload: Vec<u8>,
 ) -> Result<bool> {
+    let result = handle_frontend_message_inner(stream, server, state, tag, payload);
+    if state.discard_until_sync || !matches!(result, Ok(true)) {
+        let rollback = extended_transaction::abort(server, state);
+        return match result {
+            Ok(keep_open) => rollback.map(|()| keep_open),
+            Err(error) => Err(error),
+        };
+    }
+    result
+}
+
+fn handle_frontend_message_inner(
+    stream: &mut ClientStream,
+    server: &Arc<PgWireServer>,
+    state: &mut ConnectionState,
+    tag: u8,
+    payload: Vec<u8>,
+) -> Result<bool> {
+    if state.termination_requested() {
+        return Ok(false);
+    }
     // Float results are written with the connection's extra_float_digits
     // (a SET inside this message updates it for the rest of the message).
     let _float_digits = bicdb_sql::ExtraFloatDigitsScope::enter(
@@ -2608,6 +2716,7 @@ fn handle_frontend_message(
                     }
                     if extended {
                         state.discard_until_sync = true;
+                        extended_transaction::abort(server, state)?;
                     } else {
                         // ReadyForQuery follows the client's CopyDone or CopyFail.
                         state.copy_in_discarding = true;
@@ -2637,14 +2746,18 @@ fn handle_frontend_message(
                 });
                 match result {
                     Ok(QueryFlow::Complete) if !extended => {
+                        extended_transaction::finish(stream, server, state)?;
                         write_session_parameter_status(stream, state)?;
-                        flush_notifications(stream, server, state.connection_id)?;
+                        flush_notifications(stream, server, state)?;
                         ready_for_query_status(stream, state.transaction_status())?;
                     }
                     Ok(_) => {}
                     Err(error) => {
                         if state.implicit_simple_transaction {
                             rollback_open_transaction(server, state, None)?;
+                        }
+                        if !extended {
+                            extended_transaction::abort(server, state)?;
                         }
                         state.failed_queries += 1;
                         server.failed_queries.fetch_add(1, Ordering::SeqCst);
@@ -2655,6 +2768,7 @@ fn handle_frontend_message(
                         }
                         if extended {
                             state.discard_until_sync = true;
+                            extended_transaction::abort(server, state)?;
                         } else {
                             write_session_parameter_status(stream, state)?;
                             ready_for_query_status(stream, state.transaction_status())?;
@@ -2671,6 +2785,7 @@ fn handle_frontend_message(
                 error_response(stream, message)?;
                 if extended {
                     state.discard_until_sync = true;
+                    extended_transaction::abort(server, state)?;
                 } else {
                     ready_for_query_status(stream, state.transaction_status())?;
                 }
@@ -2698,6 +2813,7 @@ fn handle_frontend_message(
                 // A simple-query client sends no Sync: waiting for one hung the session.
                 if extended {
                     state.discard_until_sync = true;
+                    extended_transaction::abort(server, state)?;
                 } else {
                     ready_for_query_status(stream, state.transaction_status())?;
                 }
@@ -2746,6 +2862,7 @@ fn handle_frontend_message(
                     Err(error) => {
                         state.record_query_error(&server.config.sql_profile);
                         error_response_for_error(stream, &error)?;
+                        extended_transaction::abort(server, state)?;
                         ready_for_query_status(stream, state.transaction_status())?;
                         return Ok(true);
                     }
@@ -2775,29 +2892,44 @@ fn handle_frontend_message(
                         server.failed_queries.fetch_add(1, Ordering::SeqCst);
                         state.record_query_error(&server.config.sql_profile);
                         error_response_for_error(stream, &PgWireError::from(error))?;
+                        extended_transaction::abort(server, state)?;
                         ready_for_query_status(stream, state.transaction_status())?;
                         return Ok(true);
                     }
                 }
             };
             if sql_is_blank(query) {
-                flush_notifications(stream, server, state.connection_id)?;
+                extended_transaction::finish(stream, server, state)?;
+                flush_notifications(stream, server, state)?;
                 write_message(stream, b'I', &[])?;
                 ready_for_query_status(stream, state.transaction_status())?;
                 return Ok(true);
             }
-            if let Some(tag) = try_listen_notify_statement(server, state, query)? {
-                flush_notifications(stream, server, state.connection_id)?;
-                command_complete(stream, tag)?;
-                ready_for_query_status(stream, state.transaction_status())?;
-                return Ok(true);
-            }
-
             let _ = bicdb_core::take_thread_commit_seq();
-            match execute_server_query(stream, server, state, query) {
+            let single_first_statement = state.implicit_extended_transaction
+                == Some(extended_transaction::Phase::Preparing)
+                && split_sql_statements(query).len() == 1;
+            let result = if single_first_statement {
+                extended_transaction::start_execution(server, state, query)
+            } else {
+                Ok(())
+            }
+            .and_then(|()| execute_server_query(stream, server, state, query))
+            .and_then(|flow| {
+                if matches!(flow, QueryFlow::Complete) {
+                    extended_transaction::finish(stream, server, state)?;
+                    if !state.in_transaction
+                        && !bicdb_sql::oracle::is_oracle_profile(&server.config.sql_profile)
+                    {
+                        cleanup_portals(server, state);
+                    }
+                }
+                Ok(flow)
+            });
+            match result {
                 Ok(QueryFlow::Complete) => {
                     write_session_parameter_status(stream, state)?;
-                    flush_notifications(stream, server, state.connection_id)?;
+                    flush_notifications(stream, server, state)?;
                     ready_for_query_status(stream, state.transaction_status())?;
                 }
                 Ok(QueryFlow::CopyInStarted) => {}
@@ -2805,6 +2937,7 @@ fn handle_frontend_message(
                     state.failed_queries += 1;
                     server.failed_queries.fetch_add(1, Ordering::SeqCst);
                     state.record_query_error(&server.config.sql_profile);
+                    extended_transaction::abort(server, state)?;
                     log_failed_query(server, state, Some(query), &error);
                     error_response_for_query_error(stream, &error, Some(query))?;
                     write_session_parameter_status(stream, state)?;
@@ -2828,6 +2961,7 @@ fn handle_frontend_message(
                 server.failed_queries.fetch_add(1, Ordering::SeqCst);
                 state.record_query_error(&server.config.sql_profile);
                 state.discard_until_sync = true;
+                extended_transaction::abort(server, state)?;
                 log_failed_query(server, state, parse_payload_sql(&payload), &error);
                 error_response_for_query_error(stream, &error, parse_payload_sql(&payload))?;
                 if error.closes_connection() {
@@ -2835,22 +2969,18 @@ fn handle_frontend_message(
                 }
             }
         },
-        b'B' => match bind_message_for_connection(&payload, server, state).and_then(
-            |(portal_name, portal, has_parameters, statement_name)| {
-                acquire_postgres_statement_snapshot(server, state, None, || {
-                    has_parameters
-                        || bicdb_sql::postgres_parse_requires_snapshot(&portal.source_sql)
-                })?;
-                Ok((portal_name, portal, has_parameters, statement_name))
-            },
-        ) {
+        b'B' => match bind_message_for_connection(&payload, server, state) {
             Ok((portal_name, portal, has_parameters, statement_name)) => {
                 if !statement_name.is_empty() {
                     state
                         .prepared_catalog
                         .record_plan(&statement_name, !has_parameters);
                 }
-                state.portals.insert(portal_name, portal);
+                if let Some(previous) = state.portals.insert(portal_name, portal) {
+                    if previous.stream.is_some() {
+                        server.unregister_cursor_memory(previous.registered_stream_memory);
+                    }
+                }
                 bind_complete(stream)?;
             }
             Err(error) => {
@@ -2862,6 +2992,7 @@ fn handle_frontend_message(
                     state.record_query_error(&server.config.sql_profile);
                 }
                 state.discard_until_sync = true;
+                extended_transaction::abort(server, state)?;
                 log_failed_query(server, state, None, &error);
                 error_response_for_error(stream, &error)?;
                 if error.closes_connection() {
@@ -2876,6 +3007,7 @@ fn handle_frontend_message(
                 state.failed_queries += 1;
                 server.failed_queries.fetch_add(1, Ordering::SeqCst);
                 state.discard_until_sync = true;
+                extended_transaction::abort(server, state)?;
                 let sql = describe_payload_sql(&payload, state);
                 log_failed_query(server, state, sql.as_deref(), &error);
                 error_response_for_error(stream, &error)?;
@@ -2888,7 +3020,9 @@ fn handle_frontend_message(
             let source_sql = portal_source_sql_from_execute_payload(&payload, state);
             if let Some((sql, _)) = portal_sql_and_formats_from_execute_payload(&payload, state) {
                 if parse_copy_statement(&sql)?.is_some() {
-                    match execute_server_query(stream, server, state, &sql) {
+                    match extended_transaction::start_execution(server, state, &sql)
+                        .and_then(|()| execute_server_query(stream, server, state, &sql))
+                    {
                         Ok(QueryFlow::CopyInStarted) => {
                             if let Some(copy) = state.copy_in.as_mut() {
                                 copy.extended = true;
@@ -2900,6 +3034,7 @@ fn handle_frontend_message(
                             server.failed_queries.fetch_add(1, Ordering::SeqCst);
                             state.record_query_error(&server.config.sql_profile);
                             state.discard_until_sync = true;
+                            extended_transaction::abort(server, state)?;
                             log_failed_query(server, state, source_sql.as_deref(), &error);
                             error_response_for_query_error(stream, &error, source_sql.as_deref())?;
                             if error.closes_connection() {
@@ -2930,6 +3065,7 @@ fn handle_frontend_message(
                     server.failed_queries.fetch_add(1, Ordering::SeqCst);
                     state.record_query_error(&server.config.sql_profile);
                     state.discard_until_sync = true;
+                    extended_transaction::abort(server, state)?;
                     log_failed_query(server, state, source_sql.as_deref(), &error);
                     error_response_for_error(stream, &error)?;
                     if error.closes_connection() {
@@ -2968,12 +3104,18 @@ fn handle_frontend_message(
                     if suspended {
                         portal_suspended(stream)?;
                     }
+                    if !state.in_transaction
+                        && !bicdb_sql::oracle::is_oracle_profile(&server.config.sql_profile)
+                    {
+                        cleanup_portals(server, state);
+                    }
                 }
                 Err(error) => {
                     state.failed_queries += 1;
                     server.failed_queries.fetch_add(1, Ordering::SeqCst);
                     state.record_query_error(&server.config.sql_profile);
                     state.discard_until_sync = true;
+                    extended_transaction::abort(server, state)?;
                     log_failed_query(server, state, source_sql.as_deref(), &error);
                     error_response_for_error(stream, &error)?;
                     if error.closes_connection() {
@@ -2983,6 +3125,18 @@ fn handle_frontend_message(
             }
         }
         b'S' => {
+            if let Err(error) = extended_transaction::finish(stream, server, state) {
+                log_failed_query(server, state, None, &error);
+                error_response_for_error(stream, &error)?;
+                if error.closes_connection() {
+                    return Ok(false);
+                }
+            }
+            if !state.in_transaction
+                && !bicdb_sql::oracle::is_oracle_profile(&server.config.sql_profile)
+            {
+                cleanup_portals(server, state);
+            }
             state.discard_until_sync = false;
             // A statement executed at Bind/Describe time but never Executed
             // still committed: hold ReadyForQuery for its synchronous standbys.
@@ -2994,12 +3148,14 @@ fn handle_frontend_message(
                 }
             }
             write_session_parameter_status(stream, state)?;
+            flush_notifications(stream, server, state)?;
             ready_for_query_status(stream, state.transaction_status())?;
         }
         b'C' => match close_message_with_server(&payload, server, state) {
             Ok(()) => close_complete(stream)?,
             Err(error) => {
                 state.discard_until_sync = true;
+                extended_transaction::abort(server, state)?;
                 error_response_for_error(stream, &error)?;
                 if error.closes_connection() {
                     return Ok(false);
@@ -3010,6 +3166,7 @@ fn handle_frontend_message(
         b'X' => return Ok(false),
         _ => {
             state.discard_until_sync = true;
+            extended_transaction::abort(server, state)?;
             error_response(
                 stream,
                 "BicDB pgwire does not support this frontend message yet",
@@ -3249,8 +3406,12 @@ struct ConnectionState {
     replica_tx_watermark: Option<Instant>,
     delegation_challenge: Option<String>,
     delegated_identity: Option<delegation::DelegatedIdentity>,
+    /// A pooled connection may retain a delegate's session-level settings
+    /// after the transaction restores the gateway identity.
+    activity_delegation_protected: bool,
     connection_id: u64,
     user: String,
+    database: Option<String>,
     security_context: Option<SecurityContext>,
     peer_addr: Option<String>,
     connected_at: i64,
@@ -3262,6 +3423,7 @@ struct ConnectionState {
     /// The current transaction was opened by a multi-statement Simple Query
     /// and has not been promoted to an explicit block by BEGIN.
     implicit_simple_transaction: bool,
+    implicit_extended_transaction: Option<extended_transaction::Phase>,
     failed_transaction: bool,
     oracle_error_recovered: bool,
     discard_until_sync: bool,
@@ -3277,10 +3439,10 @@ struct ConnectionState {
     /// Trigger `pg_notify` notifications of the open transaction, delivered
     /// to listeners when it commits.
     tx_notifications: Vec<(String, String)>,
-    /// LISTEN/UNLISTEN ran inside the open transaction block.
-    tx_listen_changed: bool,
-    tx_shared_role_ddl: Vec<String>,
-    committed_shared_role_ddl: Vec<String>,
+    /// LISTEN/UNLISTEN actions, applied in statement order at commit.
+    tx_subscription_changes: Vec<SubscriptionChange>,
+    tx_shared_role_ddl: Vec<SharedCatalogStatement>,
+    committed_shared_role_ddl: Vec<SharedCatalogStatement>,
     savepoints: Vec<SavepointMark>,
     active_request_bytes: usize,
     prepared: FxHashMap<String, PreparedStatement>,
@@ -3288,6 +3450,9 @@ struct ConnectionState {
     portals: FxHashMap<String, Portal>,
     session_state: SqlSessionGucState,
     reported_interval_style: String,
+    reported_application_name: String,
+    reported_search_path: String,
+    reported_date_style: String,
     reported_time_zone: String,
     reported_standard_conforming_strings: String,
     catalog_cache: SqlSessionCatalogCache,
@@ -3300,11 +3465,18 @@ struct ConnectionState {
     /// protocol messages.
     copy_in_discarding: bool,
     cancel_token: Arc<AtomicBool>,
+    backend_termination: Option<Arc<BackendTermination>>,
     // Highest commit_seq this connection has committed. Used as the snapshot
     // floor for subsequent transactions so the connection reads — and does not
     // spuriously self-conflict against — its own writes while the contiguous
     // visibility watermark lags concurrent commits.
     last_commit_seq: u64,
+}
+
+#[derive(Debug)]
+enum SubscriptionChange {
+    Listen(String),
+    Unlisten(Option<String>),
 }
 
 #[derive(Clone, Debug)]
@@ -3317,6 +3489,8 @@ struct SavepointMark {
     /// `SqlSessionDdlUndoLog::fresh_relation_count` at the savepoint.
     fresh_relations_len: usize,
     shared_role_ddl_len: usize,
+    notifications_len: usize,
+    subscription_changes_len: usize,
     large_objects: bicdb_sql::SqlLargeObjectSavepoint,
     session_state: SqlSessionGucState,
 }
@@ -3392,8 +3566,10 @@ impl ConnectionState {
             replica_tx_watermark: None,
             delegation_challenge: None,
             delegated_identity: None,
+            activity_delegation_protected: false,
             connection_id,
             user,
+            database: None,
             security_context,
             peer_addr,
             connected_at: unix_timestamp(),
@@ -3403,6 +3579,7 @@ impl ConnectionState {
             failed_queries: 0,
             in_transaction: false,
             implicit_simple_transaction: false,
+            implicit_extended_transaction: None,
             failed_transaction: false,
             oracle_error_recovered: false,
             discard_until_sync: false,
@@ -3413,7 +3590,7 @@ impl ConnectionState {
             tx_write_tables: FxHashSet::default(),
             tx_fixed_snapshot: false,
             tx_notifications: Vec::new(),
-            tx_listen_changed: false,
+            tx_subscription_changes: Vec::new(),
             tx_shared_role_ddl: Vec::new(),
             committed_shared_role_ddl: Vec::new(),
             savepoints: Vec::new(),
@@ -3423,6 +3600,9 @@ impl ConnectionState {
             portals: FxHashMap::default(),
             session_state: SqlSessionGucState::from_session_gucs(session_gucs),
             reported_interval_style: "postgres".into(),
+            reported_application_name: String::new(),
+            reported_search_path: bicdb_sql::search_path::DEFAULT_SEARCH_PATH.into(),
+            reported_date_style: "ISO, MDY".into(),
             reported_time_zone: "UTC".into(),
             reported_standard_conforming_strings: "on".into(),
             catalog_cache: SqlSessionCatalogCache::default(),
@@ -3430,21 +3610,36 @@ impl ConnectionState {
             pending_notices: Vec::new(),
             copy_in_discarding: false,
             cancel_token: Arc::new(AtomicBool::new(false)),
+            backend_termination: None,
             last_commit_seq: 0,
         }
     }
 
-    fn snapshot(&self) -> ServerConnectionSnapshot {
-        ServerConnectionSnapshot {
-            connection_id: self.connection_id,
-            user: self.user.clone(),
-            peer_addr: self.peer_addr.clone(),
-            connected_at: self.connected_at,
-            last_query_at: self.last_query_at,
-            active_query: self.active_query.clone(),
-            queries_executed: self.queries_executed,
-            failed_queries: self.failed_queries,
-            in_transaction: self.in_transaction,
+    fn snapshot(&self) -> RegisteredConnectionSnapshot {
+        RegisteredConnectionSnapshot {
+            operational: ServerConnectionSnapshot {
+                connection_id: self.connection_id,
+                user: self.user.clone(),
+                peer_addr: self.peer_addr.clone(),
+                connected_at: self.connected_at,
+                last_query_at: self.last_query_at,
+                active_query: self.active_query.clone(),
+                queries_executed: self.queries_executed,
+                failed_queries: self.failed_queries,
+                in_transaction: self.in_transaction,
+            },
+            database: self.database.clone(),
+            failed_transaction: self.failed_transaction,
+            delegation_protected: self.activity_delegation_protected,
+            termination: self.backend_termination.clone(),
+            application_name: truncate_activity_text(
+                self.session_state
+                    .session_gucs()
+                    .get("application_name")
+                    .map_or("", String::as_str),
+                63,
+            )
+            .to_owned(),
         }
     }
 
@@ -3521,8 +3716,23 @@ impl ConnectionState {
             .tx_shared_role_ddl
             .iter()
             .chain(&self.committed_shared_role_ddl)
-            .map(String::len)
+            .map(SharedCatalogStatement::memory_estimate)
             .sum::<usize>();
+        let notifications = notification_memory_estimate(&self.tx_notifications);
+        let subscription_changes = self
+            .tx_subscription_changes
+            .iter()
+            .map(|change| match change {
+                SubscriptionChange::Listen(channel)
+                | SubscriptionChange::Unlisten(Some(channel)) => channel.len(),
+                SubscriptionChange::Unlisten(None) => 0,
+            })
+            .sum::<usize>()
+            .saturating_add(
+                self.tx_subscription_changes
+                    .len()
+                    .saturating_mul(std::mem::size_of::<SubscriptionChange>()),
+            );
         let session_state = self.session_state.memory_estimate();
         // Savepoints share the connection's setting maps until one changes.
         let mut counted = FxHashSet::default();
@@ -3540,6 +3750,8 @@ impl ConnectionState {
             .saturating_add(portals)
             .saturating_add(buffered)
             .saturating_add(shared_role_ddl)
+            .saturating_add(notifications)
+            .saturating_add(subscription_changes)
             .saturating_add(savepoints)
             .saturating_add(session_state)
             .saturating_add(copy_in)
@@ -3547,9 +3759,24 @@ impl ConnectionState {
             .saturating_add(self.catalog_cache.large_object_retained_bytes())
     }
 
+    fn termination_requested(&self) -> bool {
+        self.backend_termination
+            .as_ref()
+            .is_some_and(|backend| backend.requested.load(Ordering::Acquire))
+    }
+
     fn take_cancel_request(&self) -> bool {
         self.cancel_token.swap(false, Ordering::SeqCst)
     }
+}
+
+fn notification_memory_estimate(notifications: &[(String, String)]) -> usize {
+    notifications.iter().fold(0, |memory, (channel, payload)| {
+        memory
+            .saturating_add(std::mem::size_of::<(String, String)>())
+            .saturating_add(channel.len())
+            .saturating_add(payload.len())
+    })
 }
 
 struct ParsedStatementMessage {
@@ -3743,7 +3970,7 @@ fn execute_server_query(
             )?;
         } else {
             let result =
-                execute_server_sql_with_options_normalized(server, state, sql, &normalized, true)?;
+                execute_server_sql_normalized(server, state, sql, &normalized, true, true)?;
             write_session_parameter_status(stream, state)?;
             let source_sql = normalized.starts_with("select ").then_some(sql);
             write_query_result(
@@ -4303,36 +4530,46 @@ fn write_session_parameter_status(
     stream: &mut ClientStream,
     state: &mut ConnectionState,
 ) -> Result<()> {
-    let style = state
-        .session_state
-        .session_gucs()
-        .get("intervalstyle")
-        .map(String::as_str)
-        .unwrap_or("postgres");
-    if style != state.reported_interval_style {
-        parameter_status(stream, "IntervalStyle", style)?;
-        state.reported_interval_style = style.to_string();
-    }
-    let timezone = state
-        .session_state
-        .session_gucs()
-        .get("timezone")
-        .map(String::as_str)
-        .unwrap_or("UTC");
-    if timezone != state.reported_time_zone {
-        parameter_status(stream, "TimeZone", timezone)?;
-        state.reported_time_zone = timezone.to_string();
-    }
-    // Clients lex statements by this setting, so they must hear its changes.
-    let conforming = state
-        .session_state
-        .session_gucs()
-        .get("standard_conforming_strings")
-        .map(String::as_str)
-        .unwrap_or("on");
-    if conforming != state.reported_standard_conforming_strings {
-        parameter_status(stream, "standard_conforming_strings", conforming)?;
-        state.reported_standard_conforming_strings = conforming.to_string();
+    let gucs = state.session_state.session_gucs();
+    for (key, label, default, reported) in [
+        (
+            "intervalstyle",
+            "IntervalStyle",
+            "postgres",
+            &mut state.reported_interval_style,
+        ),
+        ("timezone", "TimeZone", "UTC", &mut state.reported_time_zone),
+        (
+            "application_name",
+            "application_name",
+            "",
+            &mut state.reported_application_name,
+        ),
+        (
+            "search_path",
+            "search_path",
+            bicdb_sql::search_path::DEFAULT_SEARCH_PATH,
+            &mut state.reported_search_path,
+        ),
+        (
+            "datestyle",
+            "DateStyle",
+            "ISO, MDY",
+            &mut state.reported_date_style,
+        ),
+        // Clients lex statements by this setting, so they must hear its changes.
+        (
+            "standard_conforming_strings",
+            "standard_conforming_strings",
+            "on",
+            &mut state.reported_standard_conforming_strings,
+        ),
+    ] {
+        let value = gucs.get(key).map_or(default, String::as_str);
+        if value != reported.as_str() {
+            parameter_status(stream, label, value)?;
+            *reported = value.to_string();
+        }
     }
     Ok(())
 }
@@ -4343,6 +4580,42 @@ fn execute_sql_prepared_statement_query(
     sql: &str,
     normalized: &str,
 ) -> Result<Option<SqlPreparedStatementResult>> {
+    if normalized.starts_with("create ")
+        && normalized.contains("execute")
+        && !bicdb_sql::oracle::is_oracle_profile(&server.config.sql_profile)
+    {
+        if let Some(ctas) = bicdb_sql::PreparedCreateTableAs::parse(sql)? {
+            if state.failed_transaction {
+                return Err(PgWireError::InFailedTransaction);
+            }
+            let statements = Parser::parse_sql(&PostgreSqlDialect {}, ctas.execute_sql())
+                .map_err(|error| PgWireError::Sql(SqlError::InvalidSql(error.to_string())))?;
+            let [statement @ Statement::Execute { .. }] = statements.as_slice() else {
+                return Err(SqlError::InvalidSql(
+                    "CREATE TABLE AS requires one EXECUTE statement".into(),
+                )
+                .into());
+            };
+            let (name, prepared, args) = resolve_sql_execute(state, statement)?;
+            let literal_metadata = !ctas.with_data() && !args.is_empty();
+            let sql = if literal_metadata {
+                ctas.bind_metadata_literals(&prepared.sql, args, &prepared.param_type_oids)?
+            } else {
+                ctas.bind_select(&bind_resolved_sql_execute(server, prepared, args)?)?
+            };
+            let generic_plan = args.is_empty();
+            state.prepared_catalog.record_plan(&name, generic_plan);
+            let mut result = execute_server_sql_with_options(server, state, &sql, true)?;
+            if literal_metadata {
+                result.command_tag = Some("SELECT 0".into());
+            }
+            return Ok(Some(SqlPreparedStatementResult {
+                result,
+                source_sql: None,
+            }));
+        }
+    }
+
     let explain = normalized.starts_with("explain ")
         && find_top_level_keyword(normalized, "execute").is_some();
     if !(explain
@@ -4425,64 +4698,23 @@ fn execute_sql_prepared_statement_query(
                 source_sql: None,
             }))
         }
-        Statement::Execute {
-            name,
-            parameters,
-            has_parentheses: _,
-            immediate,
-            into,
-            using,
-            output,
-            default,
-        } => {
-            if *immediate || !into.is_empty() || !using.is_empty() || *output || *default {
-                return Err(PgWireError::Sql(SqlError::Unsupported(
-                    "unsupported EXECUTE statement variant".to_string(),
-                )));
-            }
-            let Some(name) = name else {
-                return Err(PgWireError::Sql(SqlError::InvalidSql(
-                    "EXECUTE requires a prepared statement name".to_string(),
-                )));
-            };
-            let name = sql_prepared_name_from_object(name)?;
-            let prepared = state.prepared.get(&name).cloned().ok_or_else(|| {
-                PgWireError::Sql(SqlError::coded_public(
-                    "26000",
-                    format!("prepared statement {name:?} does not exist"),
-                    None,
-                    None,
-                ))
-            })?;
-            if parameters.len() != prepared.param_type_oids.len() {
-                return Err(PgWireError::Sql(SqlError::InvalidSql(format!(
-                    "prepared statement {name:?} expects {} parameters, got {}",
-                    prepared.param_type_oids.len(),
-                    parameters.len()
-                ))));
-            }
-            let params = parameters
-                .iter()
-                .zip(prepared.param_type_oids.iter().copied())
-                .map(|(expr, oid)| sql_prepared_parameter(expr, oid))
-                .collect::<Result<Vec<_>>>()?;
-            let sql = match &prepared.oracle_host_block {
-                Some(block) => {
-                    let db = server.read_db_for_transaction_progress()?;
-                    block.bind(&db, &params)?
-                }
-                None => substitute_parameters(&prepared.sql, &params)?,
-            };
-            state.prepared_catalog.record_plan(&name, params.is_empty());
+        Statement::Execute { .. } => {
+            let bound = bind_sql_execute(server, state, statement)?;
+            state
+                .prepared_catalog
+                .record_plan(&bound.name, bound.generic_plan);
             let result = match explain_prefix {
-                Some(prefix) => {
-                    execute_server_sql_with_options(server, state, &format!("{prefix}{sql}"), true)?
-                }
-                None => execute_server_sql_with_options(server, state, &sql, true)?,
+                Some(prefix) => execute_server_sql_with_options(
+                    server,
+                    state,
+                    &format!("{prefix}{}", bound.sql),
+                    true,
+                )?,
+                None => execute_server_sql_with_options(server, state, &bound.sql, true)?,
             };
             Ok(Some(SqlPreparedStatementResult {
                 result,
-                source_sql: explain_prefix.is_none().then_some(prepared.sql),
+                source_sql: explain_prefix.is_none().then_some(bound.source_sql),
             }))
         }
         Statement::Deallocate { name, .. } => {
@@ -4500,6 +4732,92 @@ fn execute_sql_prepared_statement_query(
             }))
         }
         _ => Ok(None),
+    }
+}
+
+struct BoundSqlExecute {
+    name: String,
+    source_sql: String,
+    sql: String,
+    generic_plan: bool,
+}
+
+fn bind_sql_execute(
+    server: &PgWireServer,
+    state: &ConnectionState,
+    statement: &Statement,
+) -> Result<BoundSqlExecute> {
+    let (name, prepared, args) = resolve_sql_execute(state, statement)?;
+    Ok(BoundSqlExecute {
+        name,
+        source_sql: prepared.sql.clone(),
+        sql: bind_resolved_sql_execute(server, prepared, args)?,
+        generic_plan: args.is_empty(),
+    })
+}
+
+fn resolve_sql_execute<'a>(
+    state: &'a ConnectionState,
+    statement: &'a Statement,
+) -> Result<(String, &'a PreparedStatement, &'a [Expr])> {
+    let Statement::Execute {
+        name,
+        parameters,
+        has_parentheses: _,
+        immediate,
+        into,
+        using,
+        output,
+        default,
+    } = statement
+    else {
+        return Err(SqlError::InvalidSql("expected EXECUTE".into()).into());
+    };
+    if *immediate || !into.is_empty() || !using.is_empty() || *output || *default {
+        return Err(PgWireError::Sql(SqlError::Unsupported(
+            "unsupported EXECUTE statement variant".to_string(),
+        )));
+    }
+    let Some(name) = name else {
+        return Err(PgWireError::Sql(SqlError::InvalidSql(
+            "EXECUTE requires a prepared statement name".to_string(),
+        )));
+    };
+    let name = sql_prepared_name_from_object(name)?;
+    let prepared = state.prepared.get(&name).ok_or_else(|| {
+        PgWireError::Sql(SqlError::coded_public(
+            "26000",
+            format!("prepared statement {name:?} does not exist"),
+            None,
+            None,
+        ))
+    })?;
+    if parameters.len() != prepared.param_type_oids.len() {
+        return Err(PgWireError::Sql(SqlError::InvalidSql(format!(
+            "prepared statement {name:?} expects {} parameters, got {}",
+            prepared.param_type_oids.len(),
+            parameters.len()
+        ))));
+    }
+    Ok((name, prepared, parameters))
+}
+
+fn bind_resolved_sql_execute(
+    server: &PgWireServer,
+    prepared: &PreparedStatement,
+    args: &[Expr],
+) -> Result<String> {
+    let params = args
+        .iter()
+        .zip(prepared.param_type_oids.iter().copied())
+        .map(|(expr, oid)| sql_prepared_parameter(expr, oid))
+        .collect::<Result<Vec<_>>>()?;
+    match &prepared.oracle_host_block {
+        Some(block) => {
+            let db = server.read_db_for_transaction_progress()?;
+            Ok(block.bind(&db, &params)?)
+        }
+        None => substitute_parameters(&prepared.sql, &params),
     }
 }
 
@@ -4535,13 +4853,20 @@ fn register_sql_prepared_statement(
                     Some(&temp_schema),
                 )?;
                 let bound = bound.as_deref().unwrap_or(&sql);
-                let inferred = infer_parameter_types(&db, bound)?;
+                let inferred =
+                    bicdb_sql::infer_parameter_types_with_oids(&db, bound, &param_type_oids)?;
                 param_type_oids = resolve_parameter_type_oids(
                     &db,
                     std::mem::take(&mut param_type_oids),
                     inferred,
                 )?;
-                Ok(prepared_catalog_result_oids(&db, bound, &param_type_oids))
+                Ok(prepared_catalog_result_oids(
+                    &db,
+                    bound,
+                    &param_type_oids,
+                    &state.session_state,
+                    Some(&temp_schema),
+                ))
             })?;
         state.prepared_catalog.insert(
             name.clone(),
@@ -4736,6 +5061,7 @@ fn execute_server_sql_for_describe(server: &Arc<PgWireServer>, sql: &str) -> Res
         &SqlSessionGucState::default(),
         None,
         &mut SqlSessionCatalogCache::default(),
+        None,
     )
 }
 
@@ -4745,6 +5071,24 @@ fn execute_server_sql_for_describe_with_session(
     session_state: &SqlSessionGucState,
     security_context: Option<&SecurityContext>,
     catalog_cache: &mut SqlSessionCatalogCache,
+) -> Result<SqlResult> {
+    execute_server_sql_for_describe_with_temp(
+        server,
+        sql,
+        session_state,
+        security_context,
+        catalog_cache,
+        None,
+    )
+}
+
+fn execute_server_sql_for_describe_with_temp(
+    server: &Arc<PgWireServer>,
+    sql: &str,
+    session_state: &SqlSessionGucState,
+    security_context: Option<&SecurityContext>,
+    catalog_cache: &mut SqlSessionCatalogCache,
+    temp_schema: Option<&str>,
 ) -> Result<SqlResult> {
     let user = session_state
         .session_gucs()
@@ -4770,6 +5114,7 @@ fn execute_server_sql_for_describe_with_session(
         session_state,
         security_context,
         catalog_cache,
+        temp_schema,
     )?;
     bicdb_core::query_budget::observe(result.memory_estimate());
     bicdb_core::query_budget::check()?;
@@ -4782,6 +5127,7 @@ fn execute_server_sql_for_describe_inner(
     session_state: &SqlSessionGucState,
     security_context: Option<&SecurityContext>,
     catalog_cache: &mut SqlSessionCatalogCache,
+    temp_schema: Option<&str>,
 ) -> Result<SqlResult> {
     let _description = bicdb_sql::SqlDescriptionScope::enter();
     if let Some(result) = delegation::delegation_description(sql)? {
@@ -4794,7 +5140,12 @@ fn execute_server_sql_for_describe_inner(
         let db = server.read_db_for_transaction_progress()?;
         let description =
             catalog_cache.with_schema_cache(&db, || -> Result<Option<SqlResult>> {
-                if let Some(columns) = infer_query_result_columns_for_describe(&db, sql)? {
+                if let Some(columns) = infer_query_result_columns_for_describe_with_session(
+                    &db,
+                    sql,
+                    session_state.session_gucs(),
+                    temp_schema,
+                )? {
                     let (names, types): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
                     let mut result = SqlResult::empty(names).with_column_types(types);
                     if let Some(metadata) = infer_query_result_column_metadata(&db, sql)? {
@@ -5016,7 +5367,15 @@ fn execute_server_db_sql_for_state_inner(
             Some(slot)
         };
         let started = Instant::now();
-        let (result, pending, session_state, cache, independent, independent_sequence) = {
+        let (
+            result,
+            pending,
+            session_state,
+            cache,
+            independent,
+            independent_sequence,
+            mut notifications,
+        ) = {
             let db = server.read_db()?;
             let mut session = with_connection_guc_state(
                 sql_session_shared_for_server(server, &db),
@@ -5041,6 +5400,7 @@ fn execute_server_db_sql_for_state_inner(
             let pending = session.take_pending_transaction();
             let independent = session.last_statement_had_independent_execution();
             let independent_sequence = session.last_independent_commit_sequence();
+            let notifications = session.take_pending_notifications();
             let cache = session.into_catalog_cache();
             (
                 result,
@@ -5049,6 +5409,7 @@ fn execute_server_db_sql_for_state_inner(
                 cache,
                 independent,
                 independent_sequence,
+                notifications,
             )
         };
         catalog_cache = cache;
@@ -5095,6 +5456,11 @@ fn execute_server_db_sql_for_state_inner(
                 return Err(error.into());
             }
         };
+        if independent {
+            // The flat session journal cannot distinguish events from the
+            // separate transactions a procedure may already have ended.
+            notifications.clear();
+        }
         let Some(tx) = pending else {
             // Read-only / no buffered write: nothing to commit.
             state.session_state = session_state;
@@ -5102,6 +5468,7 @@ fn execute_server_db_sql_for_state_inner(
             if !read_only_candidate {
                 server.record_write_execution(duration_nanos_u64(started.elapsed()));
             }
+            deliver_notifications(server, state.connection_id, notifications);
             return Ok(res);
         };
         if tx.write_len() == 0 && tx.broker_publish_len() == 0 && !tx.has_deferred_hooks() {
@@ -5112,22 +5479,35 @@ fn execute_server_db_sql_for_state_inner(
             // values revert while session-scoped values persist.
             state.session_state.commit_transaction();
             state.catalog_cache = catalog_cache;
+            // A successful notification-only statement needs no data commit.
+            deliver_notifications(server, state.connection_id, notifications);
             return Ok(res);
         }
         ensure_server_writable(server)?;
         // An autocommit statement's deferred constraint triggers fire at its
         // commit, which is here.
-        let mut tx =
-            match crate::sql_parsing::drain_deferred_trigger_hooks(server, state, cancellation, tx)
-                .and_then(|tx| {
-                    crate::sql_parsing::apply_temp_on_commit_hooks(server, state, cancellation, tx)
-                }) {
-                Ok(tx) => tx,
-                Err(error) => {
-                    state.session_state = session_state;
-                    return Err(error);
-                }
-            };
+        let mut tx = match crate::sql_parsing::drain_deferred_trigger_hooks(
+            server,
+            state,
+            cancellation,
+            tx,
+            &mut notifications,
+        )
+        .and_then(|tx| {
+            crate::sql_parsing::apply_temp_on_commit_hooks(
+                server,
+                state,
+                cancellation,
+                tx,
+                &mut notifications,
+            )
+        }) {
+            Ok(tx) => tx,
+            Err(error) => {
+                state.session_state = session_state;
+                return Err(error);
+            }
+        };
         res.notices.append(&mut state.pending_notices);
         // Serialize the WAL frames off the serial commit critical section.
         let phase_exec = started.elapsed();
@@ -5157,6 +5537,7 @@ fn execute_server_db_sql_for_state_inner(
                 // visible once the commit is durable, never before.
                 if durability.is_ok() {
                     tx.finalize_committed_broker_outbox();
+                    deliver_notifications(server, state.connection_id, notifications);
                 }
                 let finalization = tx.finalize_committed_memory_jobs();
                 commit_phase_trace(
@@ -5273,19 +5654,46 @@ pub(crate) fn deliver_notifications(
     connection_id: u64,
     notifications: Vec<(String, String)>,
 ) {
-    if notifications.is_empty() {
+    publish_notification_transaction(server, connection_id, Vec::new(), notifications);
+}
+
+fn publish_notification_transaction(
+    server: &PgWireServer,
+    connection_id: u64,
+    changes: Vec<SubscriptionChange>,
+    notifications: Vec<(String, String)>,
+) {
+    if changes.is_empty() && notifications.is_empty() {
         return;
     }
-    // PostgreSQL delivers a transaction's identical (channel, payload) pairs
-    // once, in the order they were first sent.
-    let mut seen = std::collections::HashSet::new();
+    // PostgreSQL commits subscription changes before publishing this
+    // transaction's notifications, regardless of their statement order.
     if let Ok(mut bus) = server.notifications.lock() {
+        for change in changes {
+            match change {
+                SubscriptionChange::Listen(channel) => bus.listen(connection_id, &channel),
+                SubscriptionChange::Unlisten(channel) => {
+                    bus.unlisten(connection_id, channel.as_deref())
+                }
+            }
+        }
+        // Deliver identical (channel, payload) pairs once, in send order.
+        let mut seen = std::collections::HashSet::new();
         for (channel, payload) in notifications {
             if seen.insert((channel.clone(), payload.clone())) {
                 bus.notify(&channel, &payload, connection_id as i32);
             }
         }
     }
+}
+
+fn publish_committed_notifications(server: &PgWireServer, state: &mut ConnectionState) {
+    publish_notification_transaction(
+        server,
+        state.connection_id,
+        std::mem::take(&mut state.tx_subscription_changes),
+        std::mem::take(&mut state.tx_notifications),
+    );
 }
 
 fn execute_server_transaction_sql(
@@ -5496,10 +5904,20 @@ fn with_connection_guc_state<'db>(
         .with_security_context(state.security_context.clone())
         .with_session_guc_state(state.session_state.clone())
         .with_snapshot_floor(state.last_commit_seq)
+        .with_host_subtransaction(!state.savepoints.is_empty())
+        .with_implicit_simple_batch(state.implicit_simple_transaction)
         .with_runtime(Arc::new(PgWireSqlRuntime {
             connection_id: state.connection_id,
             in_transaction: state.in_transaction,
+            caller_delegated: state.delegated_identity.is_some(),
+            caller_delegation_protected: state.activity_delegation_protected,
+            authenticated_role: state.user.clone(),
+            authenticated_transport: state.backend_termination.is_some(),
+            auth_path: server.auth_path.clone(),
             advisory_locks: Arc::clone(&server.advisory_locks),
+            notifications: Arc::clone(&server.notifications),
+            connections: Arc::clone(&server.connections),
+            cluster: server.cluster.clone(),
         }))
 }
 
@@ -5601,6 +6019,24 @@ fn execute_server_sql_with_options_normalized(
     sql: &str,
     normalized: &str,
     enforce_max_result_rows: bool,
+) -> Result<SqlResult> {
+    execute_server_sql_normalized(
+        server,
+        state,
+        sql,
+        normalized,
+        enforce_max_result_rows,
+        false,
+    )
+}
+
+fn execute_server_sql_normalized(
+    server: &Arc<PgWireServer>,
+    state: &mut ConnectionState,
+    sql: &str,
+    normalized: &str,
+    enforce_max_result_rows: bool,
+    standalone_simple_query: bool,
 ) -> Result<SqlResult> {
     let _prepared_catalog = PreparedStatementCatalogScope::enter(&state.prepared_catalog);
     if [
@@ -5738,12 +6174,18 @@ fn execute_server_sql_with_options_normalized(
     let started = Instant::now();
     // The session's statement_timeout (SET [LOCAL] statement_timeout) bounds
     // the statement together with the server/role limit; the shorter wins.
-    let timeout = match session_statement_timeout(state.session_state.session_gucs()) {
-        Some(session) if role_permit.timeout.is_zero() || session < role_permit.timeout => session,
-        _ => role_permit.timeout,
-    };
+    let gucs = state.session_state.session_gucs();
+    let session_timeout = session_timeout_duration(gucs, "statement_timeout")
+        .filter(|session| role_permit.timeout.is_zero() || *session <= role_permit.timeout);
+    let timeout = session_timeout.unwrap_or(role_permit.timeout);
     let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
+    let row_lock_timeout = if bicdb_sql::oracle::is_oracle_profile(&server.config.sql_profile) {
+        None
+    } else {
+        session_timeout_duration(gucs, "lock_timeout")
+    };
     let cancellation = CancellationToken::new(state.cancel_token.clone(), deadline)
+        .with_row_lock_timeout(row_lock_timeout)
         .with_wait_admission(_permit.observer());
     let transaction_control = if is_transaction_control_candidate(normalized) {
         Some(
@@ -5789,7 +6231,9 @@ fn execute_server_sql_with_options_normalized(
                 });
             }
             let mut result = SqlResult::command("BEGIN");
-            if !std::mem::take(&mut state.implicit_simple_transaction) {
+            let implicit_simple = std::mem::take(&mut state.implicit_simple_transaction);
+            let implicit_extended = std::mem::take(&mut state.implicit_extended_transaction);
+            if !implicit_simple && implicit_extended.is_none() {
                 result.notices.push(bicdb_sql::SqlNotice {
                     sqlstate: "25001".to_string(),
                     message: "there is already a transaction in progress".to_string(),
@@ -5867,7 +6311,9 @@ fn execute_server_sql_with_options_normalized(
         } else if let Some(command) = two_phase_command.clone() {
             two_phase::execute(server, state, command, &cancellation)
         } else if let Some(ending) = transaction_end {
-            let had_explicit_block = state.in_transaction && !state.implicit_simple_transaction;
+            let had_explicit_block = state.in_transaction
+                && !state.implicit_simple_transaction
+                && state.implicit_extended_transaction.is_none();
             if !had_explicit_block {
                 let command = match ending {
                     delegation::TransactionEnd::Commit { chain: true } => Some("COMMIT"),
@@ -5909,7 +6355,10 @@ fn execute_server_sql_with_options_normalized(
                 result.notices.push(no_explicit_transaction_warning());
             }
             if chain {
-                begin_buffered_transaction(server, state)?;
+                let committed_ddl = std::mem::take(&mut state.committed_shared_role_ddl);
+                let begin = begin_buffered_transaction(server, state);
+                state.committed_shared_role_ddl = committed_ddl;
+                begin?;
                 state
                     .session_state
                     .set_transaction_read_only_label(chain_read_only)?;
@@ -5941,6 +6390,21 @@ fn execute_server_sql_with_options_normalized(
         } else if state.failed_transaction {
             Err(PgWireError::InFailedTransaction)
         } else if let Some(result) = delegation::execute_delegation(server, state, sql)? {
+            Ok(result)
+        } else if let Some(result) = try_listen_notify_statement(server, state, sql, normalized)? {
+            Ok(result)
+        } else if let Some(result) =
+            concurrent_index::try_execute(server, state, sql, &cancellation)?
+        {
+            Ok(result)
+        } else if let Some(result) = postgres_fdw_route::try_execute(
+            server,
+            state,
+            sql,
+            normalized,
+            standalone_simple_query,
+            &cancellation,
+        )? {
             Ok(result)
         } else if state.in_transaction {
             if let Some(result) = execute_server_virtual_query_cancellable(
@@ -5984,7 +6448,21 @@ fn execute_server_sql_with_options_normalized(
         Ok(result) => result,
         Err(error) => {
             clear_active_query(server, state);
-            return classify_query_interrupt(server, state, error);
+            return classify_query_interrupt(server, state, error).map_err(|error| {
+                if matches!(error, PgWireError::QueryTimedOut)
+                    && session_timeout.is_some()
+                    && deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                    && !bicdb_sql::oracle::is_oracle_profile(&server.config.sql_profile)
+                {
+                    return SqlError::DataException {
+                        sqlstate: "57014",
+                        message: "canceling statement due to statement timeout".into(),
+                        data_type: None,
+                    }
+                    .into();
+                }
+                error
+            });
         }
     };
 
@@ -6003,7 +6481,38 @@ fn execute_server_sql_with_options_normalized(
             server.config.max_result_rows
         )));
     }
-    if let Err(error) = enforce_persistent_connection_memory(state, &server.config) {
+    let gucs = state.session_state.session_gucs();
+    let shared_role_ddl = shared_role_ddl_statements(sql)
+        .into_iter()
+        .map(|statement| {
+            let setting_capture = bicdb_sql::capture_current_catalog_setting(&statement, gucs)?;
+            let sql = bicdb_sql::resolve_role_setting_subject_for_replay(&statement, gucs)
+                .unwrap_or(statement);
+            Ok(SharedCatalogStatement {
+                sql,
+                setting_capture,
+            })
+        })
+        .collect::<std::result::Result<Vec<_>, SqlError>>();
+    let shared_role_ddl = match shared_role_ddl {
+        Ok(statements) => statements,
+        Err(error) => {
+            clear_active_query(server, state);
+            return classify_query_interrupt(server, state, error.into());
+        }
+    };
+    let pending_catalog_bytes = if state.in_transaction {
+        shared_role_ddl.iter().fold(0usize, |bytes, statement| {
+            bytes.saturating_add(statement.memory_estimate())
+        })
+    } else {
+        0
+    };
+    let persistent_bytes = state
+        .memory_estimate()
+        .saturating_sub(state.active_request_bytes)
+        .saturating_add(pending_catalog_bytes);
+    if let Err(error) = enforce_connection_memory_estimate(persistent_bytes, &server.config) {
         // A resource-limit error aborts the current SQL transaction. Restore
         // its session state now so the rejected mutation cannot keep the
         // connection above the cap and a following ROLLBACK can recover it.
@@ -6020,24 +6529,33 @@ fn execute_server_sql_with_options_normalized(
     if is_write_sql(&normalized) {
         server.writes_executed.fetch_add(1, Ordering::SeqCst);
     }
-    let shared_role_ddl = shared_role_ddl_statements(sql);
-    if normalized == "discard all" {
+    if result.command_tag.as_deref() == Some("DISCARD ALL") {
         state.prepared.clear();
         state.prepared_catalog.clear();
         state.portals.clear();
         state.catalog_cache = SqlSessionCatalogCache::default();
+        if let Ok(mut bus) = server.notifications.lock() {
+            bus.discard_listens(state.connection_id);
+        }
+        server
+            .advisory_locks
+            .unlock_all_session(state.connection_id);
     }
+    let mut committed = std::mem::take(&mut state.committed_shared_role_ddl);
     if state.in_transaction {
         state.tx_shared_role_ddl.extend(shared_role_ddl);
     } else {
-        let mut committed = std::mem::take(&mut state.committed_shared_role_ddl);
         committed.extend(shared_role_ddl);
-        if !committed.is_empty() {
-            let sql = committed.join(";\n");
-            sync_role_credentials_after_success(server, &sql);
-            if let Some(cluster) = server.cluster.as_ref().and_then(Weak::upgrade) {
-                cluster.sync_role_ddl(server, &sql)?;
-            }
+    }
+    if !committed.is_empty() {
+        let sql = committed
+            .iter()
+            .map(|statement| statement.sql.as_str())
+            .collect::<Vec<_>>()
+            .join(";\n");
+        sync_role_credentials_after_success(server, &sql);
+        if let Some(cluster) = server.cluster.as_ref().and_then(Weak::upgrade) {
+            cluster.sync_role_ddl(server, &committed)?;
         }
     }
     clear_active_query(server, state);

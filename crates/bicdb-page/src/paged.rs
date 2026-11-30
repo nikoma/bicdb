@@ -43,7 +43,9 @@ use crate::error::{PageError, Result};
 use crate::heap::{HeapFile, HeapOptions};
 use crate::lock::DirectoryLock;
 use crate::manager::{PageStore, PageStoreOptions, TailReclaimLimits, TailReclaimReport};
-use crate::mvcc::{RecoveredOutcome, Snapshot, TransactionTable, TxStatus, VersionHeader, Xid};
+use crate::mvcc::{
+    PinnedSnapshot, RecoveredOutcome, Snapshot, TransactionTable, TxStatus, VersionHeader, Xid,
+};
 use crate::page::PageId;
 use crate::pool::{
     BufferPool, BufferPoolOptions, BufferPoolSnapshot, ReadAheadLimits, ReadAheadStepReport,
@@ -1757,6 +1759,18 @@ impl PagedStore {
         self.transactions.latest_snapshot()
     }
 
+    /// Capture a detached read snapshot and retain its heap versions across
+    /// vacuum passes without opening a write transaction.
+    pub fn pin_latest_snapshot(&self) -> PinnedSnapshot {
+        self.transactions.pin_latest_snapshot()
+    }
+
+    /// Whether an active transaction or retention pin may still see state
+    /// before the exclusive XID boundary of a durable page snapshot.
+    pub fn has_snapshot_before(&self, snapshot_xmax: Xid) -> bool {
+        self.transactions.snapshot_retention_horizon() < snapshot_xmax
+    }
+
     pub fn transactions(&self) -> &TransactionTable {
         &self.transactions
     }
@@ -3233,7 +3247,7 @@ impl PagedStore {
         // other and must not interleave with `put` — or with readers.
         let _guard = self.write_lock.lock();
         let _structure = self.structure.write();
-        let oldest_active = self.transactions.oldest_in_progress_or_next();
+        let oldest_active = self.transactions.snapshot_retention_horizon();
 
         let mut report = VacuumReport {
             oldest_active,
@@ -3681,6 +3695,18 @@ impl PagedStore {
             }
         }
         Ok(())
+    }
+
+    /// Whether the durable tree has a key under this prefix. This sees
+    /// retained version heads even when no snapshot can read a live row.
+    pub fn has_key_with_prefix(&self, prefix: &[u8]) -> Result<bool> {
+        let _structure = self.structure.read();
+        Ok(self
+            .index
+            .range(prefix)?
+            .next()
+            .transpose()?
+            .is_some_and(|(key, _)| key.starts_with(prefix)))
     }
 
     /// A bounded cursor over visible rows, ascending by key, from `start`.
@@ -7007,6 +7033,38 @@ mod tests {
             Some(&b"original"[..]),
             "vacuum reclaimed a version an open snapshot still needed"
         );
+    }
+
+    #[test]
+    fn detached_snapshot_retains_a_version_deleted_by_a_late_commit() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let setup = store.begin();
+        store.put(setup, b"k", b"original").unwrap();
+        store.commit(setup).unwrap();
+
+        let deletes_late = store.begin();
+        let next_xid = store.transactions().next_xid();
+        let pinned = store.pin_latest_snapshot();
+        // Capturing a read view needs neither a writer XID nor an abort record.
+        assert_eq!(store.transactions().next_xid(), next_xid);
+        assert_eq!(store.transactions().in_progress(), vec![deletes_late]);
+        assert!(store.delete(deletes_late, b"k").unwrap());
+        store.commit(deletes_late).unwrap();
+
+        let report = store.vacuum(10_000).unwrap();
+        assert_eq!(report.oldest_active, deletes_late);
+        assert_eq!(
+            store.get_as_of(pinned.snapshot(), b"k").unwrap().as_deref(),
+            Some(&b"original"[..])
+        );
+        assert_eq!(store.get(b"k").unwrap(), None);
+
+        drop(pinned);
+        let report = store.vacuum(10_000).unwrap();
+        assert!(report.oldest_active > deletes_late);
+        assert!(report.versions_reclaimed > 0);
+        assert_eq!(store.get(b"k").unwrap(), None);
     }
 
     #[test]

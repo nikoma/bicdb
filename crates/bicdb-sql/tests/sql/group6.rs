@@ -201,6 +201,45 @@ fn rollback_restores_row_rewrites_from_alter_table_operations() {
 }
 
 #[test]
+fn postgres_truncate_rolls_back_multiple_delete_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute("CREATE TABLE truncate_chunks (id int PRIMARY KEY, name text UNIQUE)")
+        .unwrap();
+    session
+        .execute(
+            "INSERT INTO truncate_chunks SELECT n, n::text FROM generate_series(1, 1025) AS t(n)",
+        )
+        .unwrap();
+    session.execute("BEGIN").unwrap();
+    session.execute("TRUNCATE truncate_chunks").unwrap();
+    assert_eq!(
+        session
+            .execute("SELECT count(*) FROM truncate_chunks")
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::Int(0)]]
+    );
+    session.execute("ROLLBACK").unwrap();
+    assert_eq!(
+        session
+            .execute("SELECT count(*) FROM truncate_chunks")
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::Int(1025)]]
+    );
+    assert_eq!(
+        session
+            .execute("SELECT id FROM truncate_chunks WHERE name = '1025'")
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::Int(1025)]]
+    );
+}
+
+#[test]
 fn postgres_truncate_table_deletes_rows_transactionally_and_preserves_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = BicDb::open(dir.path()).unwrap();
@@ -2206,7 +2245,7 @@ fn alter_function_reset_all_validates_function_and_succeeds() {
 }
 
 #[test]
-fn plpgsql_functions_are_metadata_only_and_other_languages_return_stable_sqlstate() {
+fn plpgsql_routines_are_registered_and_missing_languages_return_undefined_object() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = BicDb::open(dir.path()).unwrap();
     let mut session = SqlSession::new(&mut db);
@@ -2231,14 +2270,67 @@ fn plpgsql_functions_are_metadata_only_and_other_languages_return_stable_sqlstat
         ]]
     );
 
+    for (statement, language) in [
+        (
+            "CREATE FUNCTION py_fn() RETURNS int LANGUAGE PLPYTHON3U AS 'return 1'",
+            "plpython3u",
+        ),
+        (
+            "CREATE PROCEDURE py_proc() LANGUAGE plpython3u AS 'pass'",
+            "plpython3u",
+        ),
+        (
+            r#"CREATE FUNCTION case_fn() RETURNS int LANGUAGE "PLPGSQL" AS 'BEGIN RETURN 1; END'"#,
+            "PLPGSQL",
+        ),
+        (
+            "CREATE FUNCTION case_fn() RETURNS int LANGUAGE 'PLPGSQL' AS 'BEGIN RETURN 1; END'",
+            "PLPGSQL",
+        ),
+    ] {
+        let error = session.execute(statement).unwrap_err();
+        assert_eq!(error.sqlstate(), "42704");
+        assert_eq!(
+            error.to_string(),
+            format!("language \"{language}\" does not exist")
+        );
+    }
     let error = session
-        .execute("CREATE FUNCTION py_fn() RETURNS int LANGUAGE plpythonu AS 'return 1'")
+        .execute("CREATE FUNCTION c_fn() RETURNS int LANGUAGE c AS 'libexample', 'entrypoint'")
         .unwrap_err();
     assert_eq!(error.sqlstate(), "0A000");
-    assert_eq!(
-        error.to_string(),
-        "unsupported SQL: procedural language plpythonu is not supported"
-    );
+}
+
+#[test]
+fn postgres_routine_language_literals_preserve_decoded_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+
+    for (name, language) in [
+        ("escaped_language", r"E'\x73ql'"),
+        ("dollar_language", "$lang$sql$lang$"),
+        ("unicode_language", r"U&'s\0071l'"),
+    ] {
+        session
+            .execute(&format!(
+                "CREATE FUNCTION {name}() RETURNS int AS 'SELECT 17' LANGUAGE {language}"
+            ))
+            .unwrap();
+        assert_eq!(
+            session.execute(&format!("SELECT {name}()")).unwrap().rows,
+            [[SqlValue::Int(17)]]
+        );
+    }
+    for language in ["E'SQL'", "$lang$SQL$lang$", r"U&'S\0051L'"] {
+        let error = session
+            .execute(&format!(
+                "CREATE PROCEDURE missing_language() AS 'SELECT 17' LANGUAGE {language}"
+            ))
+            .unwrap_err();
+        assert_eq!(error.sqlstate(), "42704");
+        assert_eq!(error.to_string(), "language \"SQL\" does not exist");
+    }
 }
 
 #[test]
@@ -3118,6 +3210,32 @@ fn postgres_keyless_partitioned_tables_use_hidden_internal_row_id() {
 }
 
 #[test]
+fn postgres_partition_index_only_rejects_missing_keys_from_the_legacy_fixture() {
+    let (_dir, mut db) = empty_test_db();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute(
+            "CREATE TABLE analytics_cycle_analytics_issue_stage_events
+             (id bigint, partition_id bigint NOT NULL, PRIMARY KEY(id, partition_id))
+             PARTITION BY HASH (partition_id)",
+        )
+        .unwrap();
+    let error = session
+        .execute(
+            "CREATE INDEX index_issue_stage_events_project_duration
+             ON ONLY analytics_cycle_analytics_issue_stage_events USING btree (
+               stage_event_hash_id, project_id, end_event_timestamp, issue_id, start_event_timestamp
+             ) WHERE (end_event_timestamp IS NOT NULL)",
+        )
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "42703");
+    assert_eq!(
+        error.postgres_message(),
+        "column \"stage_event_hash_id\" does not exist"
+    );
+}
+
+#[test]
 fn postgres_attach_partition_is_metadata_only() {
     let (_dir, mut db) = empty_test_db();
     let mut session = SqlSession::new(&mut db);
@@ -3128,14 +3246,18 @@ fn postgres_attach_partition_is_metadata_only() {
     session
         .execute(
             "CREATE TABLE analytics_cycle_analytics_issue_stage_events \
-             (id bigint, partition_id bigint NOT NULL, PRIMARY KEY(id, partition_id)) \
+             (id bigint, partition_id bigint NOT NULL, stage_event_hash_id bigint, project_id bigint,
+              end_event_timestamp timestamp, issue_id bigint, start_event_timestamp timestamp,
+              PRIMARY KEY(id, partition_id)) \
              PARTITION BY HASH (partition_id)",
         )
         .unwrap();
     session
         .execute(
             "CREATE TABLE gitlab_partitions_static.analytics_cycle_analytics_issue_stage_events_00 \
-             (id bigint, partition_id bigint NOT NULL, PRIMARY KEY(id, partition_id))",
+             (id bigint, partition_id bigint NOT NULL, stage_event_hash_id bigint, project_id bigint,
+              end_event_timestamp timestamp, issue_id bigint, start_event_timestamp timestamp,
+              PRIMARY KEY(id, partition_id))",
         )
         .unwrap();
     assert_eq!(
@@ -3221,15 +3343,15 @@ fn postgres_attach_partition_is_metadata_only() {
     );
     let index_metadata = session
         .execute(
-            "SELECT indexprs
+            "SELECT indpred
              FROM pg_catalog.pg_index
-             WHERE indexprs IS NOT NULL",
+             WHERE indexrelid = 'index_issue_stage_events_project_duration'::regclass",
         )
         .unwrap();
-    assert!(index_metadata.rows.iter().any(|row| {
-        row[0].to_cell().contains("stage_event_hash_id")
-            && row[0].to_cell().contains("end_event_timestamp IS NOT NULL")
-    }));
+    assert!(index_metadata
+        .rows
+        .iter()
+        .any(|row| { row[0].to_cell().contains("end_event_timestamp IS NOT NULL") }));
 
     assert_eq!(
         session

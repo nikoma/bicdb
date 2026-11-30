@@ -408,6 +408,8 @@ impl BicDb {
         let locked_keys = tx.locked_keys.get_mut().take_all();
         release_owned_write_locks(&self.write_locks, tx.id, &locked_keys);
         tx.state = TxState::Aborted;
+        tx.snapshot_export_lifetime.take();
+        tx.paged_snapshot.take();
         Ok(())
     }
 
@@ -1288,8 +1290,11 @@ impl BicDb {
         let mut persist_vector_dims = false;
         // Stage every collection and native index before publishing any resident
         // row, then commit the entire batch with a single page-WAL decision.
-        let paged_xid =
-            self.apply_record_writes_to_paged(writes_by_collection, deferred_page_commit)?;
+        let paged_xid = self.apply_record_writes_to_paged(
+            commit_seq,
+            writes_by_collection,
+            deferred_page_commit,
+        )?;
         for (&collection, writes) in writes_by_collection {
             let index_mutations =
                 index_mutations_by_collection
@@ -1546,8 +1551,9 @@ impl BicDb {
         let mut last_owner = None;
         let mut wait_edge: Option<wait_graph::WaitEdge<'_>> = None;
         let mut key_wait: Option<row_lock_waiters::KeyWait<'_>> = None;
+        let mut row_wait_cancellation = None;
         for attempt in 0..=max_attempts {
-            if let Some(cancellation) = cancellation {
+            if let Some(cancellation) = row_wait_cancellation.as_ref().or(cancellation) {
                 cancellation.check()?;
             }
             // Route to the key's shard; the check-then-insert stays atomic under
@@ -1584,6 +1590,10 @@ impl BicDb {
                     if attempt == max_attempts {
                         break;
                     }
+                    if attempt == 0 {
+                        row_wait_cancellation =
+                            cancellation.and_then(CancellationToken::start_row_lock_wait);
+                    }
                     // Optional graph policy avoids rejecting an acyclic wait
                     // solely because of transaction age. Keep one live edge
                     // per waiter/owner, replacing it if ownership changes.
@@ -1605,8 +1615,11 @@ impl BicDb {
                         drop(shard);
                         std::hint::spin_loop();
                     } else {
+                        let cancellation = row_wait_cancellation.as_ref().or(cancellation);
                         let wait = || {
                             let mut keep_waiting = true;
+                            let remaining =
+                                cancellation.and_then(CancellationToken::remaining_wait_time);
                             if notify_wait {
                                 if key_wait.is_none() {
                                     key_wait = self.write_locks.register_if_enabled(
@@ -1616,10 +1629,13 @@ impl BicDb {
                                     );
                                 }
                                 if let Some(wait) = &key_wait {
-                                    keep_waiting = wait.wait_for(&mut shard);
+                                    keep_waiting = wait.wait_for(&mut shard, remaining);
                                 } else {
-                                    self.write_locks.waiters[shard_idx]
-                                        .wait_for(&mut shard, Duration::from_micros(250));
+                                    let poll = Duration::from_micros(250);
+                                    self.write_locks.waiters[shard_idx].wait_for(
+                                        &mut shard,
+                                        remaining.map_or(poll, |remaining| poll.min(remaining)),
+                                    );
                                 }
                                 // Admission reacquisition must never hold the
                                 // shard needed by the lock owner's COMMIT.
@@ -1821,6 +1837,9 @@ impl BicDb {
             .filter(|(name, _)| indexes.iter().any(|definition| &definition.name == *name))
             .map(|(name, physical)| (name.clone(), physical.clone()))
             .collect();
+        for reservation in self.paged_concurrent_index_reservations.values() {
+            reservation.validate_catalog_binding(&indexes, &btree_bindings)?;
+        }
         let catalog = IndexCatalog {
             decimal_predicate_semantics_version: (self.decimal_predicates_current
                 && indexes.iter().any(decimal_predicate::affected))
@@ -1828,13 +1847,18 @@ impl BicDb {
             decimal_predicate_upgrade: self.decimal_predicate_upgrade.clone(),
             indexes,
             btree_bindings,
+            paged_concurrent_index_reservations: self
+                .paged_concurrent_index_reservations
+                .values()
+                .cloned()
+                .collect(),
         };
         let bytes = serde_json::to_vec_pretty(&catalog)?;
         write_sidecar(
             &self.path.join(DEFAULT_INDEX_CATALOG),
             FrameKind::Index,
             &bytes,
-            self.config.fsync,
+            self.config.fsync || !catalog.paged_concurrent_index_reservations.is_empty(),
             &self.encryption,
             "index_catalog",
             storage::FailClosed::Always(&self.durability),
@@ -2085,6 +2109,7 @@ impl BicDb {
             .values()
             .filter(|index| index.read().definition.collection == collection)
             .map(|index| index.read().definition.name.clone())
+            .filter(|name| !self.is_published_concurrent_sql_index(name))
             .collect::<Vec<_>>();
         let mut events = Vec::new();
         for name in names {

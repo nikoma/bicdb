@@ -1,6 +1,7 @@
 use super::{
     Dependencies, KeyRange, PendingCommit, ReadKeys, ReadScope, SnapshotSafety, WriteFootprint,
 };
+use crate::db::record_read_snapshot::{SnapshotSerializable, TransactionSnapshotExport};
 use crate::db::{
     BicDb, BicDbError, IndexDefinition, IndexKind, IndexRecordMutation, IndexValue, Result, RowId,
     Transaction,
@@ -66,6 +67,10 @@ pub(in crate::db) struct Registration {
 }
 
 impl Registration {
+    pub(in crate::db) fn is_active(&self) -> bool {
+        self.active
+    }
+
     fn retire(&mut self) {
         if self.active {
             self.registry.dependencies.lock().abort(self.id);
@@ -146,6 +151,19 @@ impl CommitRegistry<'_> {
 }
 
 impl BicDb {
+    fn require_local_postgres_serializable_authority(&self) -> Result<()> {
+        self.check_recovery_state()?;
+        if self.is_read_only_standby()
+            || self.config.require_commit_admission
+            || self.commit_admission.read().is_some()
+        {
+            return Err(BicDbError::Unsupported(
+                "PostgreSQL Serializable requires a writable local commit authority".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Re-register a prepared PostgreSQL Serializable transaction restored at
     /// open. Its read set was not persisted: it is taken to have read every
     /// collection, and to have written each of its rows under any index key.
@@ -257,6 +275,73 @@ impl Transaction {
         self.postgres_serializable.is_some()
     }
 
+    /// Import the exact read view and join SSI at the exporter's graph
+    /// snapshot. Using today's graph sequence would hide writes committed
+    /// after the exported view, including writes already absent from its rows.
+    pub fn adopt_postgres_serializable_snapshot(
+        &mut self,
+        exported: &TransactionSnapshotExport,
+        read_only: bool,
+        deferrable: bool,
+    ) -> Result<()> {
+        if self.statement_snapshot_acquired {
+            return Err(BicDbError::TransactionConflict(
+                "a snapshot can only be adopted before transaction access".into(),
+            ));
+        }
+        let source = exported.serializable.ok_or_else(|| {
+            BicDbError::Unsupported(
+                "a serializable transaction cannot import a snapshot from a non-serializable transaction".into(),
+            )
+        })?;
+        let source_read_only = match source {
+            SnapshotSerializable::Tracked { read_only } => read_only,
+            SnapshotSerializable::SafeReadOnly => true,
+        };
+        if source_read_only && !read_only {
+            return Err(BicDbError::Unsupported(
+                "a non-read-only serializable transaction cannot import a snapshot from a read-only transaction".into(),
+            ));
+        }
+        if read_only && deferrable {
+            return Err(BicDbError::Unsupported(
+                "a snapshot-importing transaction must not be READ ONLY DEFERRABLE".into(),
+            ));
+        }
+        // As for an ordinary Serializable acquisition, hold local commit
+        // admission through snapshot selection and graph registration.
+        let db = unsafe { self.db.as_ref() };
+        let _admission = db.serializable_commit_admission.write();
+        db.require_local_postgres_serializable_authority()?;
+        let registry = Arc::clone(&db.postgres_serializable);
+        let active = matches!(source, SnapshotSerializable::Tracked { .. });
+        if active {
+            let mut graph = registry.dependencies.lock();
+            let participant = graph
+                .participants
+                .get(&exported.exporter().0)
+                .filter(|p| p.committed.is_none() && !p.prepared);
+            let snapshot = participant.map(|p| p.snapshot).ok_or_else(|| {
+                BicDbError::TransactionConflict(
+                    "the exporting transaction is no longer active".into(),
+                )
+            })?;
+            self.adopt_read_snapshot(exported)?;
+            graph.register_snapshot(self.id.0, read_only, snapshot);
+        } else {
+            // The source has already established that this view is safe for
+            // a read-only participant. No graph history is needed for it.
+            self.adopt_read_snapshot(exported)?;
+        }
+        self.postgres_serializable = Some(Registration {
+            registry,
+            id: self.id.0,
+            read_only,
+            active,
+        });
+        Ok(())
+    }
+
     /// Pin and register a PostgreSQL Serializable snapshot at the first
     /// snapshot-requiring statement. A deferrable reader waits outside commit
     /// admission and retries before it can expose an unsafe snapshot.
@@ -278,15 +363,7 @@ impl Transaction {
             let registry = Arc::clone(&db.postgres_serializable);
             let candidate = {
                 let _admission = db.serializable_commit_admission.write();
-                db.check_recovery_state()?;
-                if db.is_read_only_standby()
-                    || db.config.require_commit_admission
-                    || db.commit_admission.read().is_some()
-                {
-                    return Err(BicDbError::Unsupported(
-                        "PostgreSQL Serializable requires a writable local commit authority".into(),
-                    ));
-                }
+                db.require_local_postgres_serializable_authority()?;
                 self.set_snapshot_isolation(true, floor)?;
                 // A preexisting session floor can equal the new watermark.
                 // Refresh the physical page snapshot even when the registered
@@ -297,7 +374,7 @@ impl Transaction {
                 self.paged_snapshot = db
                     .paged_records
                     .as_ref()
-                    .map(|paged| paged.latest_snapshot());
+                    .map(|paged| paged.pin_transaction_snapshot());
                 let mut graph = registry.dependencies.lock();
                 if deferrable && read_only {
                     Some(graph.begin_safe_snapshot(self.id.0))
@@ -461,7 +538,7 @@ impl Transaction {
                     collection,
                     &id,
                     self.snapshot_tx,
-                    &self.paged_snapshot,
+                    self.paged_read_snapshot(),
                 )?;
             let visible = match record {
                 Some(record) if crate::db::record_matches_index_predicate(&record, &index)? => {

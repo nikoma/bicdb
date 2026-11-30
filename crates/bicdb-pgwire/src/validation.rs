@@ -8,7 +8,7 @@ use crate::*;
 fn startup_custom_settings_preserve_values_and_libpq_backslash_escapes() {
     let params=HashMap::from([("options".into(),
         r"-c walknorth.phi_lookup_hmac_key=synthetic-key -capp.label=hello\ world -c app.path=C:\\fixture -c app.unicode=食事 -c search_path=public%2Ccare".into())]);
-    let settings = startup_session_gucs(&params);
+    let settings = startup_session_gucs(&params).unwrap();
     assert_eq!(
         settings
             .get("walknorth.phi_lookup_hmac_key")
@@ -35,9 +35,14 @@ fn startup_custom_settings_preserve_values_and_libpq_backslash_escapes() {
 
 #[test]
 fn startup_custom_settings_never_import_native_or_carrier_authority() {
-    let params=HashMap::from([("options".into(),
-        "-c app.safe=kept -c bicdb.rls_check_as=owner -c carrier.current_tenant=other -c bicdb.postgres_version_banner=on -c role=bicdb -c pg_catalog.flag=on".into())]);
-    let settings = startup_session_gucs(&params);
+    let params = HashMap::from([
+        ("options".into(),
+         "-c app.safe=kept -c bicdb.rls_check_as=owner -c carrier.current_tenant=other -c bicdb.postgres_version_banner=on -c role=bicdb -c pg_catalog.flag=on".into()),
+        ("carrier.current_tenant".into(), "other".into()),
+        ("bicdb.connection_client_address".into(), "203.0.113.1".into()),
+        ("session_authorization".into(), "bicdb".into()),
+    ]);
+    let settings = startup_session_gucs(&params).unwrap();
     assert_eq!(
         settings,
         HashMap::from([("app.safe".into(), "kept".into())])
@@ -2207,8 +2212,10 @@ mod tests {
     fn live_metadata_leader_bootstraps_and_promotes_a_new_learner() {
         let leader_root = tempfile::tempdir().unwrap();
         let learner_root = tempfile::tempdir().unwrap();
-        let leader_address = unused_loopback_address();
-        let learner_address = unused_loopback_address();
+        let leader_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let learner_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let leader_address = leader_listener.local_addr().unwrap().to_string();
+        let learner_address = learner_listener.local_addr().unwrap().to_string();
         let leader_id = bicdb_core::ClusterNodeId::new("n1").unwrap();
         let learner_id = bicdb_core::ClusterNodeId::new("n2").unwrap();
         let cluster_id = bicdb_core::ClusterId::new("metadata-bootstrap-cluster").unwrap();
@@ -2270,7 +2277,11 @@ mod tests {
             db.close().unwrap();
         }
         let leader_server = PgWireServer::open(leader_root.path(), pgwire.clone()).unwrap();
-        start_distribution_supervisor(Arc::clone(&leader_server), automatic_test_supervisor());
+        start_distribution_supervisor_on_listener(
+            Arc::clone(&leader_server),
+            automatic_test_supervisor(),
+            leader_listener,
+        );
         let election_deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if bicdb_core::MetadataConsensusStore::inspect(leader_root.path())
@@ -2373,7 +2384,11 @@ mod tests {
             .unwrap();
 
         let learner_server = PgWireServer::open(learner_root.path(), pgwire).unwrap();
-        start_distribution_supervisor(Arc::clone(&learner_server), automatic_test_supervisor());
+        start_distribution_supervisor_on_listener(
+            Arc::clone(&learner_server),
+            automatic_test_supervisor(),
+            learner_listener,
+        );
         let promotion_deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let leader_status =
@@ -4350,6 +4365,7 @@ fn jdbc_current_schema_startup_parameter_is_retained() {
     ]);
     assert_eq!(
         startup_session_gucs(&params)
+            .unwrap()
             .get("search_path")
             .map(String::as_str),
         Some("\"Application Schema\"")

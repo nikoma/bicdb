@@ -25,7 +25,12 @@ pub const ONLINE_BACKUP_EXTENT_FEATURE_FLAG: &str = "online_backup_extent_tracki
 pub const UNIQUE_NULLS_NOT_DISTINCT_FEATURE_FLAG: &str = "unique_nulls_not_distinct_v1";
 pub const ORACLE_INVALID_ROUTINES_FEATURE_FLAG: &str = "oracle_invalid_routines_v1";
 pub const SQL_CATALOG_INTENTS_FEATURE_FLAG: &str = "sql_catalog_intents_v1";
+pub(crate) const SQL_POSTGRES_FDW_WRAPPER_CATALOG_V1: &str = "sql_postgres_fdw_wrapper_catalog_v1";
+pub(crate) const SQL_POSTGRES_FDW_TABLE_CATALOG_V1: &str = "sql_postgres_fdw_table_catalog_v1";
+pub const SQL_SCOPED_RECYCLE_MOVE_V1_FEATURE_FLAG: &str = "sql_scoped_recycle_move_v1";
 pub const SQL_PARTITION_EXECUTION_V1_FEATURE_FLAG: &str = "sql_partition_execution_v1";
+pub const SQL_PARTITION_INDEX_V1_FEATURE_FLAG: &str = "sql_partition_index_v1";
+pub const SQL_TEXT_SEARCH_SYNONYM_V1_FEATURE_FLAG: &str = "sql_text_search_synonym_v1";
 /// Generic rename before-images require recovery beyond the recycle journal.
 pub const SQL_RENAME_INTENTS_FEATURE_FLAG: &str = "sql_rename_intents_v1";
 /// Node-local namespace lineage. Never replicate this as a portable schema
@@ -88,11 +93,197 @@ pub const NATIVE_JOINED_REMOTE_RECEIVE_V2_FEATURE_FLAG: &str = "native_joined_re
 pub const NATIVE_JOINED_REMOTE_IMAGE_FEATURE_FLAG: &str = "native_joined_remote_image_v1";
 /// Required companion provenance for genuine remote native DECISION.
 pub const NATIVE_REMOTE_JOINT_DECISION_FEATURE_FLAG: &str = "native_remote_joint_decision_v1";
+// An older writer can bypass the logical sequence immediately before
+// publishing or resuming an unfinished B-tree build.
+const PAGED_BTREE_BUILD_WRITER_FENCE: &str = "paged_btree_build_writer_fence_v1";
+pub(crate) const PAGED_CONCURRENT_INDEX_RESERVATION_V1: &str =
+    "paged_concurrent_index_reservation_v1";
+pub(crate) const PAGED_CONCURRENT_INDEX_BASELINE_V1: &str = "paged_concurrent_index_baseline_v1";
+pub(crate) const PAGED_CONCURRENT_INDEX_READY_V1: &str = "paged_concurrent_index_ready_v1";
+pub(crate) const PAGED_CONCURRENT_INDEX_VALIDATION_V1: &str =
+    "paged_concurrent_index_validation_v1";
+pub(crate) const PAGED_CONCURRENT_SQL_INDEX_IDENTITY_V1: &str =
+    "paged_concurrent_sql_index_identity_v1";
+pub(crate) const PAGED_CONCURRENT_SQL_INDEX_PUBLISHED_V1: &str =
+    "paged_concurrent_sql_index_published_v1";
+pub(crate) const PAGED_CONCURRENT_SQL_INDEX_DROP_V1: &str = "paged_concurrent_sql_index_drop_v1";
+pub(crate) const PAGED_ORDINARY_INDEX_CONCURRENT_DROP_V1: &str =
+    "paged_ordinary_index_concurrent_drop_v1";
+pub(crate) const PAGED_MANAGED_INDEX_REINDEX_V1: &str = "paged_managed_index_reindex_v1";
+
+pub(crate) fn enable_paged_btree_build_writer_fence(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_BTREE_BUILD_WRITER_FENCE,
+        "paged_btree_build_writer.format_fence",
+    )
+}
+
+pub(crate) fn enable_paged_concurrent_index_reservation(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_CONCURRENT_INDEX_RESERVATION_V1,
+        "paged_concurrent_index_reservation.format_fence",
+    )
+}
+
+pub(crate) fn enable_paged_concurrent_index_baseline(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_CONCURRENT_INDEX_BASELINE_V1,
+        "paged_concurrent_index_baseline.format_fence",
+    )
+}
+
+pub(crate) fn enable_paged_concurrent_index_ready(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_CONCURRENT_INDEX_READY_V1,
+        "paged_concurrent_index_ready.format_fence",
+    )
+}
+
+pub(crate) fn enable_paged_concurrent_index_validation(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_CONCURRENT_INDEX_VALIDATION_V1,
+        "paged_concurrent_index_validation.format_fence",
+    )
+}
+
+pub(crate) fn enable_paged_concurrent_sql_index_identity(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_CONCURRENT_SQL_INDEX_IDENTITY_V1,
+        "paged_concurrent_sql_index_identity.format_fence",
+    )
+}
+
+pub(crate) fn enable_paged_concurrent_sql_index_published(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_CONCURRENT_SQL_INDEX_PUBLISHED_V1,
+        "paged_concurrent_sql_index_published.format_fence",
+    )
+}
+
+pub(crate) fn enable_paged_concurrent_sql_index_drop(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_CONCURRENT_SQL_INDEX_DROP_V1,
+        "paged_concurrent_sql_index_drop.format_fence",
+    )
+}
+
+pub(crate) fn enable_paged_ordinary_index_concurrent_drop(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_ORDINARY_INDEX_CONCURRENT_DROP_V1,
+        "paged_ordinary_index_concurrent_drop.format_fence",
+    )
+}
+
+pub(crate) fn enable_paged_managed_index_reindex(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+) -> Result<()> {
+    enable_paged_index_feature(
+        root,
+        health,
+        PAGED_MANAGED_INDEX_REINDEX_V1,
+        "paged_managed_index_reindex.format_fence",
+    )
+}
+
+fn enable_paged_index_feature(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+    feature: &str,
+    operation: &'static str,
+) -> Result<()> {
+    let lock = feature_flags_lock(root);
+    let _guard = lock.lock();
+    let mut metadata = read_or_legacy_metadata(root)?;
+    validate_supported(&metadata)?;
+    metadata.feature_flags.insert(feature.into());
+    // Retry the durable fence even if a previous directory sync exposed it.
+    persist_metadata_with(root, &metadata, true, |path, bytes, fsync| {
+        storage::replace_durably(
+            path,
+            storage::ReplaceContents::Plain(bytes),
+            fsync,
+            operation,
+            storage::FailClosed::Always(health),
+        )
+    })
+}
+
+/// Node-local atomic same-name B-tree binding. Older readers can follow the
+/// superseded alias file, so they must refuse a database using this operation.
+const PAGED_BTREE_REINDEX_V1_FEATURE_FLAG: &str = "paged_btree_reindex_v1";
+
+pub(crate) fn enable_paged_btree_reindex(root: &Path) -> Result<()> {
+    enable_feature_flags(root, &[PAGED_BTREE_REINDEX_V1_FEATURE_FLAG])
+}
+
 const KNOWN_FEATURE_FLAGS: &[&str] = &[
+    PAGED_BTREE_REINDEX_V1_FEATURE_FLAG,
+    PAGED_BTREE_BUILD_WRITER_FENCE,
+    PAGED_CONCURRENT_INDEX_RESERVATION_V1,
+    PAGED_CONCURRENT_INDEX_BASELINE_V1,
+    PAGED_CONCURRENT_INDEX_READY_V1,
+    PAGED_CONCURRENT_INDEX_VALIDATION_V1,
+    PAGED_CONCURRENT_SQL_INDEX_IDENTITY_V1,
+    PAGED_CONCURRENT_SQL_INDEX_PUBLISHED_V1,
+    PAGED_CONCURRENT_SQL_INDEX_DROP_V1,
+    PAGED_ORDINARY_INDEX_CONCURRENT_DROP_V1,
+    PAGED_MANAGED_INDEX_REINDEX_V1,
+    SQL_POSTGRES_FDW_WRAPPER_CATALOG_V1,
+    SQL_POSTGRES_FDW_TABLE_CATALOG_V1,
+    SQL_CITEXT_HEAP_V1_FEATURE_FLAG,
+    SQL_CITEXT_BTREE_V1_FEATURE_FLAG,
     NATIVE_JOINED_REMOTE_IMAGE_FEATURE_FLAG,
     NATIVE_REMOTE_JOINT_DECISION_FEATURE_FLAG,
     NATIVE_JOINED_REMOTE_RECEIVE_V2_FEATURE_FLAG,
     SQL_PARTITION_EXECUTION_V1_FEATURE_FLAG,
+    SQL_PARTITION_INDEX_V1_FEATURE_FLAG,
+    SQL_TEXT_SEARCH_SYNONYM_V1_FEATURE_FLAG,
     NATIVE_REGISTERED_ROW_WAL_INDEX_FEATURE_FLAG,
     EXACT_DECIMAL_UNITS_FEATURE_FLAG,
     NATIVE_COMPLETED_DECISION_MATERIALIZATION_FEATURE_FLAG,
@@ -111,6 +302,7 @@ const KNOWN_FEATURE_FLAGS: &[&str] = &[
     ORACLE_SIMPLE_CASE_V1_FEATURE_FLAG,
     UNIQUE_NULLS_NOT_DISTINCT_FEATURE_FLAG,
     SQL_CATALOG_INTENTS_FEATURE_FLAG,
+    SQL_SCOPED_RECYCLE_MOVE_V1_FEATURE_FLAG,
     SQL_RENAME_INTENTS_FEATURE_FLAG,
     LOCAL_NAMESPACE_IDENTITY_FEATURE_FLAG,
     NATIVE_COLLECTION_BIRTH_FEATURE_FLAG,
@@ -137,12 +329,18 @@ const KNOWN_FEATURE_FLAGS: &[&str] = &[
 // identity and authority flags do not. This list only includes implemented
 // readers. The contract itself grants no recovery or portable origin authority.
 const REPLICATED_READER_FEATURES: &[&str] = &[
+    SQL_POSTGRES_FDW_WRAPPER_CATALOG_V1,
+    SQL_POSTGRES_FDW_TABLE_CATALOG_V1,
+    SQL_CITEXT_HEAP_V1_FEATURE_FLAG,
+    SQL_CITEXT_BTREE_V1_FEATURE_FLAG,
     EXACT_DECIMAL_UNITS_FEATURE_FLAG,
     EXACT_DECIMAL_LIST_SUM_FEATURE_FLAG,
     EXACT_PROPORTIONAL_INTERVALS_FEATURE_FLAG,
     NATIVE_FACT_PROJECTION_CONTRACTS_FEATURE_FLAG,
     NATIVE_IMMUTABLE_FACTS_FEATURE_FLAG,
     SQL_PARTITION_EXECUTION_V1_FEATURE_FLAG,
+    SQL_PARTITION_INDEX_V1_FEATURE_FLAG,
+    SQL_TEXT_SEARCH_SYNONYM_V1_FEATURE_FLAG,
     SQL_LIKE_INDEX_PREDICATE_FEATURE_FLAG,
     SQL_BPCHAR_TEXT_INDEX_FEATURE_FLAG,
     DECIMAL_PREDICATE_COMPARISON_V1_FEATURE_FLAG,
@@ -151,8 +349,12 @@ const REPLICATED_READER_FEATURES: &[&str] = &[
     ORACLE_SIMPLE_CASE_V1_FEATURE_FLAG,
     UNIQUE_NULLS_NOT_DISTINCT_FEATURE_FLAG,
     SQL_CATALOG_INTENTS_FEATURE_FLAG,
+    SQL_SCOPED_RECYCLE_MOVE_V1_FEATURE_FLAG,
     SQL_RENAME_INTENTS_FEATURE_FLAG,
 ];
+
+pub(crate) const SQL_CITEXT_HEAP_V1_FEATURE_FLAG: &str = "sql_citext_heap_v1";
+pub(crate) const SQL_CITEXT_BTREE_V1_FEATURE_FLAG: &str = "sql_citext_btree_v1";
 
 pub(crate) fn required_reader_features(root: &Path) -> Result<Vec<String>> {
     let lock = feature_flags_lock(root);
@@ -767,6 +969,12 @@ fn persist_metadata_with(
             .contains(SQL_PARTITION_EXECUTION_V1_FEATURE_FLAG)
         || metadata
             .feature_flags
+            .contains(SQL_CITEXT_HEAP_V1_FEATURE_FLAG)
+        || metadata
+            .feature_flags
+            .contains(SQL_CITEXT_BTREE_V1_FEATURE_FLAG)
+        || metadata
+            .feature_flags
             .contains(RANGE_IMAGE_INSTALL_FEATURE_FLAG)
         || metadata
             .feature_flags
@@ -866,6 +1074,31 @@ pub(crate) fn enable_sql_partition_execution_v1(
             storage::FailClosed::Always(health),
         )
     })
+}
+
+/// A failed directory sync can leave a visible flag. Retry its durable
+/// publication before admitting the first SQL citext schema or B-tree.
+pub(crate) fn enable_sql_citext_feature(
+    root: &Path,
+    health: &bicdb_page::DurabilityHealth,
+    feature: &str,
+    fault_context: &str,
+) -> Result<bool> {
+    let lock = feature_flags_lock(root);
+    let _guard = lock.lock();
+    let mut metadata = read_or_legacy_metadata(root)?;
+    validate_supported(&metadata)?;
+    let changed = metadata.feature_flags.insert(feature.into());
+    persist_metadata_with(root, &metadata, true, |path, bytes, fsync| {
+        storage::replace_durably(
+            path,
+            storage::ReplaceContents::Plain(bytes),
+            fsync,
+            fault_context,
+            storage::FailClosed::Always(health),
+        )
+    })?;
+    Ok(changed)
 }
 
 /// Always fsync the sticky fence, including an interrupted activation retry,
@@ -1416,6 +1649,93 @@ pub(crate) fn enable_oracle_invalid_routines(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod replicated_reader_tests {
     use super::*;
+
+    #[test]
+    fn paged_btree_writer_fence_rejects_older_local_owners() {
+        let root = tempfile::tempdir().unwrap();
+        let health = bicdb_page::DurabilityHealth::default();
+        enable_paged_btree_build_writer_fence(root.path(), &health).unwrap();
+        let metadata = read_or_legacy_metadata(root.path()).unwrap();
+        let old_flags = KNOWN_FEATURE_FLAGS
+            .iter()
+            .copied()
+            .filter(|flag| *flag != PAGED_BTREE_BUILD_WRITER_FENCE)
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            validate_supported_with_flags(&metadata, &old_flags),
+            Err(BicDbError::FormatCompatibility(message))
+                if message.contains(PAGED_BTREE_BUILD_WRITER_FENCE)
+        ));
+        assert!(!required_reader_features(root.path())
+            .unwrap()
+            .iter()
+            .any(|flag| flag == PAGED_BTREE_BUILD_WRITER_FENCE));
+    }
+
+    #[test]
+    fn concurrent_index_reservation_fence_rejects_older_local_owners() {
+        let root = tempfile::tempdir().unwrap();
+        let health = bicdb_page::DurabilityHealth::default();
+        enable_paged_concurrent_index_reservation(root.path(), &health).unwrap();
+        let metadata = read_or_legacy_metadata(root.path()).unwrap();
+        let old_flags = KNOWN_FEATURE_FLAGS
+            .iter()
+            .copied()
+            .filter(|flag| *flag != PAGED_CONCURRENT_INDEX_RESERVATION_V1)
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            validate_supported_with_flags(&metadata, &old_flags),
+            Err(BicDbError::FormatCompatibility(message))
+                if message.contains(PAGED_CONCURRENT_INDEX_RESERVATION_V1)
+        ));
+        assert!(!required_reader_features(root.path())
+            .unwrap()
+            .iter()
+            .any(|flag| flag == PAGED_CONCURRENT_INDEX_RESERVATION_V1));
+    }
+
+    #[test]
+    fn citext_heap_capability_is_portable_and_rejects_an_older_reader() {
+        let root = tempfile::tempdir().unwrap();
+        let required = vec![SQL_CITEXT_HEAP_V1_FEATURE_FLAG.to_string()];
+        install_replicated_reader_features(root.path(), &required).unwrap();
+        assert_eq!(required_reader_features(root.path()).unwrap(), required);
+
+        let old_flags = KNOWN_FEATURE_FLAGS
+            .iter()
+            .copied()
+            .filter(|flag| *flag != SQL_CITEXT_HEAP_V1_FEATURE_FLAG)
+            .collect::<Vec<_>>();
+        let metadata = read_or_legacy_metadata(root.path()).unwrap();
+        assert!(matches!(
+            validate_supported_with_flags(&metadata, &old_flags),
+            Err(BicDbError::FormatCompatibility(message))
+                if message.contains(SQL_CITEXT_HEAP_V1_FEATURE_FLAG)
+        ));
+    }
+
+    #[test]
+    fn citext_btree_capability_rejects_heap_only_readers() {
+        let root = tempfile::tempdir().unwrap();
+        let required = vec![
+            SQL_CITEXT_BTREE_V1_FEATURE_FLAG.to_string(),
+            SQL_CITEXT_HEAP_V1_FEATURE_FLAG.to_string(),
+        ];
+        install_replicated_reader_features(root.path(), &required).unwrap();
+        assert_eq!(required_reader_features(root.path()).unwrap(), required);
+
+        let old_flags = KNOWN_FEATURE_FLAGS
+            .iter()
+            .copied()
+            .filter(|flag| *flag != SQL_CITEXT_BTREE_V1_FEATURE_FLAG)
+            .collect::<Vec<_>>();
+        let metadata = read_or_legacy_metadata(root.path()).unwrap();
+        assert!(matches!(
+            validate_supported_with_flags(&metadata, &old_flags),
+            Err(BicDbError::FormatCompatibility(message))
+                if message.contains(SQL_CITEXT_BTREE_V1_FEATURE_FLAG)
+        ));
+    }
 
     #[test]
     fn portable_capabilities_preserve_local_layout_and_backup_fences() {

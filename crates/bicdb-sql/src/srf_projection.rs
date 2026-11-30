@@ -261,10 +261,20 @@ fn rewrite_select(db: &BicDb, query: &Query) -> Result<Option<Query>> {
     // before expansion would leave the expanded rows in input order.
     let mut expanded_order = None;
     if query.order_by.is_some()
-        && collector
-            .calls
-            .iter()
-            .all(|call| matches!(call.shape, SrfShape::Scalar))
+        && query.locks.is_empty()
+        && matches!(
+            collector.calls.as_slice(),
+            [SrfCall {
+                shape: SrfShape::Scalar,
+                ..
+            }]
+        )
+        && select.projection.iter().all(|item| {
+            matches!(
+                item,
+                SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+            )
+        })
     {
         let normalized = rewrite_ordinal_order_by(
             query,

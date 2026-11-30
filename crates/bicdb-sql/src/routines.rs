@@ -4075,6 +4075,7 @@ pub(crate) fn alter_table_rename_column(
             "ALTER TABLE RENAME COLUMN for primary key columns is not supported".to_string(),
         ));
     }
+    crate::stats_ext::require_stats_records_reader(db, &updated_statistics)?;
     let old_actual = schema.columns[idx].name.clone();
     for column in &mut schema.virtual_generated_columns {
         if *column == schema.columns[idx].name {
@@ -4214,6 +4215,7 @@ pub(crate) fn restore_table_state(
     records: Vec<Record>,
     dependent_statistics: Vec<Record>,
 ) -> Result<()> {
+    crate::stats_ext::require_stats_records_reader(db, &dependent_statistics)?;
     let restore_ids = records
         .iter()
         .map(|record| record.id.clone())

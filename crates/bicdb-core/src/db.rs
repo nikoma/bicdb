@@ -12202,6 +12202,27 @@ impl BicDb {
         ))
     }
 
+    /// Require readers that preserve resolved SQL statistics expression dependencies.
+    pub fn enable_sql_statistics_expression_binding_v1(&mut self) -> Result<()> {
+        self.ensure_writable("enable SQL statistics expression bindings")?;
+        self.install_replicated_reader_features(&[
+            format::SQL_STATISTICS_EXPRESSION_BINDING_V1_FEATURE_FLAG.into(),
+        ])?;
+        self.check_recovery_state()
+    }
+
+    pub fn require_sql_statistics_expression_binding_v1(&self) -> Result<()> {
+        if format::required_reader_features(&self.path)?
+            .iter()
+            .any(|feature| feature == format::SQL_STATISTICS_EXPRESSION_BINDING_V1_FEATURE_FLAG)
+        {
+            return Ok(());
+        }
+        Err(BicDbError::FormatCompatibility(
+            "SQL statistics expression binding is missing its required reader capability".into(),
+        ))
+    }
+
     /// Require readers that interpret persisted SQL synonym dictionaries.
     pub fn enable_sql_text_search_synonym_v1(&mut self) -> Result<()> {
         self.ensure_writable("enable SQL synonym dictionaries")?;

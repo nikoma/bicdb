@@ -1894,27 +1894,33 @@ impl<'db> SqlSession<'db> {
         let Some(schema) = load_schema(self.db_ref(), collection)? else {
             return Ok(());
         };
-        if self.db_ref().table_statistics(collection).is_none() {
+        let Some(mut table_stats) = self.db_ref().table_statistics(collection).cloned() else {
             return Ok(());
-        }
+        };
         let (records, total_rows) = self
             .db_ref()
             .sample_collection(collection, analyze_sample_limit())?;
-        self.enrich_typed_statistics(collection, &schema, &records, total_rows)?;
-        self.enrich_range_statistics(collection, &schema, &records)?;
-        self.enrich_network_statistics(collection, &schema, &records)
+        Self::enrich_typed_statistics(&mut table_stats, &schema, &records, total_rows)?;
+        // Preserve the existing publication boundaries while keeping each
+        // enrichment independent of sidecar access.
+        self.db_mut()?
+            .replace_table_statistics(table_stats.clone())?;
+        if Self::enrich_range_statistics(&mut table_stats, &schema, &records)? {
+            self.db_mut()?
+                .replace_table_statistics(table_stats.clone())?;
+        }
+        if Self::enrich_network_statistics(&mut table_stats, &schema, &records)? {
+            self.db_mut()?.replace_table_statistics(table_stats)?;
+        }
+        Ok(())
     }
 
-    pub(crate) fn enrich_typed_statistics(
-        &mut self,
-        collection: &str,
+    fn enrich_typed_statistics(
+        table_stats: &mut TableStatistics,
         schema: &TableSchema,
         records: &[Record],
         total_rows: usize,
     ) -> Result<()> {
-        let Some(mut table_stats) = self.db_ref().table_statistics(collection).cloned() else {
-            return Ok(());
-        };
         let sample_rows = records.len();
 
         for column in schema.columns.iter().filter(|column| !column.hidden) {
@@ -1997,30 +2003,25 @@ impl<'db> SqlSession<'db> {
                 histogram_values: histogram.into_iter().map(|(_, value)| value).collect(),
             });
         }
-        self.db_mut()?.replace_table_statistics(table_stats)?;
         Ok(())
     }
 
-    pub(crate) fn enrich_range_statistics(
-        &mut self,
-        collection: &str,
+    fn enrich_range_statistics(
+        table_stats: &mut TableStatistics,
         schema: &TableSchema,
         records: &[Record],
-    ) -> Result<()> {
-        let range_columns = schema
+    ) -> Result<bool> {
+        let mut range_columns = schema
             .columns
             .iter()
             .filter(|column| {
                 is_builtin_range_type(&column.pg_type)
                     || is_builtin_multirange_type(&column.pg_type)
             })
-            .collect::<Vec<_>>();
-        if range_columns.is_empty() {
-            return Ok(());
+            .peekable();
+        if range_columns.peek().is_none() {
+            return Ok(false);
         }
-        let Some(mut table_stats) = self.db_ref().table_statistics(collection).cloned() else {
-            return Ok(());
-        };
 
         for column in range_columns {
             let mut samples = Vec::new();
@@ -2128,27 +2129,22 @@ impl<'db> SqlSession<'db> {
                 column_stats.range = Some(range);
             }
         }
-        self.db_mut()?.replace_table_statistics(table_stats)?;
-        Ok(())
+        Ok(true)
     }
 
-    pub(crate) fn enrich_network_statistics(
-        &mut self,
-        collection: &str,
+    fn enrich_network_statistics(
+        table_stats: &mut TableStatistics,
         schema: &TableSchema,
         records: &[Record],
-    ) -> Result<()> {
-        let network_columns = schema
+    ) -> Result<bool> {
+        let mut network_columns = schema
             .columns
             .iter()
             .filter(|column| matches!(column.pg_type.as_str(), "inet" | "cidr"))
-            .collect::<Vec<_>>();
-        if network_columns.is_empty() {
-            return Ok(());
+            .peekable();
+        if network_columns.peek().is_none() {
+            return Ok(false);
         }
-        let Some(mut table_stats) = self.db_ref().table_statistics(collection).cloned() else {
-            return Ok(());
-        };
 
         for column in network_columns {
             let mut samples = Vec::new();
@@ -2188,8 +2184,7 @@ impl<'db> SqlSession<'db> {
                 column_stats.network = Some(network);
             }
         }
-        self.db_mut()?.replace_table_statistics(table_stats)?;
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn execute_create_schema(

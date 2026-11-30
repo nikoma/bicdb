@@ -219,18 +219,18 @@ impl NativeJointCatalogueActivationReceipt {
         require_domain(&self.writer_domain)?;
         self.require_live()
     }
-    /// The certain protected recovery installer keeps both independent
+    /// The certain protected remote installer keeps both independent
     /// writer checks. Its terminal CLOSED read can borrow the original
     /// decision and physical lineage just proved by this same bridge scope.
     pub(crate) fn with_current_open_install<R>(
         &self,
         database: &crate::BicDb,
         store: &RangeWriteStore,
-        certain_recovery_only: bool,
+        reuse_protected_closed_lineage: bool,
         install: impl FnOnce() -> Result<R>,
     ) -> Result<R> {
         #[cfg(feature = "tls-replication")]
-        if certain_recovery_only
+        if reuse_protected_closed_lineage
             && matches!(
                 &self.writer_domain,
                 crate::db::NativeJointWriterDomain::Closed(_)
@@ -252,7 +252,7 @@ impl NativeJointCatalogueActivationReceipt {
             return install();
         }
         #[cfg(not(feature = "tls-replication"))]
-        let _ = certain_recovery_only;
+        let _ = reuse_protected_closed_lineage;
         self.require_current(database, store)?;
         install()
     }
@@ -849,7 +849,7 @@ impl RangeWriteStore {
         database: &crate::BicDb,
         receipt: &NativeJointCatalogueActivationReceipt,
         frozen: &FrozenRangeMutationPermit,
-        certain_recovery_only: bool,
+        reuse_protected_closed_lineage: bool,
     ) -> Result<()> {
         database
             .range_mutation_gate()
@@ -858,7 +858,7 @@ impl RangeWriteStore {
             return receipt.with_current_open_install(
                 database,
                 self,
-                certain_recovery_only,
+                reuse_protected_closed_lineage,
                 || guard.require_not_armed(self.open_id, &receipt.activation_sha256()?),
             );
         }
@@ -866,7 +866,7 @@ impl RangeWriteStore {
             self,
             receipt,
             frozen,
-            certain_recovery_only,
+            reuse_protected_closed_lineage,
         )?;
         self.native_joint_activated_opens
             .insert(receipt.range().id, Arc::new(guard));

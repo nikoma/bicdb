@@ -971,10 +971,11 @@ pub(crate) fn pg_dump_constraint_inventory_result_rows(
     schemas: &[TableSchema],
     table_oids: &BTreeMap<String, i64>,
     conrelids: &BTreeSet<i64>,
+    oracle: bool,
 ) -> Vec<Vec<SqlValue>> {
     match kind {
         PgDumpConstraintInventoryKind::Check => {
-            pg_dump_check_constraint_inventory_rows(schemas, table_oids, conrelids)
+            pg_dump_check_constraint_inventory_rows(schemas, table_oids, conrelids, oracle)
         }
         PgDumpConstraintInventoryKind::ForeignKey => {
             pg_dump_foreign_key_constraint_inventory_rows(schemas, table_oids, conrelids)
@@ -1080,6 +1081,7 @@ pub(crate) fn pg_dump_check_constraint_inventory_rows(
     schemas: &[TableSchema],
     table_oids: &BTreeMap<String, i64>,
     conrelids: &BTreeSet<i64>,
+    oracle: bool,
 ) -> Vec<Vec<SqlValue>> {
     let mut rows = Vec::new();
     for schema in schemas {
@@ -1101,12 +1103,25 @@ pub(crate) fn pg_dump_check_constraint_inventory_rows(
                     expression,
                     validated,
                 } => {
+                    let definition = if oracle {
+                        pg_check_constraint_definition(expression)
+                    } else {
+                        let definition = typed_check_comparison_definition(expression, schema)
+                            .unwrap_or_else(|| pg_check_constraint_definition(expression));
+                        pg_format_check_definition(
+                            definition,
+                            false,
+                            false,
+                            schema.no_inherit_constraints.contains(name),
+                            *validated,
+                        )
+                    };
                     rows.push(vec![
                         SqlValue::Int(PG_CONSTRAINT_CATALOG_OID),
                         SqlValue::Int(pg_constraint_oid(table_oid, constraint_slot)),
                         SqlValue::Int(table_oid),
                         SqlValue::String(name.clone()),
-                        SqlValue::String(pg_check_constraint_definition(expression)),
+                        SqlValue::String(definition),
                         SqlValue::Bool(true),
                         SqlValue::Bool(*validated),
                     ]);
@@ -1960,7 +1975,7 @@ pub(crate) fn pg_dump_relation_inventory_result_rows_direct(
         .into_iter()
         .collect::<BTreeSet<_>>();
     let privileges = list_privileges(db)?;
-    let catalog_indexes = catalog_indexes(&schemas, db);
+    let catalog_indexes = postgres_catalog_indexes(&schemas, db)?;
     let indexed_collections = catalog_indexes
         .iter()
         .map(|index| index.collection.to_ascii_lowercase())
@@ -2567,6 +2582,21 @@ pub(crate) fn pg_class_namespace_summary_join_rows(
             pg_namespace_summary_row(schema_name),
         ));
     }
+    if pg_stat_activity_matches_catalog_filters(relnames, relkinds, schema_names)
+        && crate::stat_activity::catalog_identity_available(db)?
+    {
+        rows.push(pg_class_namespace_join_row(
+            class_alias,
+            namespace_alias,
+            pg_class_summary_row(
+                crate::stat_activity::RELATION_OID,
+                crate::stat_activity::NAME,
+                "pg_catalog",
+                "v",
+            ),
+            pg_namespace_summary_row("pg_catalog"),
+        ));
+    }
     for sequence in list_sequences(db)? {
         if !catalog_name_matches(relnames, &sequence.name) {
             continue;
@@ -2633,9 +2663,35 @@ pub(crate) fn catalog_relation_name_rows(
         if !catalog_relkind_matches(relkinds, relkind) {
             continue;
         }
-        rows.push(vec![SqlValue::String(relation)]);
+        let name = if relation == crate::stat_activity::QUALIFIED_NAME {
+            crate::stat_activity::NAME.into()
+        } else {
+            relation
+        };
+        rows.push(vec![SqlValue::String(name)]);
+    }
+    if pg_stat_activity_matches_catalog_filters(relnames, relkinds, schema_names)
+        && crate::stat_activity::catalog_identity_available(db)?
+    {
+        let position = rows.partition_point(|row| {
+            matches!(&row[0], SqlValue::String(name) if name.as_str() < crate::stat_activity::NAME)
+        });
+        rows.insert(
+            position,
+            vec![SqlValue::String(crate::stat_activity::NAME.into())],
+        );
     }
     Ok(rows)
+}
+
+fn pg_stat_activity_matches_catalog_filters(
+    relnames: Option<&BTreeSet<String>>,
+    relkinds: Option<&BTreeSet<String>>,
+    schema_names: Option<&BTreeSet<String>>,
+) -> bool {
+    catalog_name_matches(relnames, crate::stat_activity::NAME)
+        && catalog_name_matches(schema_names, "pg_catalog")
+        && catalog_relkind_matches(relkinds, "v")
 }
 
 pub(crate) fn pg_class_summary_row(
@@ -2646,7 +2702,14 @@ pub(crate) fn pg_class_summary_row(
 ) -> BTreeMap<String, SqlValue> {
     virtual_row([
         ("oid", SqlValue::Int(oid)),
-        ("relname", SqlValue::String(relation.to_string())),
+        (
+            "relname",
+            SqlValue::String(if relation == crate::stat_activity::QUALIFIED_NAME {
+                crate::stat_activity::NAME.into()
+            } else {
+                relation.to_string()
+            }),
+        ),
         ("relnamespace", SqlValue::Int(namespace_oid(schema_name))),
         ("relkind", SqlValue::String(relkind.to_string())),
     ])
@@ -2794,7 +2857,7 @@ pub(crate) fn index_oids_for_name_filters(
         }
     }
 
-    for index in catalog_indexes(&relation_schemas, db) {
+    for index in postgres_catalog_indexes(&relation_schemas, db)? {
         if catalog_name_matches(names, &index.name)
             && catalog_name_matches(schemas, &index.schema_name)
         {
@@ -2831,7 +2894,7 @@ pub(crate) fn pg_attribute_catalog_row_for_attnum(
 pub(crate) fn pg_namespace_catalog_rows_by_oid(
     db: &BicDb,
 ) -> Result<BTreeMap<i64, BTreeMap<String, SqlValue>>> {
-    Ok(virtual_rows(db, "pg_namespace")?
+    Ok(virtual_rows(db, None, "pg_namespace")?
         .into_iter()
         .filter_map(|row| sql_value_i64(&virtual_cell(&row, "oid")).map(|oid| (oid, row)))
         .collect())

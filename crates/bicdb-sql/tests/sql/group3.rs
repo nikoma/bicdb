@@ -1123,7 +1123,9 @@ fn pg_get_constraintdef_returns_domain_check_definition_for_pg_dump() {
             )
             .unwrap()
             .rows,
-        vec![vec![SqlValue::String("CHECK (VALUE >= 0)".to_string())]]
+        vec![vec![SqlValue::String(
+            "CHECK ((VALUE >= (0)::numeric))".to_string()
+        )]]
     );
 }
 
@@ -1181,6 +1183,113 @@ fn alter_view_owner_updates_catalog_and_rolls_back_transactionally() {
         session.execute(owner_query).unwrap().rows,
         vec![vec![SqlValue::String("bicdb".to_string())]]
     );
+}
+
+#[test]
+fn postgres_all_role_defaults_share_database_settings_and_global_catalog_rows() {
+    let (_dir, mut db) = empty_test_db();
+    let mut sql = SqlSession::new(&mut db);
+    for statement in [
+        "CREATE ROLE all_defaults_owner LOGIN",
+        "CREATE ROLE all_defaults_other LOGIN",
+        "CREATE DATABASE all_defaults_db OWNER all_defaults_owner",
+        "ALTER ROLE ALL SET app.layer = 'global'",
+        "ALTER ROLE ALL IN DATABASE all_defaults_db SET app.layer = 'database'",
+        "SET ROLE all_defaults_owner",
+        "ALTER ROLE ALL IN DATABASE all_defaults_db SET statement_timeout = '3s'",
+    ] {
+        sql.execute(statement).unwrap();
+    }
+    for statement in [
+        "ALTER ROLE ALL SET app.layer = 'refused'",
+        "ALTER ROLE ALL IN DATABASE all_defaults_db RESET app.layer",
+    ] {
+        assert_eq!(sql.execute(statement).unwrap_err().sqlstate(), "42501");
+    }
+
+    let globals =
+        "SELECT unnest(setconfig) FROM pg_db_role_setting WHERE setrole = 0 AND setdatabase = 0";
+    let scoped = "SELECT unnest(setconfig) FROM pg_db_role_setting WHERE setrole = 0 AND setdatabase <> 0 ORDER BY 1";
+    let row = |value: &str| vec![SqlValue::String(value.into())];
+    assert_eq!(
+        sql.execute(globals).unwrap().rows,
+        vec![row("app.layer=global")]
+    );
+    let expected = vec![row("app.layer=database"), row("statement_timeout=3s")];
+    assert_eq!(sql.execute(scoped).unwrap().rows, expected);
+
+    sql.execute("SET ROLE all_defaults_other").unwrap();
+    assert_eq!(
+        sql.execute("ALTER ROLE ALL IN DATABASE all_defaults_db RESET ALL")
+            .unwrap_err()
+            .sqlstate(),
+        "42501"
+    );
+    sql.execute("SET ROLE all_defaults_owner").unwrap();
+    sql.execute("BEGIN").unwrap();
+    sql.execute("ALTER ROLE ALL IN DATABASE all_defaults_db RESET ALL")
+        .unwrap();
+    assert_eq!(sql.execute(scoped).unwrap().rows, expected[..1]);
+    sql.execute("ROLLBACK").unwrap();
+    assert_eq!(sql.execute(scoped).unwrap().rows, expected);
+
+    sql.execute("ALTER DATABASE all_defaults_db RESET statement_timeout")
+        .unwrap();
+    assert_eq!(sql.execute(scoped).unwrap().rows, expected[..1]);
+    sql.execute("RESET ROLE").unwrap();
+    sql.execute("ALTER ROLE ALL IN DATABASE all_defaults_db RESET app.layer")
+        .unwrap();
+    sql.execute("ALTER ROLE ALL RESET app.layer").unwrap();
+    assert!(sql.execute(scoped).unwrap().rows.is_empty());
+    assert!(sql.execute(globals).unwrap().rows.is_empty());
+}
+
+#[test]
+fn postgres_role_database_settings_use_distinct_catalog_rows_and_drop_cleanup() {
+    let (_dir, mut db) = empty_test_db();
+    let mut session = SqlSession::new(&mut db);
+    let definitions = [
+        "CREATE DATABASE settings_target",
+        "CREATE ROLE scoped_settings LOGIN",
+        "ALTER DATABASE settings_target SET app.layer = 'db'",
+        "ALTER ROLE scoped_settings SET app.layer = 'role'",
+        "ALTER ROLE scoped_settings IN DATABASE settings_target SET app.layer = 'scoped'",
+    ];
+    for statement in definitions {
+        session.execute(statement).unwrap();
+    }
+
+    let inspect = "SELECT setrole = 0, setdatabase = 0, unnest(setconfig) FROM pg_db_role_setting ORDER BY setdatabase, setrole";
+    let row = |role, database, setting: &str| {
+        vec![
+            SqlValue::Bool(role),
+            SqlValue::Bool(database),
+            SqlValue::String(setting.into()),
+        ]
+    };
+    let expected = vec![
+        row(false, true, "app.layer=role"),
+        row(true, false, "app.layer=db"),
+        row(false, false, "app.layer=scoped"),
+    ];
+    assert_eq!(session.execute(inspect).unwrap().rows, expected);
+
+    session.execute("BEGIN").unwrap();
+    session
+        .execute("ALTER ROLE scoped_settings IN DATABASE settings_target RESET ALL")
+        .unwrap();
+    assert_eq!(session.execute(inspect).unwrap().rows, expected[..2]);
+    session.execute("ROLLBACK").unwrap();
+    assert_eq!(session.execute(inspect).unwrap().rows, expected);
+
+    let missing = session
+        .execute("ALTER ROLE scoped_settings IN DATABASE missing_settings_db RESET ALL")
+        .unwrap_err();
+    assert_eq!(missing.sqlstate(), "3D000");
+
+    session.execute("DROP DATABASE settings_target").unwrap();
+    session.execute("CREATE DATABASE settings_target").unwrap();
+    assert_eq!(session.execute(inspect).unwrap().rows, expected[..1]);
 }
 
 #[test]

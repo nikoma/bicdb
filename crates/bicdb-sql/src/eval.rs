@@ -483,7 +483,7 @@ pub(crate) fn eval_record_function_value(record: &Record, function: &Function) -
     if let Some(value) = eval_range_function_value(&name, &args, &arg_types)? {
         return Ok(value);
     }
-    if let Some(value) = eval_json_function_call_value(function, &args)? {
+    if let Some(value) = eval_json_function_call_value(function, &args, &arg_types)? {
         return Ok(value);
     }
     if let Some(value) = crate::eval_xml_function_value(&name, &args, Some(&arg_types))? {
@@ -933,7 +933,7 @@ pub(crate) fn eval_constant_function_value(function: &Function) -> Result<SqlVal
     if let Some(value) = eval_range_function_value(&name, &args, &arg_types)? {
         return Ok(value);
     }
-    if let Some(value) = eval_json_function_call_value(function, &args)? {
+    if let Some(value) = eval_json_function_call_value(function, &args, &arg_types)? {
         return Ok(value);
     }
     if let Some(value) = crate::eval_xml_function_value(&name, &args, Some(&arg_types))? {
@@ -1301,6 +1301,28 @@ pub fn resolve_oid_alias_value(db: &BicDb, pg_type: &str, value: SqlValue) -> Re
     if matches!(value, SqlValue::Null) {
         return Ok(SqlValue::Null);
     }
+    if matches!(pg_type, "regoper" | "regoperator") {
+        return match value {
+            SqlValue::Int(value) if value < 0 => i32::try_from(value)
+                .map(|value| SqlValue::Int(i64::from(value as u32)))
+                .map_err(|_| SqlError::numeric_value_out_of_range("OID out of range")),
+            SqlValue::Int(value) => u32::try_from(value)
+                .map(|oid| SqlValue::Int(i64::from(oid)))
+                .map_err(|_| SqlError::numeric_value_out_of_range("OID out of range")),
+            SqlValue::String(input)
+                if !input.is_empty() && input.bytes().all(|ch| ch.is_ascii_digit()) =>
+            {
+                cast_value_to_pg_type(SqlValue::String(input), "oid")
+            }
+            SqlValue::String(input) => {
+                crate::pg_operators::resolve_catalog_alias_oid(db, pg_type, &input)
+                    .map(|oid| SqlValue::Int(i64::from(oid)))
+            }
+            _ => Err(SqlError::cannot_coerce(format!(
+                "cannot cast value to {pg_type}"
+            ))),
+        };
+    }
     if let Some(oid) = sql_value_i64(&value) {
         let oid = u32::try_from(oid)
             .map_err(|_| SqlError::numeric_value_out_of_range("OID out of range"))?;
@@ -1321,9 +1343,6 @@ pub fn resolve_oid_alias_value(db: &BicDb, pg_type: &str, value: SqlValue) -> Re
         "regdictionary" => crate::fts::authored::dictionary_oid(db, &input)?
             .or_else(|| resolve_named_oid(&input, REGDICTIONARY_OBJECTS)),
         "regproc" | "regprocedure" => resolve_regprocedure_oid(db, pg_type, &input)?,
-        "regoper" | "regoperator" => {
-            crate::pg_operators::resolve_catalog_alias_oid(db, pg_type, &input)?
-        }
         _ => None,
     };
     oid.map(|oid| SqlValue::Int(i64::from(oid)))
@@ -1453,10 +1472,7 @@ pub fn render_oid_alias_value(db: &BicDb, pg_type: &str, value: &SqlValue) -> Re
         "regdictionary" => crate::fts::authored::dictionary_name(db, oid)?
             .or_else(|| resolve_named_oid_output(oid, REGDICTIONARY_OBJECTS)),
         "regproc" | "regprocedure" => resolve_regprocedure_name(db, pg_type, oid)?,
-        "regoper" | "regoperator" => match resolve_regoperator_name(pg_type, oid) {
-            Some(name) => Some(name),
-            None => crate::pg_operators::render_catalog_alias(db, pg_type, oid)?,
-        },
+        "regoper" | "regoperator" => crate::pg_operators::render_catalog_alias(db, pg_type, oid)?,
         _ => None,
     };
     Ok(rendered.unwrap_or_else(|| oid.to_string()))
@@ -1548,23 +1564,6 @@ pub(crate) fn builtin_regdictionary_name(oid: i64) -> Option<&'static str> {
         .iter()
         .find_map(|(candidate, name)| (i64::from(*candidate) == oid).then_some(*name))
 }
-
-const REGOPERATOR_OBJECTS: &[(u32, &str, &str, &str)] = &[
-    (96, "=", "int4", "int4"),
-    (97, "<", "int4", "int4"),
-    (98, "=", "text", "text"),
-    (518, "<>", "int4", "int4"),
-    (521, ">", "int4", "int4"),
-    (522, "<=", "int4", "int4"),
-    (525, ">=", "int4", "int4"),
-    (551, "+", "int4", "int4"),
-    (552, "-", "int4", "int4"),
-    (514, "*", "int4", "int4"),
-    (528, "/", "int4", "int4"),
-    (529, "%", "int4", "int4"),
-    (654, "||", "text", "text"),
-    (3247, "?", "jsonb", "text"),
-];
 
 fn normalize_alias_name(value: &str) -> String {
     let name = value.trim().rsplit('.').next().unwrap_or(value).trim();
@@ -1678,7 +1677,9 @@ fn resolve_builtin_oid_alias(pg_type: &str, value: &str) -> Option<u32> {
                 .and_then(|(oid, _, _, _)| u32::try_from(*oid).ok());
             (matches.next().is_none()).then_some(first).flatten()
         }
-        "regoper" | "regoperator" => resolve_regoperator_oid(pg_type, value).ok().flatten(),
+        "regoper" | "regoperator" => {
+            crate::pg_operators::resolve_builtin_operator_alias_oid(pg_type, value)
+        }
         _ => None,
     }
 }
@@ -1691,6 +1692,42 @@ fn resolve_named_oid_output(oid: i64, objects: &[(u32, &str)]) -> Option<String>
 
 pub(crate) fn resolve_regtype_oid(db: &BicDb, value: &str) -> Result<Option<u32>> {
     let array = value.ends_with("[]");
+    let type_name = value.trim_end_matches("[]").trim();
+    if let Ok(parts) = sql_identifier_parts(type_name) {
+        let catalog_type = match parts.as_slice() {
+            [name] => Some(name.as_str()),
+            [schema, name] if schema == "pg_catalog" => Some(name.as_str()),
+            _ => None,
+        };
+        let oid = match (catalog_type, array) {
+            (Some(crate::stat_activity::NAME), false) => Some(crate::stat_activity::ROW_TYPE_OID),
+            (Some(crate::stat_activity::NAME), true)
+            | (Some(crate::stat_activity::ARRAY_TYPE_NAME), false) => {
+                Some(crate::stat_activity::ARRAY_TYPE_OID)
+            }
+            _ => None,
+        };
+        if let Some(oid) = oid {
+            if parts.len() == 1 {
+                let path = crate::search_path::active_path();
+                for schema in crate::search_path::activity_lookup_path(path.as_deref()) {
+                    if schema == "pg_catalog"
+                        && crate::stat_activity::catalog_identity_available(db)?
+                    {
+                        return Ok(Some(oid as u32));
+                    }
+                    let qualified = format!("{}.{value}", pg_quote_ident(&schema));
+                    if let Some(oid) = pg_user_type_oid_by_name(db, &qualified)? {
+                        return Ok(u32::try_from(oid).ok());
+                    }
+                }
+                return Ok(None);
+            }
+            if crate::stat_activity::catalog_identity_available(db)? {
+                return Ok(Some(oid as u32));
+            }
+        }
+    }
     let (schema, relation) = alias_schema_and_name(value.trim_end_matches("[]"));
     if alias_schema_is(schema.as_deref(), "pg_catalog") {
         if let Some(pg_type) = pg_type_regtype_name(value) {

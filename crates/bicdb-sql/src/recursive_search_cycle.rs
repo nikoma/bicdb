@@ -3,6 +3,8 @@ use crate::*;
 use sqlparser::ast::{Cte, TableAliasColumnDef, VisitMut, VisitorMut};
 use sqlparser::keywords::Keyword;
 
+mod wildcard;
+
 struct Search {
     breadth: bool,
     columns: Vec<Ident>,
@@ -276,7 +278,16 @@ pub(crate) fn lower(sql: &str) -> Option<LoweredClauses> {
 }
 
 impl LoweredClauses {
-    pub(crate) fn restore(&self, statements: &mut Vec<Statement>) -> Result<()> {
+    pub(crate) fn restore(
+        &self,
+        statements: &mut Vec<Statement>,
+        session_db: Option<&BicDb>,
+    ) -> Result<()> {
+        if let (Some(db), [Statement::Query(query)]) = (session_db, statements.as_mut_slice()) {
+            if self.clauses.len() == 1 && wildcard::restore(db, query, &self.clauses)? {
+                return Ok(());
+            }
+        }
         struct Restore<'a> {
             clauses: &'a BTreeMap<String, Clauses>,
         }
@@ -287,7 +298,7 @@ impl LoweredClauses {
                 if let Some(with) = &mut query.with {
                     for cte in &mut with.cte_tables {
                         if let Some(clauses) = self.clauses.get(&cte.alias.name.value) {
-                            if let Err(error) = expand(cte, clauses, with.recursive) {
+                            if let Err(error) = expand(cte, clauses, with.recursive, None) {
                                 return ControlFlow::Break(error);
                             }
                         }
@@ -371,15 +382,20 @@ fn select(sql: &str) -> Result<Box<Select>> {
     ))
 }
 
-fn record_columns(columns: &[Ident], keys: &[Ident]) -> Result<String> {
+fn record_columns(columns: &[Ident], keys: &[Ident], clause: Option<&str>) -> Result<String> {
     let mut seen = std::collections::BTreeSet::new();
     keys.iter()
         .map(|key| {
             let key = ident_value(key);
             if !seen.insert(key.clone()) {
                 return Err(SqlError::data_exception_public(
-                    "42701",
-                    format!("column \"{key}\" specified more than once"),
+                    if clause.is_some() { "42601" } else { "42701" },
+                    match clause {
+                        Some(clause) => {
+                            format!("{clause} column \"{key}\" specified more than once")
+                        }
+                        None => format!("column \"{key}\" specified more than once"),
+                    },
                     None,
                 ));
             }
@@ -389,8 +405,13 @@ fn record_columns(columns: &[Ident], keys: &[Ident]) -> Result<String> {
                 .map(|index| format!("search_source.c{index}"))
                 .ok_or_else(|| {
                     SqlError::data_exception_public(
-                        "42703",
-                        format!("column \"{key}\" does not exist"),
+                        if clause.is_some() { "42601" } else { "42703" },
+                        match clause {
+                            Some(clause) => {
+                                format!("{clause} column \"{key}\" not in WITH query column list")
+                            }
+                            None => format!("column \"{key}\" does not exist"),
+                        },
                         None,
                     )
                 })
@@ -399,7 +420,12 @@ fn record_columns(columns: &[Ident], keys: &[Ident]) -> Result<String> {
         .map(|values| values.join(", "))
 }
 
-fn expand(cte: &mut Cte, clauses: &Clauses, recursive: bool) -> Result<()> {
+fn expand(
+    cte: &mut Cte,
+    clauses: &Clauses,
+    recursive: bool,
+    bound_columns: Option<Vec<Ident>>,
+) -> Result<()> {
     let requires_recursive_union = || {
         SqlError::data_exception_public(
             "42601",
@@ -419,7 +445,10 @@ fn expand(cte: &mut Cte, clauses: &Clauses, recursive: bool) -> Result<()> {
     else {
         return Err(requires_recursive_union());
     };
-    let columns = if cte.alias.columns.is_empty() {
+    let bound_wildcard = bound_columns.is_some();
+    let columns = if let Some(columns) = bound_columns {
+        columns
+    } else if cte.alias.columns.is_empty() {
         projected_names(left).ok_or_else(|| {
             SqlError::Unsupported(
                 "SEARCH or CYCLE requires named recursive CTE output columns".into(),
@@ -439,27 +468,33 @@ fn expand(cte: &mut Cte, clauses: &Clauses, recursive: bool) -> Result<()> {
     };
     let parent =
         recursive_alias(recursive_select, &clauses.name).ok_or_else(requires_recursive_union)?;
-    if recursive_select.projection.iter().any(|item| {
-        matches!(
-            item,
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
-        )
-    }) {
+    if !bound_wildcard
+        && recursive_select.projection.iter().any(|item| {
+            matches!(
+                item,
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+            )
+        })
+    {
         return Err(SqlError::Unsupported(
             "SEARCH or CYCLE requires explicit recursive projections".into(),
         ));
     }
 
     let mut output_columns = columns.clone();
-    let mut append_output = |column: &Ident| -> Result<()> {
+    let mut append_output = |column: &Ident, kind: &str| -> Result<()> {
         let name = ident_value(column);
         if output_columns
             .iter()
             .any(|existing| ident_value(existing) == name)
         {
             return Err(SqlError::data_exception_public(
-                "42701",
-                format!("column name \"{name}\" already used in WITH query"),
+                if bound_wildcard { "42601" } else { "42701" },
+                if bound_wildcard {
+                    format!("{kind} column name \"{name}\" already used in WITH query column list")
+                } else {
+                    format!("column name \"{name}\" already used in WITH query")
+                },
                 None,
             ));
         }
@@ -475,8 +510,12 @@ fn expand(cte: &mut Cte, clauses: &Clauses, recursive: bool) -> Result<()> {
     let mut recursive_extra = Vec::new();
     let mut parent_columns = Vec::new();
     if let Some(search) = &clauses.search {
-        append_output(&search.output)?;
-        let keys = record_columns(&columns, &search.columns)?;
+        append_output(&search.output, "search sequence")?;
+        let keys = record_columns(
+            &columns,
+            &search.columns,
+            bound_wildcard.then_some("search"),
+        )?;
         let parent_order = format!("search_source.c{}", width + parent_columns.len());
         parent_columns.push(format!("{}.{}", quoted(&parent), quoted(&search.output)));
         if search.breadth {
@@ -488,9 +527,9 @@ fn expand(cte: &mut Cte, clauses: &Clauses, recursive: bool) -> Result<()> {
         }
     }
     if let Some(cycle) = &clauses.cycle {
-        append_output(&cycle.mark)?;
-        append_output(&cycle.path)?;
-        let keys = record_columns(&columns, &cycle.columns)?;
+        append_output(&cycle.mark, "cycle mark")?;
+        append_output(&cycle.path, "cycle path")?;
+        let keys = record_columns(&columns, &cycle.columns, bound_wildcard.then_some("cycle"))?;
         let parent_path = format!("search_source.c{}", width + parent_columns.len());
         let marked = &cycle.marked;
         let clear = &cycle.clear;

@@ -575,6 +575,14 @@ fn type_cascades_long_identifiers_and_line_specifications_match_postgresql() {
         let error = failure(&mut session, &format!("SELECT line '{input}'"));
         assert_eq!(error.sqlstate(), "22P02", "{input}");
         assert_eq!(error.to_string(), message, "{input}");
+
+        let trailing_input = format!("{input} x");
+        let error = failure(&mut session, &format!("SELECT line '{trailing_input}'"));
+        assert_eq!(error.sqlstate(), "22P02", "{trailing_input}");
+        assert_eq!(
+            error.to_string(),
+            format!("invalid input syntax for type line: \"{trailing_input}\"")
+        );
     }
 }
 

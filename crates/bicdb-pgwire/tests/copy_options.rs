@@ -278,6 +278,33 @@ fn text_and_csv_options_shape_the_data() {
 }
 
 #[test]
+fn copy_encoding_checks_the_raw_name_byte_limit_before_normalization() {
+    let (mut client, server, _dir) = serve();
+    let sql = |name: &str| format!("COPY (SELECT 'café') TO STDOUT (ENCODING '{name}')");
+
+    let at_limit = format!("UTF8{}", "-".repeat(59));
+    let messages = simple(&mut client, &sql(&at_limit));
+    assert!(error_field(&messages, 'C').is_none(), "{messages:?}");
+    assert_eq!(copy_bytes(&messages), "café\n".as_bytes());
+
+    for name in [format!("{at_limit}-"), format!("UTF8{}", "·".repeat(30))] {
+        assert_eq!(name.len(), 64);
+        let messages = simple(&mut client, &sql(&name));
+        assert!(
+            messages.iter().all(|(tag, _)| *tag != b'H'),
+            "{name:?} entered COPY mode"
+        );
+        assert_eq!(error_field(&messages, 'C').as_deref(), Some("22023"));
+        assert_eq!(
+            error_field(&messages, 'M').as_deref(),
+            Some("argument to option \"encoding\" must be a valid encoding name")
+        );
+    }
+    assert_alive(&mut client);
+    finish(client, server);
+}
+
+#[test]
 fn latin1_encoding_converts_both_ways() {
     let (mut client, server, _dir) = serve();
     simple(&mut client, "CREATE TABLE t(s text)");

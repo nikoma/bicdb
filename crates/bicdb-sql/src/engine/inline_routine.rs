@@ -107,7 +107,7 @@ pub(crate) fn validate_inline_sql_routine(
         }
         _ => return Ok(()),
     };
-    if let Some(error) = resolver.comparison_error {
+    if let Some(error) = resolver.signature_error {
         return Err(error);
     }
     validate_scalar_result(routine, result_types.as_deref())
@@ -204,14 +204,14 @@ impl ParameterTypeResolver<'_, '_> {
             return;
         };
         let name = ident_value(column);
-        if self.comparison_error.is_none()
+        if self.signature_error.is_none()
             && self.expr_type(expression, env).is_none()
             && !env.iter().any(|relation| {
                 relation.alias == name || relation.columns.iter().any(|(column, _)| column == &name)
             })
             && self.engine.from_relation_columns(from).is_some()
         {
-            self.comparison_error = Some(SqlError::data_exception_public(
+            self.signature_error = Some(SqlError::data_exception_public(
                 "42703",
                 format!("column \"{name}\" does not exist"),
                 None,

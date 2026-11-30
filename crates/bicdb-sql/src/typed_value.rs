@@ -276,7 +276,7 @@ impl Drop for ExtraFloatDigitsScope {
 pub fn postgres_float_text(value: f64, pg_type: &str) -> String {
     let digits = EXTRA_FLOAT_DIGITS.with(std::cell::Cell::get);
     if digits > 0 || !value.is_finite() || value == 0.0 {
-        return postgres_shortest_float_text(value, pg_type);
+        return postgres_float_roundtrip_text(value, pg_type);
     }
     let base = if pg_type == "float4" { 6 } else { 15 };
     let precision = (base + digits).max(1) as usize;
@@ -292,7 +292,7 @@ pub fn postgres_float_text(value: f64, pg_type: &str) -> String {
 /// significant digits), whatever extra_float_digits is.
 pub fn postgres_float_numeric_text(value: f64, pg_type: &str) -> String {
     if !value.is_finite() || value == 0.0 {
-        return postgres_shortest_float_text(value, pg_type).replace("-0", "0");
+        return postgres_float_roundtrip_text(value, pg_type).replace("-0", "0");
     }
     if pg_type == "float4" {
         format_c_general(f64::from(value as f32), 6)
@@ -328,7 +328,8 @@ fn format_c_general(value: f64, precision: usize) -> String {
     }
 }
 
-fn postgres_shortest_float_text(value: f64, pg_type: &str) -> String {
+/// Format a float as PostgreSQL input independently of display precision.
+pub fn postgres_float_roundtrip_text(value: f64, pg_type: &str) -> String {
     let (value, rendered, scientific_threshold) = if pg_type == "float4" {
         let value = value as f32;
         (f64::from(value), value.to_string(), 6_i32)
@@ -3805,8 +3806,74 @@ pub enum PgGeometric {
 }
 
 impl PgGeometric {
+    pub fn pg_type(&self) -> &'static str {
+        match self {
+            Self::Point(_) => "point",
+            Self::Line { .. } => "line",
+            Self::LineSegment { .. } => "lseg",
+            Self::Box { .. } => "box",
+            Self::Path { .. } => "path",
+            Self::Polygon { .. } => "polygon",
+            Self::Circle { .. } => "circle",
+        }
+    }
+
     pub fn to_postgres_text(&self) -> String {
-        let number = |value: PgFloat8| postgres_float_text(value.to_value(), "float8");
+        self.format_coordinates(|value| postgres_float_text(value.to_value(), "float8"))
+    }
+
+    /// Format coordinates for another parser without applying display precision.
+    pub fn to_postgres_roundtrip_text(&self) -> String {
+        self.format_coordinates(|value| postgres_float_roundtrip_text(value.to_value(), "float8"))
+    }
+
+    /// Encodes the PostgreSQL send representation of this geometric value.
+    pub fn to_postgres_binary(&self) -> Vec<u8> {
+        let mut output = Vec::new();
+        let push_float = |output: &mut Vec<u8>, value: PgFloat8| {
+            output.extend_from_slice(&value.bits().to_be_bytes());
+        };
+        let push_point = |output: &mut Vec<u8>, point: PgPoint| {
+            push_float(output, point.x);
+            push_float(output, point.y);
+        };
+        match self {
+            Self::Point(point) => push_point(&mut output, *point),
+            Self::Line { a, b, c } => {
+                push_float(&mut output, *a);
+                push_float(&mut output, *b);
+                push_float(&mut output, *c);
+            }
+            Self::LineSegment { start, end } => {
+                push_point(&mut output, *start);
+                push_point(&mut output, *end);
+            }
+            Self::Box { high, low } => {
+                push_point(&mut output, *high);
+                push_point(&mut output, *low);
+            }
+            Self::Path { closed, points } => {
+                output.push(u8::from(*closed));
+                output.extend_from_slice(&(points.len() as i32).to_be_bytes());
+                for point in points {
+                    push_point(&mut output, *point);
+                }
+            }
+            Self::Polygon { points } => {
+                output.extend_from_slice(&(points.len() as i32).to_be_bytes());
+                for point in points {
+                    push_point(&mut output, *point);
+                }
+            }
+            Self::Circle { center, radius } => {
+                push_point(&mut output, *center);
+                push_float(&mut output, *radius);
+            }
+        }
+        output
+    }
+
+    fn format_coordinates(&self, number: impl Fn(PgFloat8) -> String) -> String {
         let point = |value: &PgPoint| format!("({},{})", number(value.x), number(value.y));
         match self {
             Self::Point(value) => point(value),
@@ -4871,6 +4938,9 @@ fn parse_geometric(pg_type: &str, value: &str) -> Result<PgGeometric, PgCanonica
                 let c = cursor.number()?;
                 cursor.expect(b'}')?;
                 cursor.skip_spaces();
+                if cursor.peek().is_some() {
+                    return Err(invalid());
+                }
                 if pg_float_eq(a, 0.0) && pg_float_eq(b, 0.0) {
                     return Err(PgCanonicalValueError::InvalidLineSpecification(
                         "A and B cannot both be zero",
@@ -4883,6 +4953,9 @@ fn parse_geometric(pg_type: &str, value: &str) -> Result<PgGeometric, PgCanonica
                 }
             } else {
                 let (points, _) = cursor.path(true, 2)?;
+                if cursor.peek().is_some() {
+                    return Err(invalid());
+                }
                 if pg_point_eq(points[0], points[1]) {
                     return Err(PgCanonicalValueError::InvalidLineSpecification(
                         "must be two distinct points",

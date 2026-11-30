@@ -347,3 +347,76 @@ fn ddl_finds_temporary_tables_and_refuses_permanent_dependents() {
     one(&mut client, "INSERT INTO parted VALUES (5)");
     assert_eq!(one(&mut client, "SELECT count(*) FROM parted_1"), text("1"));
 }
+
+#[test]
+fn temporary_schema_oid_is_described_and_owned_by_one_connection() {
+    let served = Served::start(ServerCopyConfig::default());
+    let (mut owner, _) = served.connect();
+    let (mut peer, _) = served.connect();
+    let own_sql = "SELECT pg_catalog.pg_my_temp_schema()";
+    let mut parse = vec![0];
+    parse.extend(own_sql.as_bytes());
+    parse.extend([0, 0, 0]);
+    send_message(&mut owner, b'P', &parse);
+    send_message(&mut owner, b'D', &[b'S', 0]);
+    send_message(&mut owner, b'S', &[]);
+    let messages = read_until_ready(&mut owner);
+    let (_, description) = messages
+        .iter()
+        .find(|(tag, _)| *tag == b'T')
+        .expect("statement RowDescription");
+    assert_eq!(&description[..2], &1_i16.to_be_bytes());
+    let name_end = description[2..].iter().position(|byte| *byte == 0).unwrap() + 2;
+    let oid_start = name_end + 1 + 4 + 2;
+    assert_eq!(
+        &description[oid_start..oid_start + 4],
+        &26_i32.to_be_bytes()
+    );
+
+    assert_eq!(one(&mut owner, own_sql), text("0"));
+    one(&mut owner, "BEGIN");
+    one(&mut owner, "CREATE TEMP TABLE before_rollback (v integer)");
+    assert_ne!(one(&mut owner, own_sql), text("0"));
+    one(&mut owner, "ROLLBACK");
+    assert_eq!(one(&mut owner, own_sql), text("0"));
+    one(&mut owner, "CREATE TEMP TABLE shared_spelling (v integer)");
+    let owner_rows = one(&mut owner, own_sql);
+    assert_ne!(owner_rows, text("0"));
+    let owner_oid = owner_rows[0][0].as_deref().unwrap();
+    assert_eq!(
+        one(
+            &mut owner,
+            "SELECT oid FROM pg_namespace WHERE oid=pg_my_temp_schema()"
+        ),
+        owner_rows
+    );
+    assert_eq!(one(&mut peer, own_sql), text("0"));
+    assert_eq!(
+        one(
+            &mut peer,
+            &format!("SELECT pg_is_other_temp_schema({owner_oid}::oid)")
+        ),
+        text("t")
+    );
+    assert_eq!(
+        one(&mut peer, "SELECT pg_is_other_temp_schema(42::oid)"),
+        text("f")
+    );
+    one(&mut peer, "CREATE TEMP TABLE shared_spelling (v integer)");
+    let peer_rows = one(&mut peer, own_sql);
+    assert_ne!(peer_rows, owner_rows);
+    assert_ne!(peer_rows, text("0"));
+
+    one(&mut owner, "DISCARD TEMP");
+    assert_eq!(one(&mut owner, own_sql), owner_rows);
+    assert!(query(&mut owner, "SELECT * FROM shared_spelling")
+        .error
+        .is_some());
+    assert!(query(&mut peer, "SELECT * FROM shared_spelling")
+        .ok()
+        .rows
+        .is_empty());
+    one(&mut owner, "DISCARD ALL");
+    assert_eq!(one(&mut owner, own_sql), owner_rows);
+    assert_eq!(one(&mut peer, own_sql), peer_rows);
+}

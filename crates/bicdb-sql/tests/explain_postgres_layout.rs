@@ -139,6 +139,52 @@ fn explain_option_lists_render_postgres_plan_nodes() {
 }
 
 #[test]
+fn explain_summary_reports_statement_timing_independently_of_node_timing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(dir.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+
+    let lines = plan(&mut session, "EXPLAIN (COSTS OFF, SUMMARY ON) SELECT 1");
+    assert_eq!(lines[0], "Result");
+    let planning = lines[1]
+        .strip_prefix("Planning Time: ")
+        .and_then(|time| time.strip_suffix(" ms"))
+        .and_then(|time| time.parse::<f64>().ok())
+        .expect("text planning duration in milliseconds");
+    assert!(planning >= 0.0);
+    assert_eq!(lines.len(), 2);
+
+    for (options, expected_summary) in [
+        (
+            "ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, FORMAT JSON",
+            true,
+        ),
+        (
+            "ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF, FORMAT JSON",
+            false,
+        ),
+    ] {
+        let json = plan(&mut session, &format!("EXPLAIN ({options}) SELECT 1"));
+        let document: serde_json::Value = serde_json::from_str(&json[0]).unwrap();
+        let query = document[0].as_object().unwrap();
+        let node = query["Plan"].as_object().unwrap();
+        assert_eq!(node["Actual Rows"].as_f64(), Some(1.0));
+        assert!(!node.contains_key("Actual Startup Time"));
+        assert!(!node.contains_key("Actual Total Time"));
+        for label in ["Planning Time", "Execution Time"] {
+            if expected_summary {
+                assert!(
+                    query[label].as_f64().is_some_and(|time| time >= 0.0),
+                    "{label}"
+                );
+            } else {
+                assert!(!query.contains_key(label), "{label}");
+            }
+        }
+    }
+}
+
+#[test]
 fn bare_explain_select_keeps_the_native_access_report() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = BicDb::open(dir.path()).unwrap();

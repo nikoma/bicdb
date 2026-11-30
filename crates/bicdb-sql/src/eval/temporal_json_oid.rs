@@ -113,41 +113,6 @@ pub(crate) fn split_alias_signature(value: &str) -> (&str, Option<Vec<String>>) 
     (&value[..open], Some(types))
 }
 
-pub(crate) fn resolve_regoperator_oid(pg_type: &str, value: &str) -> Result<Option<u32>> {
-    let (name, signature) = split_alias_signature(value);
-    if pg_type == "regoperator" && signature.is_none() {
-        return Ok(None);
-    }
-    let (schema, name) = alias_schema_and_name(name);
-    if !alias_schema_is(schema.as_deref(), "pg_catalog") {
-        return Ok(None);
-    }
-    let mut matches = REGOPERATOR_OBJECTS
-        .iter()
-        .filter(|(_, candidate, left, right)| {
-            *candidate == name
-                && signature.as_ref().is_none_or(|types| {
-                    types.as_slice() == [(*left).to_string(), (*right).to_string()]
-                })
-        });
-    let first = matches.next().map(|value| value.0);
-    if first.is_some() && matches.next().is_some() {
-        return Ok(None);
-    }
-    Ok(first)
-}
-
-pub(crate) fn resolve_regoperator_name(pg_type: &str, oid: i64) -> Option<String> {
-    let (_, name, left, right) = REGOPERATOR_OBJECTS
-        .iter()
-        .find(|(candidate, _, _, _)| i64::from(*candidate) == oid)?;
-    Some(if pg_type == "regoper" {
-        (*name).to_string()
-    } else {
-        format!("{name}({left},{right})")
-    })
-}
-
 pub(crate) fn undefined_oid_alias(pg_type: &str, value: &str) -> SqlError {
     let (state, object) = match pg_type {
         "regclass" => ("42P01", "relation"),
@@ -268,6 +233,21 @@ pub(crate) fn resolve_regclass_oid(db: &BicDb, name: &str) -> Result<Option<i64>
     let Ok(parts) = sql_identifier_parts(name) else {
         return Ok(None);
     };
+    if matches!(parts.as_slice(), [relation] if relation == crate::stat_activity::NAME) {
+        let path = crate::search_path::active_path();
+        let schema = crate::search_path::activity_reference_schema(db, path.as_deref());
+        return resolve_regclass_oid(
+            db,
+            &format!("{}.{}", pg_quote_ident(&schema), crate::stat_activity::NAME),
+        );
+    }
+    if matches!(
+        parts.as_slice(),
+        [schema, relation] if schema == "pg_catalog" && relation == crate::stat_activity::NAME
+    ) && crate::stat_activity::catalog_identity_available(db)?
+    {
+        return Ok(Some(crate::stat_activity::RELATION_OID));
+    }
     if parts.len() == 1 || parts.first().is_some_and(|schema| schema == "pg_catalog") {
         if let Some(oid) = parts
             .last()
@@ -320,6 +300,9 @@ fn resolve_regclass_physical_oid(
     // Resolve exact metadata before any directory cache. Known relations must
     // neither observe unrelated schema rows nor reuse an OID through another
     // owner's pending rename. Reservation failures remain retryable errors.
+    if let Some(table) = crate::foreign_data::foreign_table(db, None, physical)? {
+        return Ok(Some(table.oid));
+    }
     if let Some(sequence) = load_sequence(db, physical)? {
         return Ok(Some(sequence_oid(&sequence.name)));
     }
@@ -348,8 +331,30 @@ fn resolve_regclass_physical_oid(
 }
 
 pub(crate) fn resolve_regclass_name(db: &BicDb, oid: i64) -> Result<Option<String>> {
+    if oid == crate::stat_activity::RELATION_OID {
+        if !crate::stat_activity::catalog_identity_available(db)? {
+            return Ok(None);
+        }
+        return Ok(Some(
+            if resolve_regclass_oid(db, crate::stat_activity::NAME)? == Some(oid) {
+                crate::stat_activity::NAME
+            } else {
+                crate::stat_activity::QUALIFIED_NAME
+            }
+            .into(),
+        ));
+    }
     if let Some(name) = virtual_catalog_name_for_oid(oid) {
         return Ok(Some(name.into()));
+    }
+    let foreign = crate::foreign_data::load_foreign_catalog(db, None)?;
+    if let Some(table) = foreign.tables.iter().find(|table| table.oid == oid) {
+        let name = pg_quote_ident(&catalog_display_name(&table.name));
+        return Ok(Some(if resolve_regclass_oid(db, &name)? == Some(oid) {
+            name
+        } else {
+            format!("{}.{}", pg_quote_ident(&table.schema), name)
+        }));
     }
     if let Some(schema) = list_schemas(db)?
         .into_iter()
@@ -361,6 +366,9 @@ pub(crate) fn resolve_regclass_name(db: &BicDb, oid: i64) -> Result<Option<Strin
         .iter()
         .find(|(_, candidate)| **candidate == oid)
     {
+        if name == crate::stat_activity::QUALIFIED_NAME {
+            return Ok(Some(name.clone()));
+        }
         let namespace = relation_catalog_namespace(db, name)?;
         let logical = pg_quote_ident(&catalog_display_name(name));
         return Ok(Some(if regclass_namespace_visible(&namespace) {
@@ -690,6 +698,9 @@ pub(crate) fn cast_value_to_pg_type(value: SqlValue, pg_type: &str) -> Result<Sq
                 })
         }
         "json" => match value {
+            SqlValue::PgGeometric(value) => {
+                cast_value_to_pg_type(SqlValue::String(value.to_postgres_text()), pg_type)
+            }
             SqlValue::JsonText(value) => Ok(SqlValue::JsonText(value)),
             SqlValue::Json(value) => Ok(SqlValue::JsonText(PgJsonText::from_value(
                 SqlValue::into_json_value(value),
@@ -715,7 +726,14 @@ pub(crate) fn cast_value_to_pg_type(value: SqlValue, pg_type: &str) -> Result<Sq
         },
         "jsonb" => {
             let value = match value {
+                SqlValue::PgGeometric(value) => {
+                    return cast_value_to_pg_type(
+                        SqlValue::String(value.to_postgres_text()),
+                        pg_type,
+                    );
+                }
                 SqlValue::JsonText(value) => {
+                    require_jsonb_unicode_escapes(value.raw())?;
                     if value.has_invalid_unicode_escape() {
                         return Err(SqlError::invalid_text_representation(
                             "jsonb",
@@ -726,16 +744,19 @@ pub(crate) fn cast_value_to_pg_type(value: SqlValue, pg_type: &str) -> Result<Sq
                 }
                 SqlValue::Json(value) => SqlValue::into_json_value(value),
                 SqlValue::Geometry(value) => value.to_geojson_value(),
-                SqlValue::String(value) => serde_json::from_str(&value).map_err(|_| {
-                    super::json_input_errors::json_input_error_or(
-                        &value,
-                        true,
-                        SqlError::invalid_text_representation(
-                            "jsonb",
-                            format!("invalid input syntax for type jsonb: \"{value}\""),
-                        ),
-                    )
-                })?,
+                SqlValue::String(value) => {
+                    require_jsonb_unicode_escapes(&value)?;
+                    serde_json::from_str(&value).map_err(|_| {
+                        super::json_input_errors::json_input_error_or(
+                            &value,
+                            true,
+                            SqlError::invalid_text_representation(
+                                "jsonb",
+                                format!("invalid input syntax for type jsonb: \"{value}\""),
+                            ),
+                        )
+                    })?
+                }
                 other => sql_value_to_json(other),
             };
             validate_jsonb_numeric_range(&value)?;
@@ -839,7 +860,14 @@ pub(crate) fn cast_value_to_pg_type(value: SqlValue, pg_type: &str) -> Result<Sq
         | "daterange" | "int8range" | "int4multirange" | "nummultirange" | "tsmultirange"
         | "tstzmultirange" | "datemultirange" | "int8multirange" | "pg_snapshot"
         | "txid_snapshot" | "xid" | "xid8" | "cid" | "tid" => {
-            let text = value.to_cell();
+            let text = if let SqlValue::PgGeometric(geometry) = &value {
+                if geometry.pg_type() == pg_type {
+                    return Ok(value);
+                }
+                geometry.to_postgres_roundtrip_text()
+            } else {
+                value.to_cell()
+            };
             if is_builtin_multirange_type(pg_type) {
                 pg_multirange_literal_check(pg_type, &text)?;
             }
@@ -866,9 +894,7 @@ pub(crate) fn cast_value_to_pg_type(value: SqlValue, pg_type: &str) -> Result<Sq
                     PgCanonicalValue::MacAddress(address) => {
                         SqlValue::String(address.to_postgres_text())
                     }
-                    PgCanonicalValue::Geometric(geometry) => {
-                        SqlValue::String(geometry.to_postgres_text())
-                    }
+                    PgCanonicalValue::Geometric(geometry) => geometric_sql_value(geometry),
                     PgCanonicalValue::Range(range) => {
                         SqlValue::String(render_range_for_session(&range, pg_type))
                     }
@@ -2035,6 +2061,30 @@ fn postgres_function_column_name(function: &Function) -> String {
     let Ok(name) = object_name(&function.name) else {
         return "?column?".into();
     };
+    // XMLFOREST syntax lowers to an unquoted helper with a literal label and
+    // parenthesized expression for each argument. Keep ordinary helper calls
+    // and schema-qualified or quoted function names on the regular path.
+    if name == "bicdb_xmlforest"
+        && !crate::oracle::simple_case::enabled()
+        && matches!(function.name.0.as_slice(), [part] if part.as_ident().is_some_and(|ident| ident.quote_style.is_none()))
+    {
+        if let FunctionArguments::List(list) = &function.args {
+            let mut pairs = list.args.chunks_exact(2);
+            if !list.args.is_empty()
+                && pairs.remainder().is_empty()
+                && pairs.all(|pair| {
+                    matches!(
+                        pair,
+                        [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(label))),
+                         FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Nested(_)))]
+                            if matches!(label.value, Value::SingleQuotedString(_))
+                    )
+                })
+            {
+                return "xmlforest".into();
+            }
+        }
+    }
     // The VARIADIC compatibility rewrite stores the original function name as
     // the wrapper's first argument.
     if name == "bicdb_variadic_call" {
@@ -2087,6 +2137,7 @@ pub(crate) fn sql_value_to_json_ref(value: &SqlValue) -> JsonValue {
         SqlValue::JsonText(value) => value.parsed().clone(),
         SqlValue::Json(value) => (**value).clone(),
         SqlValue::Geometry(value) => value.to_geojson_value(),
+        SqlValue::PgGeometric(value) => JsonValue::String(value.to_postgres_text()),
         SqlValue::Composite(value) => JsonValue::Object(
             value
                 .fields
@@ -2403,6 +2454,18 @@ pub(crate) const JSONB_NUMERIC_MAX_FRACTIONAL_DIGITS: i64 = 16_383;
 // PostgreSQL's numeric parser rejects exponents outside PG_INT32_MAX / 2
 // before inspecting whether the mantissa is zero.
 pub(crate) const JSONB_NUMERIC_MAX_EXPONENT: i64 = 1_073_741_823;
+
+fn require_jsonb_unicode_escapes(input: &str) -> Result<()> {
+    // JSON text can preserve an escaped zero. JSONB decodes it into text,
+    // which PostgreSQL cannot represent. The lexer distinguishes a real
+    // escape from a literal backslash and preserves the input diagnostics.
+    if input.contains(r"\u0000") {
+        if let Some(error) = super::json_input_errors::pg_json_input_error(input, true) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_jsonb_numeric_range(value: &JsonValue) -> Result<()> {
     match value {
@@ -3282,6 +3345,25 @@ pub(crate) fn validate_timezone_name(timezone: &str) -> bool {
         || timezone_abbreviation_offset(timezone).is_some()
         || posix_timezone(timezone).is_some()
         || crate::posix_tz::parse(timezone).is_some()
+}
+
+pub(crate) fn timestamp_calendar_timezone(zone: Option<&SqlValue>) -> Result<String> {
+    let Some(zone) = zone else {
+        return Ok(current_timezone_name());
+    };
+    let name = zone.to_cell();
+    if validate_timezone_name(&name) {
+        return Ok(name);
+    }
+    // The timezone lookup accepts case-insensitive IANA names. Use the
+    // canonical name with both the UTC and local-offset routines.
+    chrono_tz::TZ_VARIANTS
+        .iter()
+        .find(|zone| zone.name().eq_ignore_ascii_case(&name))
+        .map(|zone| zone.name().to_string())
+        .ok_or_else(|| {
+            SqlError::invalid_parameter_value(format!("time zone \"{name}\" not recognized"))
+        })
 }
 
 pub(crate) fn parse_fixed_timezone_offset(timezone: &str) -> Option<i32> {

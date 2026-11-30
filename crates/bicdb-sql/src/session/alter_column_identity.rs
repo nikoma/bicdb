@@ -1,10 +1,11 @@
-//! `ALTER TABLE ... ALTER [COLUMN] c` forms for identity columns and storage:
+//! Raw `ALTER TABLE ... ALTER [COLUMN] c` forms:
 //!
 //! * `ADD GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [( sequence options )]`
 //! * `SET GENERATED {ALWAYS | BY DEFAULT}`, `SET <sequence option>` and
 //!   `RESTART [[WITH] n]`, in any number and order
 //! * `DROP IDENTITY [IF EXISTS]`
 //! * `SET STORAGE {PLAIN | EXTERNAL | EXTENDED | MAIN | DEFAULT}`
+//! * `SET STATISTICS {target | DEFAULT}` on standalone PostgreSQL tables
 //!
 //! Storage is catalog-only: BicDB stores every value whole, so the setting
 //! is recorded and shown in `pg_attribute.attstorage` but changes nothing
@@ -40,6 +41,7 @@ enum ColumnAction {
         if_exists: bool,
     },
     SetStorage(Option<char>),
+    SetStatistics(i32),
 }
 
 #[derive(Debug, PartialEq)]
@@ -296,7 +298,10 @@ impl SequenceAlterParameters {
     }
 }
 
-fn parse(sql: &str) -> Result<Option<AlterColumn>> {
+fn parse(
+    sql: &str,
+    allow_statistics: impl FnOnce() -> Result<bool>,
+) -> Result<Option<AlterColumn>> {
     let head = sql.trim_start();
     if !(head.len() >= 5 && head[..5].eq_ignore_ascii_case("ALTER")) {
         return Ok(None);
@@ -305,6 +310,7 @@ fn parse(sql: &str) -> Result<Option<AlterColumn>> {
     if !(lower.contains("identity")
         || lower.contains("generated")
         || lower.contains("storage")
+        || lower.contains("statistics")
         || lower.contains("restart")
         || lower.contains(" set "))
     {
@@ -384,6 +390,37 @@ fn parse(sql: &str) -> Result<Option<AlterColumn>> {
             return Err(syntax_error(tokens.get(at + 3)));
         }
         ColumnAction::SetStorage(storage)
+    } else if word(0, "SET") && word(1, "STATISTICS") {
+        if !allow_statistics()? {
+            return Ok(None);
+        }
+        let mut value_at = at + 2;
+        let target = if word(2, "DEFAULT") {
+            value_at += 1;
+            -1
+        } else {
+            let negative = tokens.get(value_at) == Some(&&Token::Minus);
+            if matches!(tokens.get(value_at), Some(Token::Minus | Token::Plus)) {
+                value_at += 1;
+            }
+            let Some(Token::Number(value, false)) = tokens.get(value_at) else {
+                return Err(syntax_error(tokens.get(value_at)));
+            };
+            let target = value
+                .replace('_', "")
+                .parse::<i32>()
+                .map_err(|_| syntax_error(tokens.get(value_at)))?;
+            value_at += 1;
+            if negative {
+                -target
+            } else {
+                target
+            }
+        };
+        if tokens.len() != value_at {
+            return Err(syntax_error(tokens.get(value_at)));
+        }
+        ColumnAction::SetStatistics(target)
     } else if word(0, "DROP") && word(1, "IDENTITY") {
         let if_exists = word(2, "IF") && word(3, "EXISTS");
         let end = at + if if_exists { 4 } else { 2 };
@@ -580,10 +617,46 @@ impl<'a> SqlSession<'a> {
     pub(crate) fn execute_raw_alter_column_identity(
         &mut self,
         sql: &str,
+        in_text_batch: bool,
     ) -> Result<Option<SqlResult>> {
-        let Some(alter) = parse(sql)? else {
+        let Some(alter) = parse(sql, || {
+            Ok(!self
+                .session_gucs
+                .get("bicdb.sql_profile")
+                .is_some_and(|profile| oracle::is_oracle_profile(profile))
+                && !oracle::preview_routine_language_enabled(self.db_ref())?)
+        })?
+        else {
             return Ok(None);
         };
+        let statistics = matches!(&alter.action, ColumnAction::SetStatistics(_));
+        if statistics {
+            // save_session_schema publishes immediately via its own native
+            // transaction. Only an independent SQL statement may use it.
+            if in_text_batch
+                || self.implicit_simple_batch
+                || self.read_tx().is_some()
+                || self.in_subtransaction()
+                || self.catalog_preflight_tx.borrow().is_some()
+            {
+                return Err(SqlError::data_exception_public(
+                    "25001",
+                    "ALTER COLUMN SET STATISTICS requires a standalone autocommit statement",
+                    None,
+                ));
+            }
+            self.require_transaction_write()?;
+            if let [.., namespace, _] = alter.table.as_slice() {
+                let role = current_user_from_gucs(&self.session_gucs);
+                if load_namespace(self.db_ref(), namespace)?.is_some()
+                    && !role_can_use_schema(self.db_ref(), &role, namespace)?
+                {
+                    return Err(SqlError::BicDb(BicDbError::Authorization(format!(
+                        "permission denied for schema {namespace}"
+                    ))));
+                }
+            }
+        }
         let name = crate::eval::rewrite_helpers::relation_name_from_parts(&alter.table)?;
         let table = resolve_session_relation_name_if_exists(self.db_ref(), &name);
         let Some(mut schema) = load_schema(self.db_ref(), &table)? else {
@@ -605,6 +678,12 @@ impl<'a> SqlSession<'a> {
         };
         self.require_table_ownership(&schema.name, "ALTER TABLE")?;
         let display = relation_name_for_message(&schema.name);
+        if statistics && crate::engine::postgres_system_column_pg_type(&alter.column).is_some() {
+            return Err(SqlError::Unsupported(format!(
+                "cannot alter system column \"{}\"",
+                alter.column
+            )));
+        }
         let index = schema
             .columns
             .iter()
@@ -620,6 +699,41 @@ impl<'a> SqlSession<'a> {
                 )
             })?;
         match alter.action {
+            ColumnAction::SetStatistics(target) => {
+                if schema.has_descendant_tables()
+                    || schema.partition_of.is_some()
+                    || crate::search_path::is_temp_schema(&schema.schema_name)
+                {
+                    return Err(SqlError::Unsupported(
+                        "ALTER COLUMN SET STATISTICS requires a standalone permanent table".into(),
+                    ));
+                }
+                if schema.virtual_generated_columns.contains(&alter.column) {
+                    return Err(SqlError::Unsupported(format!(
+                        "cannot alter statistics on virtual generated column \"{}\"",
+                        alter.column
+                    )));
+                }
+                let target = match target {
+                    -1 => None,
+                    ..=-2 => {
+                        return Err(SqlError::invalid_parameter_value(format!(
+                            "statistics target {target} is too low"
+                        )));
+                    }
+                    10001.. => {
+                        crate::statement_context::report_notice(
+                            Some("WARNING"),
+                            "22023",
+                            "lowering statistics target to 10000",
+                        );
+                        Some(10000)
+                    }
+                    _ => Some(target as i16),
+                };
+                schema.columns[index].attributes.statistics_target = target;
+                self.save_session_schema(&schema)?;
+            }
             ColumnAction::SetStorage(storage) => {
                 let mut targets = vec![schema];
                 if !alter.only {
@@ -800,6 +914,10 @@ impl<'a> SqlSession<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(sql: &str) -> Result<Option<AlterColumn>> {
+        super::parse(sql, || Ok(true))
+    }
 
     #[test]
     fn parses_identity_and_storage_actions() {

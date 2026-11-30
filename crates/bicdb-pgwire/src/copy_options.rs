@@ -442,6 +442,11 @@ fn conflicting() -> PgWireError {
 /// only), as `pg_char_to_encoding` knows them: `Some(true)` UTF8,
 /// `Some(false)` LATIN1, `None` another valid encoding.
 fn encoding_kind(name: &str) -> std::result::Result<Option<bool>, ()> {
+    // pg_char_to_encoding checks the raw byte length against NAMEDATALEN
+    // before stripping punctuation.
+    if name.len() >= 64 {
+        return Err(());
+    }
     let clean: String = name
         .chars()
         .filter(char::is_ascii_alphanumeric)

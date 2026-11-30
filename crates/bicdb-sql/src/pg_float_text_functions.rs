@@ -247,6 +247,77 @@ fn pg_size_bytes(text: &str) -> Result<SqlValue> {
         .map_err(|_| SqlError::numeric_value_out_of_range("bigint out of range"))
 }
 
+pub(crate) fn pg_size_pretty(
+    db: Option<&BicDb>,
+    name: &str,
+    args: &[SqlValue],
+    arg_types: Option<&[Option<String>]>,
+) -> Result<SqlValue> {
+    let inferred;
+    let types = if let Some(types) = arg_types.filter(|types| types.len() == args.len()) {
+        types
+    } else {
+        inferred = args
+            .iter()
+            .map(|value| match value {
+                SqlValue::Int(value) if i32::try_from(*value).is_ok() => Some("int4".into()),
+                SqlValue::Int(_) => Some("int8".into()),
+                SqlValue::Float(_) => Some("float8".into()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        &inferred
+    };
+    let base_type = match (db, types) {
+        (Some(db), [Some(kind)]) if pg_type_spec(kind).is_none() => {
+            Some(common_type_base_name(db, kind)?)
+        }
+        _ => None,
+    };
+    let selected_type = base_type
+        .as_deref()
+        .or_else(|| types.first().and_then(Option::as_deref));
+    let arg = match args {
+        [arg] if matches!(selected_type, Some("int8" | "bigint" | "numeric")) => arg,
+        _ => {
+            let ambiguous = args.len() == 1
+                && matches!(
+                    selected_type,
+                    None | Some("unknown" | "int2" | "smallint" | "int4" | "integer")
+                );
+            return Err(invalid_function_overload(name, types, ambiguous));
+        }
+    };
+    if matches!(arg, SqlValue::Null) {
+        return Ok(SqlValue::Null);
+    }
+    let number = pg_numeric_from_sql_value(arg.clone())?;
+    let decimal = match number {
+        PgNumeric::Finite { .. } => decimal_from_pg_numeric(number)?,
+        PgNumeric::NaN => return Ok(SqlValue::String("NaN PB".into())),
+        PgNumeric::PositiveInfinity => return Ok(SqlValue::String("Infinity PB".into())),
+        PgNumeric::NegativeInfinity => return Ok(SqlValue::String("-Infinity PB".into())),
+    };
+
+    let scale = pow10_bigint(decimal.scale);
+    if decimal.mantissa.abs() < &scale * 10_240_i32 {
+        return Ok(SqlValue::String(format!("{} bytes", decimal.format())));
+    }
+    // The unit threshold is tested in half-units, following truncation
+    // toward zero. Round the selected unit halfway away from zero.
+    let mut half_units = decimal.mantissa / (scale << 9_u32);
+    let mut units = ["kB", "MB", "GB", "TB", "PB"].into_iter().peekable();
+    while let Some(unit) = units.next() {
+        if units.peek().is_none() || half_units.abs() < BigInt::from(20_479) {
+            let adjustment = if half_units.is_negative() { -1_i32 } else { 1 };
+            let rounded = (half_units + adjustment) / 2_i32;
+            return Ok(SqlValue::String(format!("{rounded} {unit}")));
+        }
+        half_units /= 1024_i32;
+    }
+    unreachable!("the final size unit has no upper threshold")
+}
+
 /// Numeric `gcd`/`lcm`: of the values scaled to the larger of their
 /// scales, at that scale; NaN when either is NaN.
 fn numeric_gcd_lcm(gcd: bool, left: &SqlValue, right: &SqlValue) -> Result<SqlValue> {
@@ -347,8 +418,30 @@ pub(crate) fn eval_pg_to_reg_function(
             type_modifier_of(&text)?.map_or(SqlValue::Null, SqlValue::Int),
         ));
     }
-    // Every input error is a NULL result, as PostgreSQL's soft input does.
-    let Ok(oid) = resolve_oid_alias_value(db, alias, SqlValue::String(text)) else {
+    let result = resolve_oid_alias_value(db, alias, SqlValue::String(text));
+    if matches!(alias, "regoper" | "regoperator") {
+        return match result {
+            Ok(oid) => Ok(Some(oid)),
+            Err(error)
+                if matches!(
+                    error.sqlstate(),
+                    "22P02"
+                        | "22003"
+                        | "42601"
+                        | "42602"
+                        | "42704"
+                        | "42725"
+                        | "42883"
+                        | "42P02"
+                        | "54023"
+                ) =>
+            {
+                Ok(Some(SqlValue::Null))
+            }
+            Err(error) => Err(error),
+        };
+    }
+    let Ok(oid) = result else {
         return Ok(Some(SqlValue::Null));
     };
     Ok(Some(
@@ -421,7 +514,7 @@ pub(crate) fn pg_float_text_result_type(name: &str) -> Option<String> {
         match name.strip_prefix("pg_catalog.").unwrap_or(name) {
             "float4send" | "float8send" => "bytea",
             "hashfloat4" | "hashfloat8" | "ascii" => "int4",
-            "unistr" | "casefold" => "text",
+            "unistr" | "casefold" | "pg_size_pretty" => "text",
             "erf" | "erfc" | "gamma" | "lgamma" => "float8",
             "pg_trigger_depth" => "int4",
             "range_adjacent" => "bool",

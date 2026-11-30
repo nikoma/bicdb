@@ -176,8 +176,9 @@ impl SqlSession<'_> {
             return Ok(());
         }
         for pg_type in [source, target] {
-            let (schema, name) = pg_type.rsplit_once('.').unwrap_or(("public", pg_type));
-            if let Some(user_type) = load_user_type(self.db_ref(), schema, name)? {
+            if let Some(user_type) =
+                crate::schema_meta::load_user_type_by_stored_spelling(self.db_ref(), pg_type)?
+            {
                 if self.current_user_holds_role(&user_type.owner)? {
                     return Ok(());
                 }
@@ -554,7 +555,15 @@ impl CastBinder<'_, '_> {
         let Some(schema) = load_schema(self.engine.db_ref(), &table)? else {
             return Ok(());
         };
-        let columns = if insert.columns.is_empty() {
+        let columns = if let Some(indirection) =
+            crate::session::insert_targets::InsertTargets::bind(&table, &schema, insert)?
+        {
+            indirection
+                .targets
+                .into_iter()
+                .map(|target| target.value_type)
+                .collect()
+        } else if insert.columns.is_empty() {
             schema
                 .columns
                 .iter()

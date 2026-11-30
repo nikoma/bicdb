@@ -1,15 +1,15 @@
 //! Atomic logical-definition / physical-generation publication.
 use super::*;
 
-pub(super) fn load_btree_bindings(
+pub(super) fn load_index_binding_catalog(
     path: &Path,
     encryption: &EncryptionRuntime,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<IndexCatalog> {
     let Some(bytes) = read_optional_sidecar(path, FrameKind::Index, encryption)? else {
-        return Ok(BTreeMap::new());
+        return Ok(IndexCatalog::default());
     };
     if bytes.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(IndexCatalog::default());
     }
     let catalog: IndexCatalog = serde_json::from_slice(&bytes)?;
     let mut physical_names = FxHashSet::default();
@@ -32,11 +32,13 @@ pub(super) fn load_btree_bindings(
             ));
         }
     }
-    Ok(catalog.btree_bindings)
+    Ok(catalog)
 }
 
 impl BicDb {
     fn validate_oracle_replacement_names(&self, old: &str, shadow: &str) -> Result<()> {
+        self.require_unreserved_paged_index_name(old)?;
+        self.require_unreserved_paged_index_name(shadow)?;
         if old.eq_ignore_ascii_case(shadow)
             || self
                 .indexes

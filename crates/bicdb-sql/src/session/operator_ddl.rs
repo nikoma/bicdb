@@ -240,6 +240,18 @@ impl SqlSession<'_> {
             })
             .collect::<Vec<_>>();
         for schema in &schemas {
+            if schema == "pg_catalog" && !oracle::simple_case::enabled() {
+                if let Some(builtin) = executable_builtin_operator_function(
+                    &function,
+                    arg_types.iter().map(String::as_str),
+                ) {
+                    return Ok(OperatorFunction {
+                        schema: schema.clone(),
+                        name: builtin.function.to_string(),
+                        result: builtin.result.to_string(),
+                    });
+                }
+            }
             for routine in &routines {
                 if routine_schema_name(routine) != schema {
                     continue;

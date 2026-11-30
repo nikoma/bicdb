@@ -48,6 +48,25 @@ fn on_commit_actions(temp_schema: &str) -> Vec<(String, OnCommitAction)> {
         .unwrap_or_default()
 }
 
+pub(crate) fn take_on_commit(temp_schema: &str) -> BTreeMap<String, OnCommitAction> {
+    ON_COMMIT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(temp_schema)
+        .unwrap_or_default()
+}
+
+pub(crate) fn restore_on_commit(temp_schema: String, actions: BTreeMap<String, OnCommitAction>) {
+    let mut registry = ON_COMMIT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if actions.is_empty() {
+        registry.remove(&temp_schema);
+    } else {
+        registry.insert(temp_schema, actions);
+    }
+}
+
 pub(crate) fn forget_on_commit(temp_schema: &str, table: Option<&str>) {
     let mut registry = ON_COMMIT
         .lock()
@@ -149,14 +168,14 @@ impl<'db> SqlSession<'db> {
             match action {
                 OnCommitAction::DeleteRows => {
                     // A read-only commit of an empty table writes nothing.
-                    let probe =
-                        self.execute_text_statements(&format!("SELECT 1 FROM {name} LIMIT 1"))?;
+                    let probe = self
+                        .execute_text_statements(&format!("SELECT 1 FROM {name} LIMIT 1"), false)?;
                     if !probe.rows.is_empty() {
-                        self.execute_text_statements(&format!("TRUNCATE {name}"))?;
+                        self.execute_text_statements(&format!("TRUNCATE {name}"), false)?;
                     }
                 }
                 OnCommitAction::Drop if drop_tables => {
-                    self.execute_text_statements(&format!("DROP TABLE {name}"))?;
+                    self.execute_text_statements(&format!("DROP TABLE {name}"), false)?;
                     forget_on_commit(&temp, Some(&table));
                 }
                 OnCommitAction::Drop => {}

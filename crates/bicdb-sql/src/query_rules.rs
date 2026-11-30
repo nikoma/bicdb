@@ -55,6 +55,27 @@ pub(crate) fn list_rules(db: &BicDb) -> Result<Arc<Vec<RuleSchema>>> {
     Ok(list)
 }
 
+fn insert_indirection_rule_error() -> SqlError {
+    SqlError::Unsupported(
+        "INSERT indirection on a relation with INSERT rules is unsupported".into(),
+    )
+}
+
+pub(crate) fn check_insert_indirection_rules<'a>(
+    db: &BicDb,
+    targets: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let rules = list_rules(db)?;
+    if targets.into_iter().any(|table| {
+        rules
+            .iter()
+            .any(|rule| rule.event == "insert" && rule.table == table)
+    }) {
+        return Err(insert_indirection_rule_error());
+    }
+    Ok(())
+}
+
 pub(crate) fn is_rule_command(sql: &str) -> Result<bool> {
     Ok(parse_create(sql, None)?.is_some()
         || strip_prefix_ci(trim_sql_statement(sql), "DROP RULE ").is_some())
@@ -256,6 +277,12 @@ impl SqlSession<'_> {
             return Err(SqlError::InvalidCollection(rule.table));
         }
         self.require_table_ownership(&rule.table, "create a rule on it")?;
+        if load_schema(self.db_ref(), &rule.table)?
+            .as_ref()
+            .is_some_and(crate::citext::has_heap_columns)
+        {
+            return Err(crate::citext::unsupported_heap_use());
+        }
         let key = rule_key(&rule.table, &rule.name);
         let previous = load_rule(self.db_ref(), &key)?;
         if !or_replace && previous.is_some() {
@@ -366,6 +393,16 @@ impl SqlSession<'_> {
         if matching.is_empty() {
             return Ok(None);
         }
+        let lowered = if let Statement::Insert(insert) = statement {
+            if crate::session::insert_targets::has_insert_indirection(insert) {
+                Some(self.lower_indirection_rule_insert(&table_key, insert)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let statement = lowered.as_ref().unwrap_or(statement);
         // PostgreSQL applies a relation's rules in name order.
         matching.sort_by(|left, right| left.name.cmp(&right.name));
         let depth = RULE_DEPTH.with(|depth| depth.get());
@@ -387,6 +424,29 @@ impl SqlSession<'_> {
         });
         RULE_DEPTH.with(|cell| cell.set(depth));
         result.map(Some)
+    }
+
+    fn lower_indirection_rule_insert(&self, table: &str, insert: &Insert) -> Result<Statement> {
+        let lowered = crate::session::legacy_insert_targets::lower(self.db_ref(), table, insert)?;
+        // INSTEAD can replace the original write entirely. Apply the original
+        // target's grants before the rule reads NEW or runs an action.
+        if self.require_table_privilege(table, "INSERT").is_err() {
+            if load_view(self.db_ref(), table)?.is_some() {
+                self.require_table_privilege(table, "INSERT")?;
+            }
+            let columns = lowered
+                .columns
+                .iter()
+                .filter_map(|name| object_name_parts(name).pop())
+                .collect::<Vec<_>>();
+            self.require_column_privilege(table, "INSERT", &columns)?;
+        }
+        if let Some(returning) = &insert.returning {
+            let mut names = crate::column_privileges::ReferencedNames::default();
+            names.add_items(returning);
+            self.require_select_on_names(table, &names, &[])?;
+        }
+        Ok(Statement::Insert(lowered))
     }
 
     fn execute_with_rules(
@@ -415,7 +475,7 @@ impl SqlSession<'_> {
             let old = old_rows.get(index).map(Vec::as_slice);
             for rule in rules {
                 for action in &rule.actions {
-                    if let Some((channel, payload)) = rule_notify(action) {
+                    if let Some((channel, payload)) = rule_notify(action)? {
                         // Delivered on commit like a NOTIFY statement.
                         self.pending_notifications.push((channel, payload));
                         continue;
@@ -445,12 +505,7 @@ impl SqlSession<'_> {
                             }
                         }
                         Err(_) => {
-                            if let Some((channel, payload)) = rule_notify(action) {
-                                // Delivered on commit like a NOTIFY statement.
-                                self.pending_notifications.push((channel, payload));
-                            } else {
-                                self.execute(action)?;
-                            }
+                            self.execute(action)?;
                         }
                     }
                 }
@@ -637,24 +692,19 @@ pub(crate) fn take_rule_skip() -> bool {
 }
 
 /// `NOTIFY channel [, 'payload']` as a rule action.
-fn rule_notify(action: &str) -> Option<(String, String)> {
-    let rest = keyword(action.trim(), "NOTIFY")?
-        .trim()
-        .trim_end_matches(';')
-        .trim();
-    let (channel, payload) = match rest.split_once(',') {
-        Some((channel, payload)) => {
-            let payload = payload.trim();
-            let inner = payload.strip_prefix('\'')?.strip_suffix('\'')?;
-            (channel.trim(), inner.replace("''", "'"))
-        }
-        None => (rest, String::new()),
+fn rule_notify(action: &str) -> Result<Option<(String, String)>> {
+    use crate::pg_notification::{
+        notification_command_tag, parse_notification_statement, NotificationCommand,
     };
-    let channel = match channel.strip_prefix('"').and_then(|c| c.strip_suffix('"')) {
-        Some(quoted) => quoted.to_string(),
-        None => channel.to_ascii_lowercase(),
+    if notification_command_tag(action) != Some("NOTIFY") {
+        return Ok(None);
+    }
+    let (NotificationCommand::Notify { channel, payload }, _) =
+        parse_notification_statement(action)?
+    else {
+        return Ok(None);
     };
-    (!channel.is_empty() && !channel.contains(char::is_whitespace)).then_some((channel, payload))
+    Ok(Some((channel, payload)))
 }
 
 fn statement_event(statement: &Statement) -> Option<&'static str> {
@@ -705,20 +755,20 @@ pub(crate) fn pg_rules_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>
 
 /// Deletes the rules of every relation in `relations` (a dropped schema's
 /// tables and views), as PostgreSQL drops a relation's rules with it.
-pub(crate) fn drop_rules_of_relations(db: &mut BicDb, relations: &[String]) -> Result<()> {
+pub(crate) fn drop_rules_of_relations(
+    db: &mut BicDb,
+    relations: &[String],
+) -> Result<Vec<(String, RuleSchema)>> {
     if relations.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let keys = list_rules(db)?
+    let rules = list_rules(db)?
         .iter()
         .filter(|rule| relations.iter().any(|relation| relation == &rule.table))
-        .map(|rule| rule_key(&rule.table, &rule.name))
+        .map(|rule| (rule_key(&rule.table, &rule.name), rule.clone()))
         .collect::<Vec<_>>();
-    for key in keys {
-        match db.delete(RULE_COLLECTION, &key) {
-            Ok(_) | Err(BicDbError::CollectionNotFound(_)) => {}
-            Err(error) => return Err(error.into()),
-        }
+    for (key, _) in &rules {
+        restore_rule(db, key, None)?;
     }
-    Ok(())
+    Ok(rules)
 }

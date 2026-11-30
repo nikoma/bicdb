@@ -370,6 +370,29 @@ fn leading_words(sql: &str, limit: usize) -> Vec<String> {
     words
 }
 
+pub(crate) fn has_concurrent_index_creation_prefix(sql: &str) -> bool {
+    if !leading_sql_keyword(sql).is_some_and(|word| word.eq_ignore_ascii_case("create"))
+        || !sql
+            .as_bytes()
+            .windows(b"concurrently".len())
+            .any(|window| window.eq_ignore_ascii_case(b"concurrently"))
+    {
+        return false;
+    }
+    let words = leading_words(sql, 5);
+    let mut words = words.iter().map(String::as_str);
+    if words.next() != Some("CREATE") {
+        return false;
+    }
+    let next = words.next();
+    let index = if next == Some("UNIQUE") {
+        words.next()
+    } else {
+        next
+    };
+    index == Some("INDEX") && words.next() == Some("CONCURRENTLY") && words.next().is_some()
+}
+
 /// Whether `word` appears at parenthesis depth 0 after `start`.
 fn has_top_level_word(words: &[String], start: usize, word: &str) -> bool {
     let mut depth = 0usize;
@@ -955,6 +978,19 @@ impl SqlSession<'_> {
             })
             .cloned()
             .collect())
+    }
+
+    /// The host's managed index cuts cannot share a SQL statement
+    /// transaction with event trigger callbacks.
+    pub(crate) fn require_no_index_event_triggers(&self, tag: &str) -> Result<()> {
+        for event in ["ddl_command_start", "ddl_command_end", "sql_drop"] {
+            if !self.event_triggers_for(event, tag)?.is_empty() {
+                return Err(SqlError::Unsupported(format!(
+                    "{tag} CONCURRENTLY with active event triggers is not supported"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn fire_event_triggers(

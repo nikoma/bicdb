@@ -306,7 +306,7 @@ fn postgres_pg_dump_constraint_inventory_queries_support_unnest_join_source() {
     );
     assert_eq!(
         checks.rows[0][4],
-        SqlValue::String("CHECK (value > 0)".to_string())
+        SqlValue::String("CHECK ((value > 0))".to_string())
     );
 
     let foreign_keys = session

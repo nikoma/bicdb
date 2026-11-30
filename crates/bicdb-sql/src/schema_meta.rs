@@ -8,6 +8,8 @@
 // imports and the other split modules' re-exports) into scope so the moved
 // code compiles unchanged.
 use crate::*;
+use sqlparser::ast::{Visit, VisitMut, Visitor, VisitorMut};
+use sqlparser::tokenizer::Span;
 
 /// Discover candidates internally, then admit only the actual parent and
 /// referencing descriptors before exposing them. An unrelated UPDATE must
@@ -143,7 +145,93 @@ pub(crate) fn changed_parent_update_keys(
     Ok(changes)
 }
 
+pub(crate) fn parse_profiled_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
+    let mut statements = parse_statements(sql)?;
+    fold_profiled_select_aliases(db, &mut statements)?;
+    Ok(statements)
+}
+
+pub(crate) fn parse_session_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
+    let mut statements = parse_statements_with_session(sql, Some(db))?;
+    fold_profiled_select_aliases(db, &mut statements)?;
+    Ok(statements)
+}
+
+fn unfolded_select_alias(alias: &Ident) -> bool {
+    // A label constructed with Ident::new has no authored source spelling.
+    alias.quote_style.is_none()
+        && alias.span != Span::empty()
+        && alias.value.bytes().any(|byte| byte.is_ascii_uppercase())
+}
+
+pub(crate) fn has_unfolded_select_alias(statement: &Statement) -> bool {
+    struct FindAlias;
+
+    impl Visitor for FindAlias {
+        type Break = ();
+
+        fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+            if select.projection.iter().any(|item| {
+                matches!(item, SelectItem::ExprWithAlias { alias, .. } if unfolded_select_alias(alias))
+            }) {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    Visit::visit(statement, &mut FindAlias).is_break()
+}
+
+/// Fold authored select-list aliases before planning, caching, or Describe.
+/// Oracle lowering and alias generation operate on their own ASTs.
+pub(crate) fn fold_profiled_select_aliases(
+    db: &BicDb,
+    statements: &mut impl VisitMut,
+) -> Result<()> {
+    struct FoldAliases<'db> {
+        db: &'db BicDb,
+        postgres: Option<bool>,
+    }
+
+    impl VisitorMut for FoldAliases<'_> {
+        type Break = SqlError;
+
+        fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<SqlError> {
+            for item in &mut select.projection {
+                let SelectItem::ExprWithAlias { alias, .. } = item else {
+                    continue;
+                };
+                if !unfolded_select_alias(alias) {
+                    continue;
+                }
+                let postgres = match self.postgres {
+                    Some(postgres) => postgres,
+                    None => match oracle::is_oracle_database(self.db) {
+                        Ok(oracle) => *self.postgres.insert(!oracle),
+                        Err(error) => return ControlFlow::Break(error),
+                    },
+                };
+                if !postgres {
+                    return ControlFlow::Continue(());
+                }
+                alias.value.make_ascii_lowercase();
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    match VisitMut::visit(statements, &mut FoldAliases { db, postgres: None }) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(error) => Err(error),
+    }
+}
+
 pub(crate) fn parse_statements(sql: &str) -> Result<Vec<Statement>> {
+    parse_statements_with_session(sql, None)
+}
+
+fn parse_statements_with_session(sql: &str, session_db: Option<&BicDb>) -> Result<Vec<Statement>> {
     #[cfg(test)]
     SQL_PARSE_STATEMENT_CALLS.with(|calls| *calls.borrow_mut() += 1);
 
@@ -196,6 +284,8 @@ pub(crate) fn parse_statements(sql: &str) -> Result<Vec<Statement>> {
     // overflow the stack (aborting the process) on a hostile AST.
     reject_deep_expressions(&statements)?;
     let check_xmltable_aliases = sql_for_parse.contains("bicdb_xmltable_json");
+    let check_xmltable_namespaces =
+        sql_for_parse.contains(crate::xml::XMLTABLE_DUPLICATE_NAMESPACE);
     if let Some(targets) = conflict_targets {
         targets.restore(&mut statements)?;
         reject_deep_expressions(&statements)?;
@@ -205,12 +295,15 @@ pub(crate) fn parse_statements(sql: &str) -> Result<Vec<Statement>> {
         reject_deep_expressions(&statements)?;
     }
     if let Some(recursive) = &recursive {
-        recursive.restore(&mut statements)?;
+        recursive.restore(&mut statements, session_db)?;
         reject_deep_expressions(&statements)?;
     }
     crate::table_queries::reject_unlowered(&statements)?;
     if check_xml_names {
         crate::xml::validate_xml_constructor_names(&statements)?;
+    }
+    if check_xmltable_namespaces {
+        crate::xml::validate_xmltable_namespaces(&statements)?;
     }
     if check_xmltable_aliases {
         crate::xml::validate_xmltable_aliases(&statements)?;
@@ -1268,6 +1361,9 @@ pub(crate) fn load_schema_raw_shared(
             oracle::character_columns::validate(db, &schema)?;
             oracle::national_columns::validate(db, &schema)?;
             oracle::lob_columns::validate(db, &schema)?;
+            if requires_partition_index_catalog(&schema) {
+                db.require_sql_partition_index_v1()?;
+            }
             Some(std::sync::Arc::new(schema))
         }
         Ok(None) => {
@@ -1362,7 +1458,11 @@ fn schema_catalog_snapshot_raw(db: &BicDb) -> Result<Vec<TableSchema>> {
     records
         .into_iter()
         .map(|record| {
-            serde_json::from_value::<TableSchema>(record.metadata).map_err(SqlError::from)
+            let schema = serde_json::from_value::<TableSchema>(record.metadata)?;
+            if requires_partition_index_catalog(&schema) {
+                db.require_sql_partition_index_v1()?;
+            }
+            Ok(schema)
         })
         .collect()
 }
@@ -1992,7 +2092,26 @@ pub(crate) fn guard_foreign_key_targets(db: &BicDb, targets: &[(String, String)]
     Ok(())
 }
 
+fn requires_partition_index_catalog(schema: &TableSchema) -> bool {
+    schema
+        .partition_of
+        .as_ref()
+        .is_some_and(|link| link.primary_index_attached)
+        || schema
+            .indexes
+            .iter()
+            .any(|index| index.partition_only || !index.included_columns.is_empty())
+}
+
 pub(crate) fn prepare_schema_record(db: &mut BicDb, schema: &TableSchema) -> Result<Record> {
+    if crate::citext::has_heap_columns(schema) {
+        crate::citext::validate_heap_schema(db, schema)?;
+        if !db.sql_citext_heap_v1_enabled()
+            || (!schema.indexes.is_empty() && !db.sql_citext_btree_v1_enabled())
+        {
+            return Err(crate::citext::unsupported_heap_use());
+        }
+    }
     let mut schema = schema.clone();
     crate::session::partition_admission::prepare_partition_descriptor(db, &mut schema)?;
     let schema = &schema;
@@ -2002,6 +2121,9 @@ pub(crate) fn prepare_schema_record(db: &mut BicDb, schema: &TableSchema) -> Res
     oracle::national_columns::prepare_save(db, schema)?;
     oracle::lob_columns::prepare_save(db, schema)?;
     oracle::prepare_foreign_key_save(db, schema)?;
+    if requires_partition_index_catalog(schema) {
+        db.enable_sql_partition_index_v1()?;
+    }
     ensure_schema_collection(db)?;
     let metadata = serde_json::to_value(schema)?;
     if sql_profile_active() {
@@ -2140,12 +2262,15 @@ pub(crate) fn default_database_schema() -> DatabaseSchema {
 }
 
 pub(crate) fn list_databases(db: &BicDb) -> Result<Vec<DatabaseSchema>> {
+    list_catalog_databases(db, None)
+}
+
+pub(crate) fn list_catalog_databases(
+    db: &BicDb,
+    tx: Option<&Transaction>,
+) -> Result<Vec<DatabaseSchema>> {
     let mut databases = vec![default_database_schema()];
-    let records = match db.scan_collection(DATABASE_COLLECTION) {
-        Ok(records) => records,
-        Err(BicDbError::CollectionNotFound(_)) => Vec::new(),
-        Err(error) => return Err(error.into()),
-    };
+    let records = session_catalog_records(db, tx, DATABASE_COLLECTION)?;
     for record in records {
         let database = serde_json::from_value::<DatabaseSchema>(record.metadata)?;
         if let Some(existing) = databases
@@ -2214,47 +2339,75 @@ pub(crate) fn database_settings(db: &BicDb, name: &str) -> Result<BTreeMap<Strin
     Ok(BTreeMap::new())
 }
 
-/// Sets (`Some`) or clears (`None`) one database-level session default; `None` setting clears all.
-pub(crate) fn save_database_setting(
-    db: &mut BicDb,
-    name: &str,
-    setting: Option<&str>,
-    value: Option<&str>,
-) -> Result<()> {
-    let mut database = list_databases(db)?
-        .into_iter()
-        .find(|database| database.name.eq_ignore_ascii_case(name))
-        .ok_or_else(|| SqlError::InvalidSql(format!("database \"{name}\" does not exist")))?;
-    match (setting, value) {
-        (Some(setting), Some(value)) => {
-            database
-                .settings
-                .insert(setting.to_string(), value.to_string());
-        }
-        (Some(setting), None) => {
-            database.settings.remove(setting);
-        }
-        (None, _) => database.settings.clear(),
-    }
-    save_database(db, database)
-}
-
 /// Removes a database from the catalog; false when it was not there.
 pub(crate) fn delete_database(db: &mut BicDb, name: &str) -> Result<bool> {
-    match db.delete(DATABASE_COLLECTION, &normalize_database_name(name)) {
-        Ok(deleted) => Ok(deleted),
-        Err(BicDbError::CollectionNotFound(_)) => Ok(false),
-        Err(error) => Err(error.into()),
+    let name = normalize_database_name(name);
+    match db.get(DATABASE_COLLECTION, &name) {
+        Ok(Some(_)) => {}
+        Ok(None) | Err(BicDbError::CollectionNotFound(_)) => return Ok(false),
+        Err(error) => return Err(error.into()),
     }
+    let mut updates = Vec::new();
+    for mut role in list_roles(db)? {
+        if role.database_settings.remove(&name).is_some() {
+            updates.push(stored_role_record(role)?);
+        }
+    }
+    if updates.is_empty() {
+        return Ok(db.delete(DATABASE_COLLECTION, &name)?);
+    }
+    // Remove scoped defaults with the database so reuse of its name does
+    // not give a newly created database the previous database's settings.
+    let mut tx = db.begin_transaction()?;
+    tx.batch_insert(ROLE_COLLECTION, updates)?;
+    tx.delete(DATABASE_COLLECTION, &name)?;
+    tx.commit()?;
+    Ok(true)
 }
 
 pub(crate) fn save_database(db: &mut BicDb, database: DatabaseSchema) -> Result<()> {
     ensure_database_collection(db)?;
-    db.insert(
-        DATABASE_COLLECTION,
-        Record::new(normalize_database_name(&database.name))
-            .with_metadata(serde_json::to_value(database)?),
-    )?;
+    db.insert(DATABASE_COLLECTION, stored_database_record(database)?)?;
+    Ok(())
+}
+
+pub(crate) fn stored_database_record(database: DatabaseSchema) -> Result<Record> {
+    Ok(Record::new(normalize_database_name(&database.name))
+        .with_metadata(serde_json::to_value(database)?))
+}
+
+/// Copies shared settings for registered databases into a store before publication.
+pub fn copy_cluster_database_defaults<'a>(
+    source: &BicDb,
+    target: &mut BicDb,
+    databases: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
+    let mut source_defaults = list_databases(source)?
+        .into_iter()
+        .filter(|database| !database.settings.is_empty())
+        .map(|database| (database.name, database.settings))
+        .collect::<BTreeMap<_, _>>();
+    if source_defaults.is_empty() {
+        return Ok(());
+    }
+    let mut target_databases = list_databases(target)?
+        .into_iter()
+        .map(|database| (database.name.clone(), database))
+        .collect::<BTreeMap<_, _>>();
+    for (name, owner) in databases {
+        let Some(settings) = source_defaults.remove(name) else {
+            continue;
+        };
+        let mut database = target_databases
+            .remove(name)
+            .unwrap_or_else(|| DatabaseSchema {
+                name: name.to_string(),
+                owner: owner.to_string(),
+                settings: BTreeMap::new(),
+            });
+        database.settings = settings;
+        save_database(target, database)?;
+    }
     Ok(())
 }
 
@@ -2274,6 +2427,15 @@ pub(crate) fn list_extensions(db: &BicDb) -> Result<Vec<ExtensionSchema>> {
             serde_json::from_value::<ExtensionSchema>(record.metadata).map_err(SqlError::from)
         })
         .collect()
+}
+
+pub(crate) fn load_extension_schema(db: &BicDb, name: &str) -> Result<Option<ExtensionSchema>> {
+    check_sql_catalog_read(db, EXTENSION_COLLECTION, Some(name))?;
+    match db.get(EXTENSION_COLLECTION, name) {
+        Ok(Some(record)) => Ok(Some(serde_json::from_value(record.metadata.clone())?)),
+        Ok(None) | Err(BicDbError::CollectionNotFound(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(crate) fn user_type_key(schema_name: &str, name: &str) -> String {
@@ -2317,13 +2479,18 @@ fn user_type_catalog_snapshot_raw(db: &BicDb) -> Result<Vec<UserTypeSchema>> {
     db.check_recovery_state()?;
     let records = match db.scan_collection(USER_TYPE_COLLECTION) {
         Ok(records) => records,
-        Err(BicDbError::CollectionNotFound(_)) => return Ok(Vec::new()),
+        Err(BicDbError::CollectionNotFound(_)) => Vec::new(),
         Err(error) => return Err(error.into()),
     };
     let mut types = records
         .into_iter()
         .map(|record| serde_json::from_value::<UserTypeSchema>(record.metadata).map_err(Into::into))
         .collect::<Result<Vec<_>>>()?;
+    if let Some(member) =
+        load_extension_schema(db, crate::citext::NAME)?.and_then(|extension| extension.citext_type)
+    {
+        types.push(member);
+    }
     types.sort_by(|left, right| {
         (&left.schema_name, &left.name).cmp(&(&right.schema_name, &right.name))
     });
@@ -2348,6 +2515,32 @@ pub(crate) fn load_user_type(
         .iter()
         .find(|user_type| user_type.schema_name == schema_name && user_type.name == name)
         .cloned())
+}
+
+/// Resolve type metadata carrying exact stored identifier spellings.
+pub(crate) fn load_user_type_by_stored_spelling(
+    db: &BicDb,
+    name: &str,
+) -> Result<Option<UserTypeSchema>> {
+    if name.contains('"') {
+        let Some((schema, name)) = stored_type_name_parts(name) else {
+            return Ok(None);
+        };
+        return load_user_type(db, &schema, &name);
+    }
+    let (schema, name) = name.rsplit_once('.').unwrap_or(("public", name));
+    load_user_type(db, schema, name)
+}
+
+pub(crate) fn load_user_type_column_by_name(
+    db: &BicDb,
+    pg_type: &str,
+) -> Result<Option<UserTypeColumnSchema>> {
+    let (name, array) = pg_type
+        .strip_suffix("[]")
+        .map(|name| (name, true))
+        .unwrap_or((pg_type, false));
+    Ok(load_user_type_by_stored_spelling(db, name)?.map(|user_type| user_type.column_type(array)))
 }
 
 /// Per-thread, generation-validated memos for the two catalog lookups the
@@ -2388,7 +2581,7 @@ thread_local! {
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
     static VIEW_ROW_TYPE_OID_INDEX: std::cell::RefCell<rustc_hash::FxHashMap<u64, ((u64, u64), std::sync::Arc<RowTypeOidIndex>)>> =
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
-    static USER_TYPES_MEMO: std::cell::RefCell<rustc_hash::FxHashMap<u64, (u64, std::sync::Arc<Vec<UserTypeSchema>>)>> =
+    static USER_TYPES_MEMO: std::cell::RefCell<rustc_hash::FxHashMap<u64, ((u64, u64), std::sync::Arc<Vec<UserTypeSchema>>)>> =
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
 }
 
@@ -2418,7 +2611,10 @@ fn row_type_catalog_snapshot(db: &BicDb) -> Result<std::sync::Arc<RowTypeOidInde
 fn user_type_catalog_snapshot(db: &BicDb) -> Result<std::sync::Arc<Vec<UserTypeSchema>>> {
     db.check_recovery_state()?;
     let key = db.instance_id();
-    let generation = db.collection_generation(USER_TYPE_COLLECTION);
+    let generation = (
+        db.collection_generation(USER_TYPE_COLLECTION),
+        db.collection_generation(EXTENSION_COLLECTION),
+    );
     let hit = USER_TYPES_MEMO.with(|memo| {
         memo.borrow()
             .get(&key)
@@ -2603,6 +2799,23 @@ pub(crate) fn stored_relation_row_type(
         .map(|schema| (schema, array)))
 }
 
+/// Split a stored scalar type spelling without folding either identifier.
+fn stored_type_name_parts(type_name: &str) -> Option<(String, String)> {
+    let parts = Tokenizer::new(&PostgreSqlDialect {}, type_name)
+        .tokenize()
+        .ok()?
+        .into_iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .collect::<Vec<_>>();
+    match parts.as_slice() {
+        [Token::Word(name)] => Some(("public".to_string(), name.value.clone())),
+        [Token::Word(schema), Token::Period, Token::Word(name)] => {
+            Some((schema.value.clone(), name.value.clone()))
+        }
+        _ => None,
+    }
+}
+
 pub fn pg_user_type_oid_by_name(db: &BicDb, type_name: &str) -> Result<Option<i32>> {
     if let Some((schema, array)) = stored_relation_row_type(db, type_name.trim())? {
         return i32::try_from(if array {
@@ -2618,33 +2831,16 @@ pub fn pg_user_type_oid_by_name(db: &BicDb, type_name: &str) -> Result<Option<i3
         .strip_suffix("[]")
         .map(|name| (name.trim(), true))
         .unwrap_or((type_name, false));
-    // Stored routine/collection declarations carry canonical spelling,
-    // including Oracle uppercase and quoted mixed-case identities. The SQL
-    // alias helper folds unquoted words and cannot resolve those declarations.
-    // Tokenize separators so quoted dots/escaped quotes remain one identity,
-    // while preserving the spelling accepted by this catalog API before it
-    // acquired scoped read admission.
-    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, type_name).tokenize() else {
+    let Some((schema_name, name)) = stored_type_name_parts(type_name) else {
         return Ok(None);
     };
-    let parts = tokens
-        .into_iter()
-        .filter(|token| !matches!(token, Token::Whitespace(_)))
-        .collect::<Vec<_>>();
-    let (schema_name, name) = match parts.as_slice() {
-        [Token::Word(name)] => ("public", name.value.as_str()),
-        [Token::Word(schema), Token::Period, Token::Word(name)] => {
-            (schema.value.as_str(), name.value.as_str())
-        }
-        _ => return Ok(None),
-    };
-    let oid = if let Some(user_type) = load_user_type(db, schema_name, name)? {
+    let oid = if let Some(user_type) = load_user_type(db, &schema_name, &name)? {
         if array {
             user_type.array_oid
         } else {
             user_type.oid
         }
-    } else if let Some(schema) = relation_row_schema_by_type_name(db, schema_name, name)? {
+    } else if let Some(schema) = relation_row_schema_by_type_name(db, &schema_name, &name)? {
         if array {
             schema.row_array_type_oid()
         } else {
@@ -2721,6 +2917,23 @@ pub(crate) fn relation_row_regtype_name(
 }
 
 pub(crate) fn pg_table_row_regtype_name(db: &BicDb, oid: i64) -> Result<Option<String>> {
+    if let Some(suffix) = match oid {
+        crate::stat_activity::ROW_TYPE_OID => Some(""),
+        crate::stat_activity::ARRAY_TYPE_OID => Some("[]"),
+        _ => None,
+    } {
+        if !crate::stat_activity::catalog_identity_available(db)? {
+            return Ok(None);
+        }
+        let name = format!("{}{suffix}", crate::stat_activity::NAME);
+        return Ok(Some(
+            if resolve_regtype_oid(db, &name)? == Some(oid as u32) {
+                name
+            } else {
+                format!("pg_catalog.{name}")
+            },
+        ));
+    }
     let Some(CatalogOid::Row(index, position)) = catalog_oid(db, oid)? else {
         return Ok(None);
     };
@@ -3011,6 +3224,12 @@ pub fn pg_user_range_values(
 }
 
 pub(crate) fn save_user_type(db: &mut BicDb, user_type: &UserTypeSchema) -> Result<()> {
+    crate::foreign_data::require_unclaimed_type_names(
+        db,
+        None,
+        &user_type.schema_name,
+        &user_type.name,
+    )?;
     oracle::temporal_columns::prepare_user_type_save(db, user_type)?;
     oracle::collections::prepare_save(db, user_type)?;
     ensure_user_type_collection(db)?;
@@ -3198,6 +3417,8 @@ pub(crate) fn default_role_schema(name: &str) -> RoleSchema {
         password_set: false,
         valid_until: None,
         settings: BTreeMap::new(),
+        database_settings: BTreeMap::new(),
+        global_settings: BTreeMap::new(),
     }
 }
 
@@ -3220,11 +3441,16 @@ pub(crate) fn create_role_record(
         }
         return Err(SqlError::DuplicateRole { name: role.name });
     }
+    save_role_record(db, role)
+}
+
+pub(crate) fn stored_role_record(role: RoleSchema) -> Result<Record> {
+    Ok(Record::new(&role.name).with_metadata(serde_json::to_value(role)?))
+}
+
+pub(crate) fn save_role_record(db: &mut BicDb, role: RoleSchema) -> Result<()> {
     ensure_role_collection(db)?;
-    db.insert(
-        ROLE_COLLECTION,
-        Record::new(&role.name).with_metadata(serde_json::to_value(role)?),
-    )?;
+    db.insert(ROLE_COLLECTION, stored_role_record(role)?)?;
     Ok(())
 }
 
@@ -3302,20 +3528,40 @@ pub(crate) fn role_exists(db: &BicDb, name: &str) -> Result<bool> {
     }
 }
 
+fn session_catalog_records(
+    db: &BicDb,
+    tx: Option<&Transaction>,
+    name: &str,
+) -> Result<Vec<Record>> {
+    let records = match tx {
+        Some(tx) => tx.scan_collection(name),
+        None => db.scan_collection(name),
+    };
+    match records {
+        Ok(records) => Ok(records),
+        Err(BicDbError::CollectionNotFound(_)) => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) fn list_roles(db: &BicDb) -> Result<Vec<RoleSchema>> {
+    list_catalog_roles(db, None)
+}
+
+pub(crate) fn list_catalog_roles(db: &BicDb, tx: Option<&Transaction>) -> Result<Vec<RoleSchema>> {
     check_sql_catalog_read(db, ROLE_COLLECTION, None)?;
     let mut roles = vec![current_role_schema()];
-    let records = match db.scan_collection(ROLE_COLLECTION) {
-        Ok(records) => records,
-        Err(BicDbError::CollectionNotFound(_)) => Vec::new(),
-        Err(error) => return Err(error.into()),
-    };
+    let records = session_catalog_records(db, tx, ROLE_COLLECTION)?;
     for record in records {
         let role = serde_json::from_value::<RoleSchema>(record.metadata)?;
-        if !roles
-            .iter()
-            .any(|candidate| candidate.name.eq_ignore_ascii_case(&role.name))
+        if let Some(existing) = roles
+            .iter_mut()
+            .find(|candidate| candidate.name.eq_ignore_ascii_case(&role.name))
         {
+            existing.settings = role.settings;
+            existing.database_settings = role.database_settings;
+            existing.global_settings = role.global_settings;
+        } else {
             roles.push(role);
         }
     }
@@ -3379,7 +3625,16 @@ pub fn copy_cluster_role_catalog(source: &BicDb, target: &mut BicDb) -> Result<(
     ensure_role_membership_collection(target)?;
     for role in list_roles(source)? {
         // Predefined roles exist in every database without a stored record.
-        if role.name != current_role_name() && !is_predefined_role(&role.name) {
+        if role.name == current_role_name() {
+            if !role.settings.is_empty()
+                || !role.database_settings.is_empty()
+                || !role.global_settings.is_empty()
+            {
+                save_role_record(target, role)?;
+            } else {
+                delete_role_record(target, &role.name)?;
+            }
+        } else if !is_predefined_role(&role.name) {
             if role_exists(target, &role.name)? {
                 delete_role_record(target, &role.name)?;
             }
@@ -3775,9 +4030,6 @@ pub(crate) fn role_schema_shared(
 ) -> Result<Option<std::sync::Arc<RoleSchema>>> {
     check_sql_catalog_read(db, ROLE_COLLECTION, None)?;
     let name = normalize_role_name(name);
-    if name == current_role_name() {
-        return Ok(Some(std::sync::Arc::new(current_role_schema())));
-    }
     if is_predefined_role(&name) {
         return Ok(Some(std::sync::Arc::new(default_role_schema(&name))));
     }
@@ -3792,12 +4044,23 @@ pub(crate) fn role_schema_shared(
     if let Some(hit) = hit {
         return Ok(hit);
     }
-    let loaded = match db.get(ROLE_COLLECTION, &key.1) {
-        Ok(Some(record)) => Some(std::sync::Arc::new(serde_json::from_value::<RoleSchema>(
+    let stored = match db.get(ROLE_COLLECTION, &key.1) {
+        Ok(Some(record)) => Some(serde_json::from_value::<RoleSchema>(
             record.metadata.clone(),
-        )?)),
+        )?),
         Ok(None) | Err(BicDbError::CollectionNotFound(_)) => None,
         Err(error) => return Err(error.into()),
+    };
+    let loaded = if key.1 == current_role_name() {
+        let mut role = current_role_schema();
+        if let Some(stored) = stored {
+            role.settings = stored.settings;
+            role.database_settings = stored.database_settings;
+            role.global_settings = stored.global_settings;
+        }
+        Some(std::sync::Arc::new(role))
+    } else {
+        stored.map(std::sync::Arc::new)
     };
     ROLE_SCHEMA_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
@@ -3807,6 +4070,33 @@ pub(crate) fn role_schema_shared(
         memo.insert(key, (generation, loaded.clone()));
     });
     Ok(loaded)
+}
+
+pub(crate) fn load_role_schema_in_transaction(
+    tx: &Transaction,
+    name: &str,
+) -> Result<Option<RoleSchema>> {
+    let name = normalize_role_name(name);
+    if is_predefined_role(&name) {
+        return Ok(Some(default_role_schema(&name)));
+    }
+    let stored = match tx.get(ROLE_COLLECTION, &name) {
+        Ok(Some(record)) => Some(serde_json::from_value::<RoleSchema>(
+            record.metadata.clone(),
+        )?),
+        Ok(None) | Err(BicDbError::CollectionNotFound(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
+    if name == current_role_name() {
+        let mut role = current_role_schema();
+        if let Some(stored) = stored {
+            role.settings = stored.settings;
+            role.database_settings = stored.database_settings;
+            role.global_settings = stored.global_settings;
+        }
+        return Ok(Some(role));
+    }
+    Ok(stored)
 }
 
 pub(crate) fn load_role_schema(db: &BicDb, name: &str) -> Result<Option<RoleSchema>> {
@@ -4095,6 +4385,7 @@ pub(crate) fn resolve_session_relation_name_if_exists(db: &BicDb, name: &str) ->
 pub(crate) struct RelationNameMemoEntry {
     pub(crate) schema_generation: u64,
     pub(crate) view_generation: u64,
+    pub(crate) foreign_generation: u64,
     pub(crate) collection_count: usize,
     pub(crate) direct_collection_present: bool,
     pub(crate) legacy_collection_present: bool,
@@ -4122,6 +4413,7 @@ pub(crate) fn resolve_relation_name_memoized(db: &BicDb, name: &str) -> Option<S
     let db_key = db.instance_id();
     let schema_generation = db.collection_generation(SCHEMA_COLLECTION);
     let view_generation = db.collection_generation(VIEW_COLLECTION);
+    let foreign_generation = db.collection_generation(crate::foreign_data::FOREIGN_DATA_COLLECTION);
     let collection_count = db.collection_count();
     let direct_collection_present = db.has_collection(name);
     let legacy = legacy_public_relation_name(name);
@@ -4133,6 +4425,7 @@ pub(crate) fn resolve_relation_name_memoized(db: &BicDb, name: &str) -> Option<S
         memo.borrow().get(&key).and_then(|entry| {
             (entry.schema_generation == schema_generation
                 && entry.view_generation == view_generation
+                && entry.foreign_generation == foreign_generation
                 && entry.collection_count == collection_count
                 && entry.direct_collection_present == direct_collection_present
                 && entry.legacy_collection_present == legacy_collection_present)
@@ -4149,7 +4442,9 @@ pub(crate) fn resolve_relation_name_memoized(db: &BicDb, name: &str) -> Option<S
         || graph_virtual_table_names().contains(&name)
     {
         Some(name.to_string())
-    } else if exact_view_name_exists(db, name) {
+    } else if exact_view_name_exists(db, name)
+        || crate::foreign_data::foreign_table(db, None, name).is_ok_and(|table| table.is_some())
+    {
         Some(name.to_string())
     } else {
         legacy.filter(|legacy| {
@@ -4168,6 +4463,7 @@ pub(crate) fn resolve_relation_name_memoized(db: &BicDb, name: &str) -> Option<S
             RelationNameMemoEntry {
                 schema_generation,
                 view_generation,
+                foreign_generation,
                 collection_count,
                 direct_collection_present,
                 legacy_collection_present,
@@ -4286,6 +4582,18 @@ pub(crate) fn acl_value(grants: Vec<PrivilegeGrant>) -> Result<SqlValue> {
     acl_value_with_grantor(grants, &current_role_name())
 }
 
+fn acl_role_name(name: &str) -> String {
+    // ACL items use their own role-name syntax and allow SQL keywords unquoted.
+    if name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        name.to_string()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
 pub(crate) fn acl_value_with_grantor(
     grants: Vec<PrivilegeGrant>,
     grantor: &str,
@@ -4301,26 +4609,22 @@ pub(crate) fn acl_value_with_grantor(
             .insert(privilege_acl_code(&grant.privilege).to_string());
     }
     let privilege_order = "arwdDxtmXUCTc";
-    let grantor = pg_quote_ident(grantor);
-    let entries = by_grantee
-        .into_iter()
-        .map(|(grantee, privileges)| {
-            let mut privileges = privileges.into_iter().collect::<Vec<_>>();
-            privileges.sort_by_key(|privilege| {
-                privilege_order
-                    .find(privilege.as_str())
-                    .unwrap_or(privilege_order.len())
-            });
-            let grantee = if grantee.eq_ignore_ascii_case("public") {
-                String::new()
-            } else {
-                pg_quote_ident(&grantee)
-            };
-            format!("{grantee}={}/{grantor}", privileges.concat())
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    Ok(SqlValue::String(format!("{{{entries}}}")))
+    let grantor = acl_role_name(grantor);
+    let entries = by_grantee.into_iter().map(|(grantee, privileges)| {
+        let mut privileges = privileges.into_iter().collect::<Vec<_>>();
+        privileges.sort_by_key(|privilege| {
+            privilege_order
+                .find(privilege.as_str())
+                .unwrap_or(privilege_order.len())
+        });
+        let grantee = if grantee.eq_ignore_ascii_case("public") {
+            String::new()
+        } else {
+            acl_role_name(&grantee)
+        };
+        format!("{grantee}={}/{grantor}", privileges.concat())
+    });
+    Ok(crate::foreign_data::text_array_value(entries))
 }
 
 pub(crate) fn privilege_acl_code(privilege: &str) -> &str {
@@ -5746,7 +6050,43 @@ pub(crate) fn hydrate_view_column_type(db: &BicDb, column: &mut ColumnSchema) ->
     Ok(())
 }
 
+fn reject_citext_columns(columns: &[ColumnSchema]) -> Result<()> {
+    if columns.iter().any(|column| {
+        column
+            .user_type
+            .as_ref()
+            .is_some_and(|ty| crate::citext::is_member(&ty.kind))
+    }) {
+        return Err(crate::citext::unsupported());
+    }
+    Ok(())
+}
+
 pub(crate) fn save_view(db: &mut BicDb, view: &ViewSchema) -> Result<()> {
+    crate::foreign_data::require_unclaimed_relation_name(db, None, &view.name)?;
+    let view_namespace = relation_catalog_namespace(db, &view.name)?;
+    crate::foreign_data::require_unclaimed_type_names(
+        db,
+        None,
+        &view_namespace,
+        &catalog_display_name(&view.name),
+    )?;
+    reject_citext_columns(&view.columns)?;
+    if db.sql_citext_heap_v1_enabled()
+        || view
+            .query_sql
+            .to_ascii_lowercase()
+            .contains(crate::citext::NAME)
+    {
+        if let Ok(statements) = parse_statements(&view.query_sql) {
+            if crate::citext::contains_member(db, &statements)? {
+                return Err(crate::citext::unsupported());
+            }
+            if crate::citext::reads_heap(db, &statements)? {
+                return Err(crate::citext::unsupported_heap_use());
+            }
+        }
+    }
     require_user_relation_name(&view.name)?;
     oracle::prepare_hierarchy_save(db, &view.query_sql)?;
     ensure_view_collection(db)?;
@@ -7320,11 +7660,186 @@ pub(crate) fn reserve_relation_type_oids(
     Ok((allocated[0], allocated[1]))
 }
 
+/// SQL relation names share one namespace even when their durable storage
+/// uses separate catalogs. Index candidates carry their ordinary DDL key and
+/// owning table; a concurrent owner carries its exact durable run instead.
+pub(crate) enum RelationNamespaceOccupant {
+    OtherRelation,
+    Indexes(BTreeSet<(String, String)>),
+    ConcurrentIndex(bicdb_core::PagedConcurrentSqlIndex),
+}
+
+pub(crate) fn relation_namespace_occupant(
+    db: &BicDb,
+    namespace: &str,
+    logical: &str,
+) -> Result<Option<RelationNamespaceOccupant>> {
+    let temp_namespace = (namespace == "pg_temp")
+        .then(crate::search_path::active_temp_schema)
+        .flatten();
+    let namespace = temp_namespace.as_deref().unwrap_or(match namespace {
+        "" => "public",
+        "pg_temp" => "pg_temp_",
+        namespace => namespace,
+    });
+    let physical = relation_name_from_parts(&[namespace.into(), logical.into()])?;
+    let ordinary_relation = load_schema(db, &physical)?.is_some()
+        || load_view(db, &physical)?.is_some()
+        || load_sequence(db, &physical)?.is_some()
+        || (!is_internal_sql_collection(&physical) && db.has_collection(&physical))
+        || crate::foreign_data::foreign_table(db, None, &physical)?.is_some();
+    if let Some(index) = resolve_concurrent_sql_index(db, namespace, logical)? {
+        if ordinary_relation {
+            return Err(SqlError::InvalidSql(format!(
+                "relation identity is ambiguous for \"{namespace}.{logical}\""
+            )));
+        }
+        return Ok(Some(RelationNamespaceOccupant::ConcurrentIndex(index)));
+    }
+    // A relation in an earlier schema shadows every object of the same name
+    // further down the path, even when that relation has a different kind.
+    if ordinary_relation {
+        return Ok(Some(RelationNamespaceOccupant::OtherRelation));
+    }
+    Ok(
+        ordinary_index_names_in_namespace(db, namespace, logical, physical)?
+            .map(RelationNamespaceOccupant::Indexes),
+    )
+}
+
+pub(crate) fn ordinary_index_names_in_namespace(
+    db: &BicDb,
+    namespace: &str,
+    logical: &str,
+    physical: String,
+) -> Result<Option<BTreeSet<(String, String)>>> {
+    let schemas = list_schemas(db)?;
+    let views = list_views(db)?;
+    let definitions = db.index_definitions();
+    // CREATE INDEX may store a qualified index under the encoded
+    // relation identity. Keep that exact identity for the later
+    // removal; comparing only the visible last identifier misses it.
+    let identities = BTreeSet::from([logical.to_string(), physical]);
+    let mut candidates = BTreeSet::new();
+    for schema in &schemas {
+        let schema_namespace = if schema.schema_name.is_empty() {
+            "public"
+        } else {
+            &schema.schema_name
+        };
+        if schema_namespace != namespace {
+            continue;
+        }
+        for identity in &identities {
+            let storage = sql_index_storage_name(namespace, identity);
+            if (!primary_key_columns_for_schema(schema).is_empty()
+                && schema.primary_key_constraint_name() == *identity)
+                || schema.constraints.iter().any(|constraint| matches!(constraint,
+                    ConstraintSchema::Unique { name, .. } | ConstraintSchema::UniqueWithNullPolicy { name, .. } | ConstraintSchema::Exclusion { name, .. } if name == identity))
+                || schema.indexes.iter().any(|index| &index.name == identity)
+                || definitions.iter().any(|index| index.name == storage && index.collection == schema.name)
+            { candidates.insert((identity.clone(), schema.name.clone())); }
+        }
+    }
+    for view in &views {
+        if relation_catalog_namespace(db, &view.name)? == namespace {
+            for identity in &identities {
+                let storage = sql_index_storage_name(namespace, identity);
+                if view.indexes.iter().any(|index| &index.name == identity)
+                    || definitions
+                        .iter()
+                        .any(|index| index.name == storage && index.collection == view.name)
+                {
+                    candidates.insert((identity.clone(), view.name.clone()));
+                }
+            }
+        }
+    }
+    // Native-only collections retain their existing public-namespace
+    // SQL exposure. A namespace-qualified SQL relation must match its
+    // actual schema/view above, never another namespace's index name.
+    if namespace == "public" {
+        for index in &definitions {
+            if index.name == sql_index_storage_name(namespace, logical)
+                && !schemas.iter().any(|schema| schema.name == index.collection)
+                && !views.iter().any(|view| view.name == index.collection)
+            {
+                candidates.insert((logical.to_string(), index.collection.clone()));
+            }
+        }
+    }
+    Ok((!candidates.is_empty()).then_some(candidates))
+}
+
+pub(crate) fn relation_namespace_occupied(
+    db: &BicDb,
+    namespace: &str,
+    physical_or_logical_name: &str,
+) -> Result<bool> {
+    let logical = logical_relation_name(physical_or_logical_name)
+        .unwrap_or_else(|| physical_or_logical_name.to_owned());
+    Ok(relation_namespace_occupant(db, namespace, &logical)?.is_some())
+}
+
+/// Resolve the SQL owner of a concurrent generation only when its descriptor
+/// agrees with the current table OID, namespace, and Core storage identity.
+pub(crate) fn resolve_concurrent_sql_index(
+    db: &BicDb,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<bicdb_core::PagedConcurrentSqlIndex>> {
+    let Some(index) = db.resolve_paged_concurrent_sql_index(namespace, name)? else {
+        return Ok(None);
+    };
+    let schema = load_schema(db, &index.definition.collection)?;
+    validate_concurrent_sql_index_identity(&index, schema.as_ref())?;
+    Ok(Some(index))
+}
+
+pub(crate) fn validate_concurrent_sql_index_identity(
+    index: &bicdb_core::PagedConcurrentSqlIndex,
+    schema: Option<&TableSchema>,
+) -> Result<()> {
+    let namespace = &index.identity.schema_name;
+    let name = &index.identity.index_name;
+    if i64::from(index.identity.index_oid) != secondary_index_oid(namespace, name)
+        || index.definition.name != sql_index_storage_name(namespace, name)
+        || !schema.is_some_and(|schema| {
+            let schema_name = if schema.schema_name.is_empty() {
+                "public"
+            } else {
+                &schema.schema_name
+            };
+            schema.name == index.definition.collection
+                && schema_name == namespace
+                && table_relation_oid(schema) == i64::from(index.identity.table_oid)
+        })
+    {
+        return Err(SqlError::InvalidSql(
+            "concurrent index no longer matches its bound SQL relation identity".into(),
+        ));
+    }
+    Ok(())
+}
+
 // Metadata only: allocating an identifier must not scan user table contents.
 pub(crate) fn catalog_relation_oid_set(db: &BicDb) -> Result<BTreeSet<i64>> {
     let schemas = relation_schemas(db)?;
     let table_oids = table_oids(db);
     let mut occupied = table_oids.values().copied().collect::<BTreeSet<_>>();
+    if db.has_collection(crate::foreign_data::FOREIGN_DATA_COLLECTION) {
+        occupied.extend(
+            crate::foreign_data::load_foreign_catalog(db, None)?
+                .tables
+                .iter()
+                .map(|table| table.oid),
+        );
+    }
+    occupied.extend(
+        db.paged_concurrent_sql_index_oids()?
+            .into_iter()
+            .map(i64::from),
+    );
     for schema in &schemas {
         if !primary_key_columns_for_schema(schema).is_empty() {
             if let Some(oid) = table_oids.get(&schema.name) {

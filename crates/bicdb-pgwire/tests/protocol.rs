@@ -1714,7 +1714,7 @@ fn startup_settings_remain_the_defaults_after_reset_and_discard() {
                 "-c application_name=earlier -c TimeZone=UTC -c statement_timeout=50 -c app.mode=initial -c search_path=pg_catalog",
             ),
             ("application_name", "Editor café"),
-            ("TimeZone", "America/New_York"),
+            ("TimeZone", "america/new_york"),
             ("DateStyle", "ISO, DMY"),
             ("app.mode", "direct"),
         ],

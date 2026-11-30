@@ -117,3 +117,38 @@ impl SqlSession<'_> {
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readonly_text_batch_preserves_json_table_duplicate_diagnostic() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = BicDb::open_with_config(
+            dir.path(),
+            bicdb_core::DbConfig::default().with_fsync(false),
+        )
+        .unwrap();
+        let mut session = SqlSession::new(&mut db);
+        session.execute("BEGIN READ ONLY").unwrap();
+        assert!(session.transaction_read_only());
+
+        // Public session execution splits batches at the outer boundary.
+        // Exercise the direct read-only statement-list path too.
+        let error = session
+            .execute_text_statements(
+                r#"SELECT 1; SELECT * FROM JSON_TABLE(jsonb'"1.23"', '$.a' COLUMNS (js2 int path '$', js2 int path '$'));"#,
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(error.sqlstate(), "42712");
+        assert!(error
+            .to_string()
+            .contains("duplicate JSON_TABLE column or path name: js2"));
+        let parse_error = session
+            .execute_text_statements("SELEC 1", true)
+            .unwrap_err();
+        assert_eq!(parse_error.sqlstate(), "25006");
+    }
+}

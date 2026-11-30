@@ -4318,8 +4318,15 @@ impl<'db> SqlSession<'db> {
         let parse_sql = options
             .as_ref()
             .map_or(sql, |(stripped, _)| stripped.as_str());
-        let statements = parse_session_statements(self.db_ref(), parse_sql, false)
-            .map_err(|_| read_only::violation())?;
+        let statements =
+            parse_session_statements(self.db_ref(), parse_sql, self.column_references_checkable())
+                .map_err(|error| {
+                    if crate::json_table::is_duplicate_column_error(&error) {
+                        error
+                    } else {
+                        read_only::violation()
+                    }
+                })?;
         if statements.len() > 1 {
             return self.execute_statement_list(&statements);
         }

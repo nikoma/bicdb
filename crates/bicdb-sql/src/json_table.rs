@@ -268,6 +268,8 @@ fn json_table_subquery(
     }
 }
 
+const DUPLICATE_COLUMN_MESSAGE: &str = "duplicate JSON_TABLE column or path name: ";
+
 fn require_unique_columns(columns: &[JsonTableColumn], names: &mut BTreeSet<String>) -> Result<()> {
     for column in columns {
         let name = match column {
@@ -278,20 +280,31 @@ fn require_unique_columns(columns: &[JsonTableColumn], names: &mut BTreeSet<Stri
                 continue;
             }
         };
+        // Session SQL already clips identifiers before parsing. Metadata
+        // inference can reach this visitor without that lexer preflight.
+        let clipped = crate::identifier_truncation::clip(&name.value);
         let name = if name.quote_style.is_some() {
-            name.value.clone()
+            clipped.to_string()
         } else {
-            name.value.to_ascii_lowercase()
+            clipped.to_ascii_lowercase()
         };
         if !names.insert(name.clone()) {
             return Err(SqlError::data_exception(
                 "42712",
-                format!("duplicate JSON_TABLE column or path name: {name}"),
+                format!("{DUPLICATE_COLUMN_MESSAGE}{name}"),
                 None,
             ));
         }
     }
     Ok(())
+}
+
+pub(crate) fn is_duplicate_column_error(error: &SqlError) -> bool {
+    matches!(
+        error,
+        SqlError::DataException { sqlstate: "42712", message, .. }
+            if message.starts_with(DUPLICATE_COLUMN_MESSAGE)
+    )
 }
 
 pub(crate) fn validate_authored_columns(db: &BicDb, statements: &[Statement]) -> Result<()> {

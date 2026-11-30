@@ -653,6 +653,10 @@ fn json_table_column_names_share_one_namespace() {
     let dir = tempfile::tempdir().unwrap();
     let mut db =
         BicDb::open_with_config(dir.path(), DbConfig::default().with_fsync(false)).unwrap();
+    let truncated = "012345678901234567890123456789012345678901234567890123456789012";
+    let long_names = format!(
+        r#"SELECT * FROM JSON_TABLE('[]'::jsonb, '$' COLUMNS ("{truncated}34a" int PATH '$', "{truncated}34b" int PATH '$'))"#
+    );
     let cases = [
         (
             r#"SELECT * FROM JSON_TABLE(jsonb'"1.23"', '$.a' COLUMNS (js2 int path '$', js2 int path '$'))"#,
@@ -662,6 +666,7 @@ fn json_table_column_names_share_one_namespace() {
             "SELECT * FROM JSON_TABLE('[9]', '$[*]' COLUMNS (item FOR ORDINALITY, NESTED PATH '$' COLUMNS (ITEM int PATH '$')))",
             "item",
         ),
+        (long_names.as_str(), truncated),
     ];
     for (sql, name) in cases {
         let diagnostic = format!("duplicate JSON_TABLE column or path name: {name}");
@@ -672,6 +677,18 @@ fn json_table_column_names_share_one_namespace() {
         assert_eq!(describe.sqlstate(), "42712");
         assert!(describe.to_string().contains(&diagnostic), "{describe}");
     }
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute("CREATE TABLE jt_conflict_target (id int, value int)")
+        .unwrap();
+    drop(session);
+    let conflict = bicdb_sql::infer_parameter_types(
+        &db,
+        "INSERT INTO jt_conflict_target SELECT * FROM JSON_TABLE('[9]', '$[*]' COLUMNS (id int PATH '$', id FOR ORDINALITY)) ON CONFLICT (id) WHERE id > 0 DO NOTHING",
+    )
+    .unwrap_err();
+    assert_eq!(conflict.sqlstate(), "42712");
+
     let mut session = SqlSession::new(&mut db);
     assert_eq!(
         rows(

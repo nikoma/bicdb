@@ -107,8 +107,8 @@ fn parse_inference_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
         raw_do_block_language(sql)?;
         return Ok(Vec::new());
     }
-    if let Some(mut statements) = parse_postgres_conflict_inference(sql)? {
-        fold_profiled_select_aliases(db, &mut statements)?;
+    if crate::conflict_inference::requires_lowering(sql) {
+        let statements = parse_profiled_statements(db, sql)?;
         oracle::lock_waits::validate(db, &statements)?;
         return Ok(statements);
     }

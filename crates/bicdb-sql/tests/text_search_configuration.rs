@@ -7,6 +7,7 @@ fn new_builtin_copies_use_token_mappings_without_rewriting_legacy_copies() {
     let mut db = BicDb::open(root.path()).unwrap();
     let configurations = "__bicdb_pg_ts_configurations";
     db.create_collection(configurations).unwrap();
+    // Old BicDB stores persisted the BicDB built-in English configuration OID.
     db.insert(
         configurations,
         Record::new("9876543").with_metadata(serde_json::json!({
@@ -14,7 +15,7 @@ fn new_builtin_copies_use_token_mappings_without_rewriting_legacy_copies() {
             "schema": "public",
             "name": "legacy_copy",
             "owner": "bicdb",
-            "source_oid": 13248
+            "source_oid": 810102
         })),
     )
     .unwrap();

@@ -103,7 +103,16 @@ def cargo_test_invocations(packages, threads):
     # The stable sort keeps the original order of every other target.
     invocations.sort(key=later_target)
     for package, selection, target_threads in invocations:
-        command = ["cargo", "test", "-p", package["name"], *selection, "--locked", "--message-format=json-render-diagnostics", "--", f"--test-threads={target_threads}"]
+        profile = []
+        if (package["name"], selection[1] if selection[:1] == ["--test"] else None) == PRIORITY_TARGET:
+            # The move measures production wall-clock availability. Match
+            # the native Core fixtures' lightly optimized workspace profile.
+            profile = ["--config", "profile.dev.opt-level=1"]
+        command = [
+            "cargo", "test", "-p", package["name"], *selection, *profile,
+            "--locked", "--message-format=json-render-diagnostics",
+            "--", f"--test-threads={target_threads}",
+        ]
         yield package, command
 
 

@@ -33,9 +33,10 @@ SERIAL_TARGETS = {
 SHARD_PACKAGES = {
     "cli": {"bicdb"},
     "engine-consumers": {
-        "bicdb-analytics", "bicdb-bench", "bicdb-lua", "bicdb-resp",
+        "bicdb-analytics", "bicdb-lua", "bicdb-resp",
         "bicdb-script", "bicdb-wasm", "bicdb-workflow",
     },
+    "bench": {"bicdb-bench"},
     "app-runtime": {
         "bicdb-app-host", "bicdb-app-runtime", "bicdb-extension",
         "bicdb-extension-example", "bicdb-website-host-example",

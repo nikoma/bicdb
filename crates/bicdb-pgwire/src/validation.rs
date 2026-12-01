@@ -2207,8 +2207,10 @@ mod tests {
     fn live_metadata_leader_bootstraps_and_promotes_a_new_learner() {
         let leader_root = tempfile::tempdir().unwrap();
         let learner_root = tempfile::tempdir().unwrap();
-        let leader_address = unused_loopback_address();
-        let learner_address = unused_loopback_address();
+        let leader_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let learner_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let leader_address = leader_listener.local_addr().unwrap().to_string();
+        let learner_address = learner_listener.local_addr().unwrap().to_string();
         let leader_id = bicdb_core::ClusterNodeId::new("n1").unwrap();
         let learner_id = bicdb_core::ClusterNodeId::new("n2").unwrap();
         let cluster_id = bicdb_core::ClusterId::new("metadata-bootstrap-cluster").unwrap();
@@ -2270,7 +2272,11 @@ mod tests {
             db.close().unwrap();
         }
         let leader_server = PgWireServer::open(leader_root.path(), pgwire.clone()).unwrap();
-        start_distribution_supervisor(Arc::clone(&leader_server), automatic_test_supervisor());
+        start_distribution_supervisor_on_listener(
+            Arc::clone(&leader_server),
+            automatic_test_supervisor(),
+            leader_listener,
+        );
         let election_deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if bicdb_core::MetadataConsensusStore::inspect(leader_root.path())
@@ -2373,7 +2379,11 @@ mod tests {
             .unwrap();
 
         let learner_server = PgWireServer::open(learner_root.path(), pgwire).unwrap();
-        start_distribution_supervisor(Arc::clone(&learner_server), automatic_test_supervisor());
+        start_distribution_supervisor_on_listener(
+            Arc::clone(&learner_server),
+            automatic_test_supervisor(),
+            learner_listener,
+        );
         let promotion_deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let leader_status =

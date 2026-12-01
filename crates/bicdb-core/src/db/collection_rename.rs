@@ -288,6 +288,9 @@ impl BicDb {
     /// each from this node's own rows. A failed build is reported and skipped:
     /// reads stay correct without the index.
     fn reconcile_local_indexes(&mut self, wanted: &[IndexDefinition]) -> Result<()> {
+        for definition in wanted {
+            self.require_unreserved_paged_index_name(&definition.name)?;
+        }
         self.local_index_maintenance = true;
         let result = (|| {
             for existing in self.index_definitions() {
@@ -335,6 +338,8 @@ impl BicDb {
         if old == new {
             return Ok(());
         }
+        self.require_no_concurrent_index_baseline(old)?;
+        self.require_no_concurrent_index_baseline(new)?;
         if !self.collections.contains_key(old) {
             return Err(BicDbError::CollectionNotFound(old.to_string()));
         }
@@ -356,7 +361,9 @@ impl BicDb {
                 )
             })
             .filter(|(old_history, _)| self.collections.contains_key(old_history));
-        if let Some((_, new_history)) = history.as_ref() {
+        if let Some((old_history, new_history)) = history.as_ref() {
+            self.require_no_concurrent_index_baseline(old_history)?;
+            self.require_no_concurrent_index_baseline(new_history)?;
             if self.collections.contains_key(new_history) {
                 return Err(BicDbError::CollectionAlreadyExists(new_history.clone()));
             }
@@ -443,6 +450,10 @@ impl BicDb {
     /// Moves one catalog entry, publishing the collection catalog (with
     /// `renamed_from`) before the index catalog.
     fn rename_collection_entry(&mut self, old: &str, new: &str) -> Result<()> {
+        self.require_no_concurrent_index_baseline(old)?;
+        self.require_no_concurrent_index_baseline(new)?;
+        self.cleanup_collection_paged_btree_reindexes(old)?;
+        self.cleanup_collection_paged_full_text_reindexes(old)?;
         let state = self
             .collections
             .remove(old)
@@ -453,6 +464,10 @@ impl BicDb {
         state.meta.storage_name = (storage != new).then(|| storage.clone());
         state.meta.renamed_from = Some(old.to_string());
         self.collections.insert(new.to_string(), RwLock::new(state));
+        if let Some(mut stats) = self.planner_stats.tables.remove(old) {
+            stats.collection = new.to_string();
+            self.planner_stats.tables.insert(new.to_string(), stats);
+        }
         {
             let mut aliases = self.storage_aliases.write();
             aliases.remove(old);
@@ -491,10 +506,6 @@ impl BicDb {
             Err(error) => return Err(error.into()),
         }
 
-        if let Some(stats) = self.planner_stats.tables.remove(old) {
-            self.planner_stats.tables.insert(new.to_string(), stats);
-            self.persist_planner_stats()?;
-        }
         Ok(())
     }
 }
@@ -738,6 +749,8 @@ impl BicDb {
         if old == new {
             return Ok(());
         }
+        self.require_no_concurrent_index_baseline(old)?;
+        self.require_no_concurrent_index_baseline(new)?;
         // A Transaction retains database access independently of this exclusive
         // borrow. Only the supplied transaction's overlays are rebound below;
         // A declared scope atomically excludes prior and future observations of

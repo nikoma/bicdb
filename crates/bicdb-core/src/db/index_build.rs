@@ -2,6 +2,70 @@
 //! unchanged — a separate `impl` block on the same type.
 use super::*;
 
+#[cfg(test)]
+mod planner_stats_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_planner_stats_stay_unbound_after_analyze_and_reopen() {
+        for mode in [StorageMode::EmbeddedMemory, StorageMode::ServerPaged] {
+            let directory = tempfile::tempdir().unwrap();
+            let config = DbConfig::default().with_fsync(true).with_storage_mode(mode);
+            let root = directory.path();
+            let mut db = BicDb::open_with_config(root, config.clone()).unwrap();
+            db.create_collection("items").unwrap();
+            db.create_collection("orphan").unwrap();
+            db.analyze_collection("orphan").unwrap();
+            db.drop_collection("orphan").unwrap();
+            db.close().unwrap();
+
+            let stats_path = root.join(DEFAULT_PLANNER_STATS);
+            let mut sidecar: Value =
+                serde_json::from_slice(&fs::read(&stats_path).unwrap()).unwrap();
+            let legacy = serde_json::json!({
+                "items": {
+                    "collection": "items",
+                    "row_count": 42,
+                    "analyzed_at_unix_ms": 0,
+                    "unknown_legacy_field": "preserved"
+                }
+            });
+            sidecar["tables"] = legacy.clone();
+            let original_bytes = serde_json::to_vec(&sidecar).unwrap();
+            fs::write(&stats_path, &original_bytes).unwrap();
+
+            let mut db = BicDb::open_with_config(root, config.clone()).unwrap();
+            assert!(db.planner_stats().tables.is_empty());
+            assert_eq!(fs::read(&stats_path).unwrap(), original_bytes);
+            db.create_collection("orphan").unwrap();
+            assert!(db.table_statistics("orphan").is_none());
+            db.analyze_collection("items").unwrap();
+            let bytes = fs::read(&stats_path).unwrap();
+            let sidecar: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(sidecar["legacy_tables"], legacy);
+            assert!(sidecar.get("tables").is_none());
+            assert!(serde_json::from_slice::<PlannerStatsCatalog>(&bytes)
+                .unwrap()
+                .tables
+                .is_empty());
+            db.rename_collection("items", "renamed").unwrap();
+            assert_eq!(
+                db.table_statistics("renamed").unwrap().collection,
+                "renamed"
+            );
+            db.close().unwrap();
+
+            let db = BicDb::open_with_config(root, config).unwrap();
+            assert!(db.table_statistics("orphan").is_none());
+            assert!(db.table_statistics("items").is_none());
+            assert_eq!(
+                db.table_statistics("renamed").unwrap().collection,
+                "renamed"
+            );
+        }
+    }
+}
+
 impl BicDb {
     pub(crate) fn remove_physical_block_namespace(
         &self,
@@ -62,6 +126,27 @@ impl BicDb {
         logical: &str,
         physical: &str,
     ) -> Result<Option<String>> {
+        self.publish_full_text_generation_inner(logical, physical, None)
+    }
+
+    pub(super) fn publish_full_text_generation_if_current(
+        &self,
+        logical: &str,
+        physical: &str,
+        previous: &str,
+    ) -> Result<()> {
+        self.publish_full_text_generation_inner(logical, physical, Some(previous))?;
+        Ok(())
+    }
+
+    fn publish_full_text_generation_inner(
+        &self,
+        logical: &str,
+        physical: &str,
+        expected: Option<&str>,
+    ) -> Result<Option<String>> {
+        self.require_unreserved_paged_index_name(logical)?;
+        self.require_unreserved_paged_index_name(physical)?;
         if self.btree_bindings.lock().contains_key(logical) {
             return Err(BicDbError::Index(
                 "cannot retarget an authoritative B-tree binding through the legacy alias file"
@@ -69,14 +154,28 @@ impl BicDb {
             ));
         }
         let mut catalog = self.fts_generations.lock();
+        self.check_recovery_state()?;
+        if let Some(expected) = expected {
+            let current = catalog.indexes.get(logical).map_or(logical, String::as_str);
+            if current == physical {
+                return Ok(Some(physical.to_string()));
+            }
+            if current != expected {
+                return Err(BicDbError::Index(format!(
+                    "full-text index `{logical}` changed serving generation during publication"
+                )));
+            }
+        }
         let old = catalog
             .indexes
             .insert(logical.to_string(), physical.to_string());
         let bytes = serde_json::to_vec_pretty(&*catalog)?;
-        if let Err(error) = storage::write_atomic(
+        if let Err(error) = storage::replace_durably(
             &self.path.join(DEFAULT_FTS_GENERATION_CATALOG),
-            &bytes,
+            storage::ReplaceContents::Plain(&bytes),
             self.config.fsync,
+            "fts_generation_catalog.publish",
+            storage::FailClosed::AfterRename(&self.durability),
         ) {
             match old.as_ref() {
                 Some(old) => {
@@ -94,7 +193,35 @@ impl BicDb {
         Ok(old.or_else(|| Some(logical.to_string())))
     }
 
+    pub(super) fn reclaim_unbound_full_text_generation(
+        &self,
+        paged: &Arc<crate::paged_collection::PagedRecords>,
+        physical: &str,
+    ) -> Result<()> {
+        let catalog = self.fts_generations.lock();
+        self.check_recovery_state()?;
+        let bound_by_alias = catalog.indexes.values().any(|alias| alias == physical);
+        let bound_without_alias =
+            self.indexes.contains_key(physical) && !catalog.indexes.contains_key(physical);
+        if bound_by_alias || bound_without_alias {
+            return Err(BicDbError::Index(format!(
+                "cannot reclaim serving full-text generation `{physical}`"
+            )));
+        }
+        // Keep the alias catalog locked until reclamation has finished.
+        self.remove_physical_index_entries(paged, physical)
+    }
+
     pub(crate) fn remove_physical_index_entries(
+        &self,
+        paged: &Arc<crate::paged_collection::PagedRecords>,
+        physical: &str,
+    ) -> Result<()> {
+        self.require_unreserved_paged_index_name(physical)?;
+        self.remove_unbound_physical_index_entries(paged, physical)
+    }
+
+    pub(super) fn remove_unbound_physical_index_entries(
         &self,
         paged: &Arc<crate::paged_collection::PagedRecords>,
         physical: &str,
@@ -793,6 +920,7 @@ impl BicDb {
             ));
         }
         let name = spatial_index_name(collection, field);
+        self.require_unreserved_paged_index_name(&name)?;
         let definition = IndexDefinition {
             nulls_not_distinct: false,
             name: name.clone(),
@@ -854,6 +982,7 @@ impl BicDb {
 
     pub fn drop_index(&mut self, name: &str) -> Result<bool> {
         self.ensure_writable("drop index")?;
+        self.require_unreserved_paged_index_name(name)?;
         // The packed spatial META dies FIRST, in its own committed
         // transaction, before the index leaves the durable catalog. The
         // reverse order has a resurrection window: crash after the catalog
@@ -863,6 +992,8 @@ impl BicDb {
         // nodes/delta are only a space leak, reclaimed by the create-time
         // purge or the next completed drop.
         if self.indexes.contains_key(name) {
+            self.cleanup_paged_btree_reindex(name)?;
+            self.cleanup_paged_full_text_reindex(name)?;
             if let Some(paged) = self.paged_records.clone() {
                 if paged
                     .spatial_meta(&paged.latest_snapshot(), name)?
@@ -901,6 +1032,8 @@ impl BicDb {
 
     pub fn rename_index(&mut self, old_name: &str, new_name: &str) -> Result<bool> {
         self.ensure_writable("rename index")?;
+        self.require_unreserved_paged_index_name(old_name)?;
+        self.require_unreserved_paged_index_name(new_name)?;
         let Some(existing_name) = self
             .indexes
             .keys()
@@ -921,6 +1054,9 @@ impl BicDb {
                 "index `{new_name}` already exists"
             )));
         }
+
+        self.cleanup_paged_btree_reindex(&existing_name)?;
+        self.cleanup_paged_full_text_reindex(&existing_name)?;
 
         // A packed spatial index's durable keyspace (meta/nodes/delta in
         // [0,0,13]) is keyed by the index NAME with no alias indirection.
@@ -1031,6 +1167,7 @@ impl BicDb {
 
     pub fn rebuild_index(&mut self, name: &str) -> Result<IndexVerifyReport> {
         self.ensure_writable("rebuild index")?;
+        self.require_unreserved_paged_index_name(name)?;
         let definition = self
             .indexes
             .get(name)
@@ -1070,6 +1207,7 @@ impl BicDb {
 
     pub fn rebuild_index_online(&mut self, name: &str) -> Result<IndexMaintenanceReport> {
         self.ensure_writable("rebuild index online")?;
+        self.require_unreserved_paged_index_name(name)?;
         let interrupted_previous = self.index_maintenance_interrupted(name)?;
         let definition = self
             .indexes
@@ -1111,6 +1249,7 @@ impl BicDb {
         operation: &str,
         interrupted_previous: bool,
     ) -> Result<IndexMaintenanceReport> {
+        self.require_unreserved_paged_index_name(&definition.name)?;
         self.enable_index_format_capabilities(&definition)?;
         let start = Instant::now();
         let scan_start = Instant::now();
@@ -1615,12 +1754,21 @@ impl BicDb {
 
     pub fn analyze(&mut self) -> Result<PlannerStatsCatalog> {
         self.ensure_writable("analyze")?;
-        let collections = self.collections.keys().cloned().collect::<Vec<_>>();
-        self.planner_stats.tables.clear();
-        for collection in collections {
-            let stats = self.collect_table_statistics(&collection)?;
-            self.planner_stats.tables.insert(collection, stats);
+        let mut tables = BTreeMap::new();
+        for collection in self.collections.keys() {
+            tables.insert(
+                collection.clone(),
+                self.collect_table_statistics(collection)?,
+            );
         }
+        let mut catalog_changed = false;
+        for collection in tables.keys() {
+            catalog_changed |= self.attach_planner_stats_identity(collection)?;
+        }
+        if catalog_changed {
+            self.persist_catalog()?;
+        }
+        self.planner_stats.tables = tables;
         self.persist_planner_stats()?;
         Ok(self.planner_stats.clone())
     }
@@ -1629,10 +1777,7 @@ impl BicDb {
         self.ensure_writable("analyze")?;
         self.ensure_collection(collection)?;
         let stats = self.collect_table_statistics(collection)?;
-        self.planner_stats
-            .tables
-            .insert(collection.to_string(), stats.clone());
-        self.persist_planner_stats()?;
+        self.replace_table_statistics(stats.clone())?;
         Ok(stats)
     }
 
@@ -1647,10 +1792,22 @@ impl BicDb {
     pub fn replace_table_statistics(&mut self, stats: TableStatistics) -> Result<()> {
         self.ensure_writable("replace table statistics")?;
         self.ensure_collection(&stats.collection)?;
+        if self.attach_planner_stats_identity(&stats.collection)? {
+            self.persist_catalog()?;
+        }
         self.planner_stats
             .tables
             .insert(stats.collection.clone(), stats);
         self.persist_planner_stats()
+    }
+
+    fn attach_planner_stats_identity(&mut self, collection: &str) -> Result<bool> {
+        let state = self.collection_state_mut(collection)?;
+        if state.planner_stats_identity.is_some() {
+            return Ok(false);
+        }
+        state.planner_stats_identity = Some(Uuid::new_v4());
+        Ok(true)
     }
 
     pub(crate) fn rebuild_vector_index_with_config(
@@ -2367,10 +2524,9 @@ impl BicDb {
         let diagnostic_name = if self.fts_generations.lock().indexes.contains_key(name) {
             name.to_string()
         } else {
-            crate::fts_build::FtsBuildWorkspace::open_existing(
+            crate::fts_build::FtsBuildWorkspace::inspect_existing(
                 &self.path.join(DEFAULT_FTS_BUILD_DIR),
                 name,
-                self.config.fsync,
             )?
             .map(|workspace| workspace.physical_index().to_string())
             .unwrap_or_else(|| name.to_string())

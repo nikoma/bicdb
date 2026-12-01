@@ -222,10 +222,22 @@ impl StoredCompositeValue {
                 .fields
                 .into_iter()
                 .map(|field| {
+                    let value = field.value.into_sql()?;
+                    let value = match &value {
+                        SqlValue::String(text) if is_geometric_type(Some(&field.pg_type)) => {
+                            match parse_pg_canonical_special(&field.pg_type, text) {
+                                Ok(Some(PgCanonicalValue::Geometric(geometry))) => {
+                                    geometric_sql_value(geometry)
+                                }
+                                _ => value,
+                            }
+                        }
+                        _ => value,
+                    };
                     Ok(SqlCompositeField {
                         name: field.name,
                         pg_type: field.pg_type,
-                        value: field.value.into_sql()?,
+                        value,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?,
@@ -245,6 +257,7 @@ impl StoredTypedSqlValue {
             SqlValue::JsonText(value) => Self::JsonText(value.raw),
             SqlValue::Json(value) => Self::Json(SqlValue::into_json_value(value)),
             SqlValue::Geometry(value) => Self::Geometry(value),
+            SqlValue::PgGeometric(value) => Self::String(value.to_postgres_roundtrip_text()),
             SqlValue::TsQuery(value) => Self::TsQuery(value.to_postgres_text()),
             SqlValue::Composite(value) => {
                 Self::Composite(Box::new(StoredCompositeValue::from_sql(value)))
@@ -5759,6 +5772,7 @@ pub(crate) fn sql_value_to_json(value: SqlValue) -> JsonValue {
         SqlValue::JsonText(value) => value.parsed,
         SqlValue::Json(value) => SqlValue::into_json_value(value),
         SqlValue::Geometry(value) => value.to_geojson_value(),
+        SqlValue::PgGeometric(value) => JsonValue::String(value.to_postgres_text()),
         SqlValue::Composite(value) => JsonValue::Object(
             value
                 .fields
@@ -6083,6 +6097,9 @@ pub(crate) fn storage_envelope(value: SqlValue, pg_type: Option<&str>) -> Result
             .transpose()?;
         let canonical = match (&value, pg_type) {
             (SqlValue::TsQuery(query), "tsquery") => Some(PgCanonicalValue::TsQuery(query.clone())),
+            (SqlValue::PgGeometric(geometry), pg_type) if geometry.pg_type() == pg_type => {
+                Some(PgCanonicalValue::Geometric((**geometry).clone()))
+            }
             _ => parse_pg_canonical_special(pg_type, &text).map_err(|_| {
                 SqlError::invalid_text_representation(
                     pg_type,
@@ -6509,6 +6526,9 @@ pub(crate) fn storage_json_to_sql_value(value: &JsonValue, pg_type: &str) -> Sql
                 }
                 PgCanonicalValue::TsQuery(query) if pg_type == "tsquery" => {
                     SqlValue::TsQuery(query)
+                }
+                PgCanonicalValue::Geometric(geometry) if geometry.pg_type() == pg_type => {
+                    geometric_sql_value(geometry)
                 }
                 _ => SqlValue::String(stored.text),
             };
@@ -7442,7 +7462,7 @@ fn fold_policy_init_plans<'e>(
                     };
                     let pg_type =
                         declared.or_else(|| result.column_types.first().cloned().flatten());
-                    scalar_subquery_value(result).map(|value| (value, pg_type))
+                    scalar_subquery_value(engine.db_ref(), result).map(|value| (value, pg_type))
                 });
                 match evaluated {
                     Ok(evaluated) => {

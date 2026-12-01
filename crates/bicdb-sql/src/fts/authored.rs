@@ -1,5 +1,5 @@
-//! Durable, authored text search configurations. A copied configuration
-//! retains the built-in normalization semantics it was created from.
+//! Durable authored text search configurations, including the mapping table
+//! captured by copies of built-in configurations.
 use crate::eval::{
     builtin_regconfig_name, builtin_regdictionary_name, REGCONFIG_OBJECTS, REGDICTIONARY_OBJECTS,
 };
@@ -59,22 +59,37 @@ type CatalogCache<T> = RefCell<Option<(u64, u64, Arc<Vec<T>>)>>;
 thread_local! {
     static CONFIG_CACHE: CatalogCache<AuthoredConfig> = const { RefCell::new(None) };
     static DICTIONARY_CACHE: CatalogCache<AuthoredDictionary> = const { RefCell::new(None) };
-    static ACTIVE: RefCell<Option<Catalog>> = const { RefCell::new(None) };
+    static ACTIVE: RefCell<Option<Arc<Catalog>>> = const { RefCell::new(None) };
     static WIRE_SETTINGS: RefCell<Option<Arc<HashMap<String, String>>>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn list(db: &BicDb) -> Result<Arc<Vec<AuthoredConfig>>> {
-    load_objects(db, COLLECTION, &CONFIG_CACHE)
+    load_objects(db, COLLECTION, &CONFIG_CACHE, |_| Ok(()))
 }
 
 pub(crate) fn list_dictionaries(db: &BicDb) -> Result<Arc<Vec<AuthoredDictionary>>> {
-    load_objects(db, DICTIONARIES, &DICTIONARY_CACHE)
+    load_objects(db, DICTIONARIES, &DICTIONARY_CACHE, |dictionaries| {
+        if dictionaries
+            .iter()
+            .any(|dictionary| dictionary.template == super::dictionary::SYNONYM_TEMPLATE)
+        {
+            db.require_sql_text_search_synonym_v1()?;
+        }
+        if dictionaries
+            .iter()
+            .any(|dictionary| dictionary.template == super::dictionary::ISPELL_TEMPLATE)
+        {
+            db.require_sql_text_search_ispell_v1()?;
+        }
+        Ok(())
+    })
 }
 
 fn load_objects<T: DeserializeOwned + 'static>(
     db: &BicDb,
     collection: &str,
     cache: &'static LocalKey<CatalogCache<T>>,
+    validate: impl FnOnce(&[T]) -> Result<()>,
 ) -> Result<Arc<Vec<T>>> {
     let id = db.instance_id();
     let stamp = db.collection_generation(collection);
@@ -97,6 +112,7 @@ fn load_objects<T: DeserializeOwned + 'static>(
         .into_iter()
         .map(|row| serde_json::from_value(row.metadata).map_err(SqlError::from))
         .collect::<Result<Vec<T>>>()?;
+    validate(&values)?;
     let values = Arc::new(values);
     cache.with(|cache| *cache.borrow_mut() = Some((id, stamp, values.clone())));
     Ok(values)
@@ -107,6 +123,12 @@ pub(crate) fn store(db: &mut BicDb, config: &AuthoredConfig) -> Result<()> {
 }
 
 pub(crate) fn store_dictionary(db: &mut BicDb, dictionary: &AuthoredDictionary) -> Result<()> {
+    if dictionary.template == super::dictionary::SYNONYM_TEMPLATE {
+        db.enable_sql_text_search_synonym_v1()?;
+    }
+    if dictionary.template == super::dictionary::ISPELL_TEMPLATE {
+        db.enable_sql_text_search_ispell_v1()?;
+    }
     store_object(db, DICTIONARIES, dictionary.oid, dictionary)
 }
 
@@ -147,10 +169,10 @@ impl Configuration<'_> {
         }
     }
 
-    pub(crate) fn mappings(&self) -> Option<Arc<DictionaryMappings>> {
+    pub(crate) fn copy_mappings(&self) -> Option<Arc<DictionaryMappings>> {
         match self {
             Self::Authored(config) => config.mappings.clone(),
-            Self::Builtin(_) => None,
+            Self::Builtin(oid) => Some(Arc::new(super::catalog::builtin_config_mappings(*oid))),
         }
     }
 
@@ -199,6 +221,19 @@ impl Catalog {
             search_path,
             inaccessible,
         })
+    }
+
+    pub(crate) fn normalization_binding(&self) -> impl Serialize + '_ {
+        let mut configurations: Vec<_> = self.authored.iter().collect();
+        configurations.sort_unstable_by_key(|config| config.oid);
+        let mut dictionaries: Vec<_> = self.dictionaries.iter().collect();
+        dictionaries.sort_unstable_by_key(|dictionary| dictionary.oid);
+        (
+            configurations,
+            dictionaries,
+            &self.search_path,
+            &self.inaccessible,
+        )
     }
 
     pub(crate) fn resolve(&self, input: &str) -> Result<Option<Configuration<'_>>> {
@@ -370,12 +405,22 @@ fn wire_catalog(db: &BicDb) -> Result<Catalog> {
     })
 }
 
-pub(crate) struct Scope(Option<Catalog>);
+pub(crate) struct Scope(Option<Arc<Catalog>>);
 
 impl Scope {
     pub(crate) fn enter(db: &BicDb, gucs: &HashMap<String, String>) -> Result<Self> {
-        let catalog = Catalog::load(db, gucs)?;
-        Ok(Self(ACTIVE.with(|active| active.replace(Some(catalog)))))
+        Ok(Self::install(Arc::new(Catalog::load(db, gucs)?)))
+    }
+
+    pub(crate) fn capture(db: &BicDb, gucs: &HashMap<String, String>) -> Result<Arc<Catalog>> {
+        match ACTIVE.with(|active| active.borrow().clone()) {
+            Some(catalog) => Ok(catalog),
+            None => Ok(Arc::new(Catalog::load(db, gucs)?)),
+        }
+    }
+
+    pub(crate) fn install(catalog: Arc<Catalog>) -> Self {
+        Self(ACTIVE.with(|active| active.replace(Some(catalog))))
     }
 }
 

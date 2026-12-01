@@ -134,6 +134,19 @@ pub(crate) fn reject_comparison_for_db(
     }
     let left = crate::type_codec::comparison_base_type_for_db(db, left)?;
     let right = crate::type_codec::comparison_base_type_for_db(db, right)?;
+    if left != right
+        && (matches!(left.as_str(), "money" | "money[]")
+            || matches!(right.as_str(), "money" | "money[]"))
+        && left != "unknown"
+        && right != "unknown"
+        && !crate::oracle::is_oracle_database(db)?
+    {
+        return Err(SqlError::undefined_function(format!(
+            "operator does not exist: {} {op} {}",
+            common_type_display(&left),
+            common_type_display(&right),
+        )));
+    }
     let numeric = |kind: &str| is_numeric_pg_type(kind) || matches!(kind, "float4" | "float8");
     let text = |kind: &str| matches!(kind, "text" | "varchar" | "bpchar" | "name");
     if ((numeric(&left) && text(&right)) || (text(&left) && numeric(&right)))
@@ -380,6 +393,31 @@ pub(crate) fn eval_money_arithmetic(
                 return Err(division_by_zero());
             }
             SqlValue::Float(money_cents(&left)? as f64 / right as f64)
+        }
+        BinaryOperator::Divide
+            if left_money
+                && matches!(right_type, Some("int2" | "int4" | "int8"))
+                && !oracle::simple_case::enabled() =>
+        {
+            let divisor = match right {
+                SqlValue::Int(value) => value,
+                value => value.to_cell().parse::<i64>().map_err(|_| {
+                    SqlError::InvalidTextRepresentation("invalid money scalar".into())
+                })?,
+            };
+            if divisor == 0 {
+                return Err(division_by_zero());
+            }
+            // PostgreSQL's integer overloads divide cents and truncate toward zero.
+            let cents = money_cents(&left)?.checked_div(divisor).ok_or_else(|| {
+                SqlError::coded(
+                    "22P01",
+                    "floating-point exception",
+                    Some("An invalid floating-point operation was signaled. This probably means an out-of-range result or an invalid operation, such as division by zero.".into()),
+                    None,
+                )
+            })?;
+            SqlValue::String(crate::pg_money_text_from_cents(cents))
         }
         BinaryOperator::Divide if left_money && right_type.is_some_and(is_money_scalar_pg_type) => {
             eval_money_scaled(&left, &right, op)?
@@ -3529,7 +3567,7 @@ pub(crate) fn eval_record_aggregate_function_value(
     if let Some(value) = eval_network_function_value(&name, &args, &arg_types)? {
         return Ok(value);
     }
-    if let Some(value) = eval_json_function_call_value(function, &args)? {
+    if let Some(value) = eval_json_function_call_value(function, &args, &arg_types)? {
         return Ok(value);
     }
     if let Some(value) = crate::eval_xml_function_value(&name, &args, Some(&arg_types))? {
@@ -4282,6 +4320,16 @@ pub(crate) fn compare_values_by_pg_types(
     op: &BinaryOperator,
     right: &SqlValue,
 ) -> Result<Option<Option<bool>>> {
+    if left_type == Some("money") && right_type == Some("money") && !oracle::simple_case::enabled()
+    {
+        if matches!(left, SqlValue::Null) || matches!(right, SqlValue::Null) {
+            return Ok(Some(None));
+        }
+        return Ok(Some(Some(comparison_from_ordering(
+            op,
+            money_cents(left)?.cmp(&money_cents(right)?),
+        ))));
+    }
     if left_type == Some("regtype") && right_type == Some("regtype") {
         return Ok(compare_builtin_regtype_values(left, op, right));
     }

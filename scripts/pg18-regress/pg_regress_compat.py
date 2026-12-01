@@ -22,6 +22,10 @@ Targets:
                     systemd-run (MemoryMax, Nice)
   --target conn     use an already running server (--host/--port/--user/--admin-db)
 
+The BicDB target can use --psql-client with a local stock 18.4 client and cached regress.so.
+--managed-concurrent-indexes initializes fresh stores as ServerPaged.
+--stock-role uses a real postgres superuser and a fresh loopback cluster with stock database names.
+
 Adaptations applied only for BicDB are listed in ADAPTATIONS below and written to summary.json.
 Expected output is never edited.
 """
@@ -29,11 +33,14 @@ import argparse
 import datetime
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE = os.environ.get("PG18_REGRESS_CACHE", "/root/pg18-regress-cache")
@@ -44,7 +51,6 @@ CLIENT = "pgregress-client"
 
 # Adaptations the harness makes when the target is BicDB. Each one is reported.
 ADAPTATIONS = {
-    "superuser": "tests run as BicDB's bootstrap superuser `bicdb` (PostgreSQL reference: `postgres`).",
     "server_settings": (
         "the server runs with --copy-server-files-dir for the regression sources and the run "
         "directory, --allow-copy-program and --max-prepared-transactions 2 (pg_regress's own "
@@ -55,6 +61,17 @@ CLIENT_SIDE_COPY = (
     "single-line server-side `COPY ... FROM/TO :'var'` statements (fixture loads in test_setup and "
     "elsewhere) are sent as psql `\\copy` with the variable resolved; the echoed line in the result "
     "file is restored to the original statement, so expected output is compared unchanged.")
+STOCK_ROLE_SETUP = "CREATE ROLE postgres SUPERUSER LOGIN"
+MANAGED_CLUSTER_SETUP = (
+    "After the stock CREATE DATABASE command, initialize its empty physical store as ServerPaged "
+    "and restart the owned cluster before setting database defaults or loading fixtures. "
+    "Retain the database manifest and restore shared role and database catalogs on server open."
+)
+SESSION_IDENTITY_SQL = (
+    "SELECT session_user, current_user, current_database(), "
+    "current_setting('server_version_num'), rolsuper "
+    "FROM pg_catalog.pg_roles WHERE rolname = current_user"
+)
 
 SET_RE = re.compile(r"^\\set\s+(\w+)\s+(.*)$")
 COPY_FILE_RE = re.compile(r"^(COPY|copy)\s+(.*?)\s+(FROM|from|TO|to)\s+:'(\w+)'(.*?);\s*$")
@@ -203,7 +220,7 @@ class Target:
             sh(["docker", "exec", "-u", "0", self.ref_name, "chmod", "o+x", "/root"])
         elif self.kind == "bicdb":
             self.user = self.user or "bicdb"
-            self.admin_db = self.admin_db or "bicdb"
+            self.admin_db = self.admin_db or ("postgres" if self.args.stock_role else "bicdb")
             self.datadir = os.path.join(self.builddir, "bicdb-data")
             # The unit is named by the run label, never by port, so runs cannot stop each other.
             self.unit = f"pgregress-bicdb-{self.label}"
@@ -211,11 +228,72 @@ class Target:
                 raise SystemExit(f"unit {self.unit} is already running: another run uses label "
                                  f"{self.label!r}; choose another --label")
             shutil.rmtree(self.datadir, ignore_errors=True)
+            self.initialize_bicdb_store()
             self._start_bicdb()
         else:
             self.user = self.user or "postgres"
             self.admin_db = self.admin_db or "postgres"
         self.wait_ready(120)
+
+    def initialize_bicdb_store(self):
+        if self.args.stock_role:
+            # Every fresh replacement store needs its own real login. A
+            # restart on the same store retains the configured postgres user.
+            self.user = "bicdb"
+            self.initialize_bicdb_cluster()
+        elif self.args.managed_concurrent_indexes:
+            sh([self.args.bicdb_bin, "init", self.datadir, "--postgres-concurrent-indexes"])
+
+    def initialize_bicdb_cluster(self):
+        root = Path(self.datadir)
+        databases = root / "databases"
+        databases.mkdir(parents=True, exist_ok=False)
+        entries = {}
+        for name in ("postgres", "template0", "template1"):
+            directory = str(uuid.uuid4())
+            path = databases / directory
+            if self.args.managed_concurrent_indexes:
+                sh([self.args.bicdb_bin, "init", str(path), "--postgres-concurrent-indexes"])
+            else:
+                path.mkdir()
+            entries[name] = {"directory": directory, "owner": "bicdb", "branch": None}
+        manifest = {"version": 1, "default_database": "postgres", "databases": entries}
+        (root / "bicdb-cluster.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    def configure_managed_regression_store(self, log):
+        if not (self.args.stock_role and self.args.managed_concurrent_indexes):
+            return
+        self.require_owned_loopback_listener()
+        root = Path(self.datadir)
+        manifest = json.loads((root / "bicdb-cluster.json").read_text())
+        directory = manifest["databases"]["regression"]["directory"]
+        if str(uuid.UUID(directory)) != directory:
+            raise SystemExit("invalid physical directory for the new regression database")
+        path = root / "databases" / directory
+        sh(["systemctl", "stop", self.unit])
+        scratch = Path(tempfile.mkdtemp(prefix="managed-regression-", dir=path.parent))
+        original = scratch / "original"
+        replacement = scratch / "replacement"
+        try:
+            sh([self.args.bicdb_bin, "init", str(replacement), "--postgres-concurrent-indexes"])
+            store_format = json.loads((replacement / "format.json").read_text())
+            if (store_format.get("storage_mode") != "server_paged"
+                    or "local_namespace_identity_v1" not in store_format.get("feature_flags", [])):
+                raise SystemExit("the fresh regression store does not support managed indexes")
+            path.rename(original)
+            try:
+                replacement.rename(path)
+            except OSError:
+                original.rename(path)
+                raise
+        finally:
+            if not original.exists():
+                shutil.rmtree(scratch, ignore_errors=True)
+        self._start_bicdb()
+        if not self.wait_ready(120):
+            raise SystemExit("the cluster could not reopen the managed regression store")
+        shutil.rmtree(scratch)
+        log.append({"regression_store_format": store_format})
 
     def _start_bicdb(self):
         # A restart must wait until the previous unit is fully gone, or systemd-run refuses the
@@ -230,9 +308,10 @@ class Target:
         # Server-side COPY reads the regression data files and writes results/ in the run
         # directory, as PostgreSQL's server does. max_prepared_transactions=2 is
         # pg_regress's own setting, so prepared_xacts uses its enabled variant.
+        cluster = ["--cluster", "--default-database", "postgres"] if self.args.stock_role else []
         sh(["systemd-run", "--quiet", f"--unit={self.unit}", "--collect", "-p",
-            f"MemoryMax={self.args.memory_max}", "-p", "Nice=15", "-p", "CPUWeight=20",
-            self.args.bicdb_bin, "serve", "--port", str(self.port),
+            f"MemoryMax={self.args.memory_max}", "-p", "Nice=15", "-p", "CPUWeight=20", "-p",
+            "CPUQuota=100%", self.args.bicdb_bin, "serve", *cluster, "--host", "127.0.0.1", "--port", str(self.port),
             "--copy-server-files-dir", self.regress, "--copy-server-files-dir", self.builddir,
             "--allow-copy-program", "--max-prepared-transactions", "2", self.datadir])
 
@@ -270,6 +349,45 @@ class Target:
             time.sleep(2)
         return False
 
+    def bootstrap_stock_role(self, log):
+        if not self.args.stock_role or self.user != "bicdb":
+            return
+        pid = self.require_owned_loopback_listener()
+        result = self.psql_cmd(self.admin_db, STOCK_ROLE_SETUP)
+        output = result.stdout.decode(errors="replace").strip()
+        log.append({"stmt": STOCK_ROLE_SETUP, "rc": result.returncode, "out": output,
+                    "unit": self.unit, "server_pid": pid})
+        if result.returncode != 0:
+            raise SystemExit(f"could not create the stock regression login: {output}")
+        self.user = "postgres"
+
+    def require_owned_loopback_listener(self):
+        """Bind the role setup to this run's process, binary and local socket."""
+        pid = sh(["systemctl", "show", "--property=MainPID", "--value", self.unit]).stdout.strip()
+        process = Path("/proc") / pid
+        try:
+            if not pid.isdecimal() or int(pid) == 0:
+                raise ValueError("test unit has no main process")
+            if not os.path.samefile(process / "exe", self.args.bicdb_bin):
+                raise ValueError("test unit is running a different executable")
+            # Linux stores IPv4 loopback as 0100007F and TCP LISTEN as 0A.
+            address = f"0100007F:{self.port:04X}"
+            listeners = set()
+            for entry in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+                columns = entry.split()
+                if columns[1] == address and columns[3] == "0A":
+                    listeners.add(f"socket:[{columns[9]}]")
+            if len(listeners) == 1:
+                for fd in (process / "fd").iterdir():
+                    try:
+                        if os.readlink(fd) in listeners:
+                            return int(pid)
+                    except FileNotFoundError:
+                        continue
+            raise ValueError("the test unit does not own the loopback listener")
+        except (OSError, ValueError) as error:
+            raise SystemExit(f"could not verify the fresh BicDB server: {error}") from error
+
     # -- client ------------------------------------------------------------
     def env(self, db):
         e = {
@@ -293,9 +411,21 @@ class Target:
         return subprocess.run(cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               timeout=timeout)
 
-    def psql_cmd(self, db, sql, timeout=60):
+    def native_psql(self, db, argv, stdin=None, stdout=subprocess.PIPE, timeout=None, appname=None):
+        env = {"PATH": os.environ["PATH"], "TZ": "UTC", **self.env(db)}
+        if appname:
+            env["PGAPPNAME"] = appname
+        return subprocess.run([self.args.psql_client, *argv], cwd=self.builddir, env=env,
+                              stdin=stdin, stdout=stdout, stderr=subprocess.STDOUT, timeout=timeout)
+
+    def psql_cmd(self, db, sql, timeout=60, *, unaligned=False):
         try:
-            r = self.docker_exec(db, ["psql", "-X", "-q", "-c", sql], timeout=timeout)
+            argv = ["-X", "-q"]
+            if unaligned:
+                argv += ["-A", "-t", "-F", "\t"]
+            argv += ["-c", sql]
+            r = (self.native_psql(db, argv, timeout=timeout) if self.args.psql_client
+                 else self.docker_exec(db, ["psql", *argv], timeout=timeout))
         except subprocess.TimeoutExpired:
             return subprocess.CompletedProcess([], 124, b"timeout", b"")
         return r
@@ -341,6 +471,7 @@ def start_client(regress, builddir, libdir, target):
 
 def create_database(t, log):
     """The statements pg_regress issues for installcheck (create_database in pg_regress.c)."""
+    t.bootstrap_stock_role(log)
     stmts = [
         'DROP DATABASE IF EXISTS "regression"',
         'CREATE DATABASE "regression" TEMPLATE=template0',
@@ -356,8 +487,30 @@ def create_database(t, log):
         out = r.stdout.decode(errors="replace").strip()
         log.append({"stmt": s, "rc": r.returncode, "out": out})
         print(f"  setup: {s[:70]!r} rc={r.returncode} {out[:200]}")
+        if s == stmts[1] and r.returncode == 0:
+            t.configure_managed_regression_store(log)
     if not t.alive("regression"):
         raise SystemExit("database regression is not reachable after setup")
+    witness_session_identity(t, log)
+
+
+def witness_session_identity(target, log):
+    result = target.psql_cmd("regression", SESSION_IDENTITY_SQL, timeout=20, unaligned=True)
+    output = result.stdout.decode(errors="replace").rstrip("\r\n")
+    fields = output.split("\t")
+    role = None
+    if (result.returncode == 0 and "\n" not in output and len(fields) == 5
+            and fields[3].isdecimal() and fields[4] in {"t", "f"}):
+        role = dict(zip(("session_user", "current_user", "database", "server_version_num",
+                         "is_superuser"), (*fields[:3], int(fields[3]), fields[4] == "t")))
+    log.append({"stmt": SESSION_IDENTITY_SQL, "rc": result.returncode, "out": output,
+                "requested_user": target.user, "session_identity": role})
+    if target.kind == "ref" or target.args.stock_role:
+        major, minor = map(int, PG_VERSION.split("."))
+        expected = {"session_user": "postgres", "current_user": "postgres", "database": "regression",
+                    "server_version_num": major * 10000 + minor, "is_superuser": True}
+        if role != expected:
+            raise SystemExit(f"session identity does not match stock PostgreSQL {PG_VERSION}: {role!r}")
 
 
 def candidate_expected(regress, test):
@@ -371,17 +524,22 @@ def candidate_expected(regress, test):
 
 
 def compare(regress, test, result, diffdir):
+    if not os.path.isfile(result):
+        return "no-result", None, 0, 0
     cands = candidate_expected(regress, test)
     if not cands:
         return "no-expected", None, 0, 0
     best = None
     for p in cands:
-        r = subprocess.run(["diff", "-q", p, result], capture_output=True)
+        r = subprocess.run(["diff", "-U3", p, result], capture_output=True, text=True,
+                           errors="replace")
         if r.returncode == 0:
             return "pass", os.path.basename(p), 0, 0
-        d = subprocess.run(["diff", "-U3", p, result], capture_output=True, text=True,
-                           errors="replace").stdout
-        nlines = sum(1 for l in d.splitlines() if l[:1] in "+-" and not l.startswith(("+++", "---")))
+        if r.returncode != 1:
+            raise RuntimeError(f"diff failed for {test} against {os.path.basename(p)}: {r.stderr.strip()}")
+        d = r.stdout
+        patch_lines = d.splitlines()
+        nlines = sum(line.startswith(("+", "-")) for line in patch_lines[2:])
         if best is None or nlines < best[1]:
             best = (p, nlines, d)
     p, nlines, d = best
@@ -389,6 +547,17 @@ def compare(regress, test, result, diffdir):
         f.write(d)
     hunks = sum(1 for l in d.splitlines() if l.startswith("@@"))
     return "fail", os.path.basename(p), hunks, nlines
+
+
+def test_status(output_status, client_rc, server_interrupted):
+    """An exact output match cannot hide an interrupted test execution."""
+    if client_rc == 124:
+        return "timeout"
+    if server_interrupted:
+        return "server-interrupted"
+    if client_rc != 0:
+        return "client-error"
+    return output_status
 
 
 def run_test_file(t, args, regress, builddir, test, res):
@@ -408,21 +577,27 @@ def run_test_file(t, args, regress, builddir, test, res):
             note = f"adapted: {len(pairs)} COPY file statement(s) sent as \\copy"
     with open(sql, "rb") as fin, open(res, "wb") as fout:
         try:
-            cmd = ["docker", "exec", "-i", "-w", builddir]
-            env = t.env("regression")
-            env["PGAPPNAME"] = f"pg_regress/{test}"
-            for k, v in env.items():
-                cmd += ["-e", f"{k}={v}"]
-            # Merge stderr into stdout inside the container so messages keep their position
-            # relative to the echoed statements (as `2>&1` in pg_regress).
-            cmd += [CLIENT, "sh", "-c",
-                    "exec psql -X -a -q -d regression -v HIDE_TABLEAM=on -v HIDE_TOAST_COMPRESSION=on 2>&1"]
-            rc = subprocess.run(cmd, stdin=fin, stdout=fout, stderr=subprocess.STDOUT,
-                                timeout=args.timeout).returncode
+            appname = f"pg_regress/{test}"
+            psql_args = ["-X", "-a", "-q", "-d", "regression",
+                         "-v", "HIDE_TABLEAM=on", "-v", "HIDE_TOAST_COMPRESSION=on"]
+            if args.psql_client:
+                rc = t.native_psql("regression", psql_args, stdin=fin, stdout=fout,
+                                   timeout=args.timeout, appname=appname).returncode
+            else:
+                cmd = ["docker", "exec", "-i", "-w", builddir]
+                env = t.env("regression")
+                env["PGAPPNAME"] = appname
+                for k, v in env.items():
+                    cmd += ["-e", f"{k}={v}"]
+                # Merge stderr in the container to preserve its order among echoed statements.
+                cmd += [CLIENT, "sh", "-c", "exec psql " + " ".join(psql_args) + " 2>&1"]
+                rc = subprocess.run(cmd, stdin=fin, stdout=fout, stderr=subprocess.STDOUT,
+                                    timeout=args.timeout).returncode
         except subprocess.TimeoutExpired:
             rc = 124
             note = (note + "; " if note else "") + f"timeout after {args.timeout}s"
-            sh(["docker", "exec", CLIENT, "pkill", "-f", "psql"], check=False)
+            if not args.psql_client:
+                sh(["docker", "exec", CLIENT, "pkill", "-f", "psql"], check=False)
     restore_echo(res, pairs)
     return rc, note, pairs
 
@@ -432,6 +607,12 @@ def main():
     ap.add_argument("--target", choices=["ref", "bicdb", "conn"], required=True)
     ap.add_argument("--out", required=True, help="run directory (results, diffs, summary)")
     ap.add_argument("--bicdb-bin", default="/root/bicdb-handoff-prof-e/target/debug/bicdb")
+    ap.add_argument("--managed-concurrent-indexes", action="store_true",
+                    help="BicDB target: initialize fresh paged stores for managed concurrent index DDL")
+    ap.add_argument("--stock-role", action="store_true",
+                    help="BicDB target: create and verify postgres in a fresh loopback cluster")
+    ap.add_argument("--psql-client", help="BicDB target: use a local PostgreSQL 18.4 psql executable")
+
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int)
     ap.add_argument("--user")
@@ -451,6 +632,21 @@ def main():
     ap.add_argument("--no-adapt", action="store_true",
                     help="accepted for older invocations; unchanged SQL is the default")
     args = ap.parse_args()
+    if args.managed_concurrent_indexes and args.target != "bicdb":
+        ap.error("--managed-concurrent-indexes requires --target bicdb")
+    if args.stock_role and (args.target != "bicdb" or args.host != "127.0.0.1"
+                            or args.user not in (None, "postgres")
+                            or args.admin_db not in (None, "postgres")):
+        ap.error("--stock-role requires the fresh loopback BicDB target and postgres login and admin database")
+    if args.psql_client:
+        if args.target != "bicdb":
+            ap.error("--psql-client requires --target bicdb")
+        args.psql_client = os.path.abspath(args.psql_client)
+        client_version = sh([args.psql_client, "--version"]).stdout.strip()
+        if not re.match(rf"^psql \(PostgreSQL\) {re.escape(PG_VERSION)}(?:\s|$)", client_version):
+            ap.error(f"expected psql {PG_VERSION}; got {client_version}")
+        if not os.path.isfile(os.path.join(CACHE, "lib", "regress.so")):
+            ap.error("--psql-client requires the stock cached regress.so fixture")
     args.label = re.sub(r"[^a-zA-Z0-9_.-]", "-", args.label or os.path.basename(
         os.path.abspath(args.out).rstrip("/")))
     if args.target in ("ref", "bicdb"):
@@ -465,8 +661,8 @@ def main():
     global CLIENT
     # One psql container per run, so runs against different targets can proceed side by side.
     CLIENT = "pgregress-client-" + args.label
-    if sh(["docker", "inspect", "-f", "{{.State.Running}}", CLIENT],
-          check=False).stdout.strip() == "true":
+    if not args.psql_client and sh(["docker", "inspect", "-f", "{{.State.Running}}", CLIENT],
+                                   check=False).stdout.strip() == "true":
         raise SystemExit(f"container {CLIENT} is running: another run uses label {args.label!r}")
 
     regress = ensure_source()
@@ -480,6 +676,12 @@ def main():
 
     groups = parse_schedule(os.path.join(regress, "parallel_schedule"))
     only = set(args.only.split(",")) | {"test_setup"} if args.only else None
+    scheduled = [test for group in groups for test in group]
+    if only:
+        unknown = only.difference(scheduled)
+        if unknown:
+            ap.error(f"unknown scheduled tests: {', '.join(sorted(unknown))}")
+    selected = [test for test in scheduled if only is None or test in only]
     with open(os.path.join(HERE, "scope.tsv")) as f:
         scope = {}
         for line in f:
@@ -489,15 +691,16 @@ def main():
             scope[parts[0]] = (parts[1], parts[2] if len(parts) > 2 else "")
 
     t = Target(args, builddir, regress, libdir)
-    start_client(regress, builddir, libdir, args.target)
+    if not args.psql_client:
+        start_client(regress, builddir, libdir, args.target)
     t.start()
     setup_log = []
-    create_database(t, setup_log)
-
     rows = []
     restarts = []
+    fixture_generation = 0
     started = time.time()
     try:
+        create_database(t, setup_log)
         for gi, group in enumerate(groups):
             for test in group:
                 if only and test not in only:
@@ -507,9 +710,12 @@ def main():
                 rc, note, pairs = run_test_file(t, args, regress, builddir, test, res)
                 secs = time.time() - t0
                 crashed = False
+                test_fixture_generation = fixture_generation
                 hung = rc == 124 and args.target == "bicdb"
                 if hung or not t.alive():
                     crashed = True
+                    restart = {"after": test}
+                    restarts.append(restart)
                     if hung:
                         # A statement that outlives psql keeps running (and holding locks) on the
                         # server and would make the following tests time out too: restart it.
@@ -526,43 +732,58 @@ def main():
                         keep = f"{t.datadir}.unrecoverable-after-{test}"
                         sh(["systemctl", "stop", t.unit], check=False)
                         os.rename(t.datadir, keep)
+                        fixture_generation += 1
+                        restart.update(unrecoverable_store=keep, fixture_generation=fixture_generation)
+                        t.initialize_bicdb_store()
                         t._start_bicdb()
                         t.wait_ready(120)
                         create_database(t, setup_log)
-                        run_test_file(t, args, regress, builddir, "test_setup",
-                                      os.path.join(builddir, f"test_setup.replay-after-{test}.out"))
+                        replay_result = f"results/test_setup.replay-after-{test}.out"
+                        replay_rc, replay_note, _ = run_test_file(
+                            t, args, regress, builddir, "test_setup", os.path.join(builddir, replay_result))
+                        restart.update(test_setup_rc=replay_rc, test_setup_note=replay_note,
+                                       test_setup_result=replay_result)
+                        if replay_rc:
+                            note += f"; replacement test_setup exited with status {replay_rc}"
                         note += f"; STORE COULD NOT BE REOPENED (kept at {keep}); continued on a fresh store with test_setup replayed"
-                        restarts.append({"after": test, "unrecoverable_store": keep})
                     else:
                         note += " (restart FAILED)"
-                status, matched, hunks, nlines = compare(regress, test, res, os.path.join(builddir, "diffs"))
-                if rc == 124:
-                    status = "timeout" if status != "pass" else status
+                output_status, matched, hunks, nlines = compare(
+                    regress, test, res, os.path.join(builddir, "diffs"))
+                status = test_status(output_status, rc, crashed)
                 sc, why = scope.get(test, ("in", ""))
-                rows.append({"test": test, "group": gi, "status": status, "matched": matched,
+                rows.append({"test": test, "group": gi, "status": status,
+                             "output_status": output_status, "matched": matched,
                              "hunks": hunks, "diff_lines": nlines, "seconds": round(secs, 2),
                              "psql_rc": rc, "crashed": crashed, "note": note, "scope": sc,
+                             "fixture_generation": test_fixture_generation,
                              "scope_reason": why, "adapted_copy": len(pairs)})
                 print(f"{test:28s} {status:8s} hunks={hunks:4d} lines={nlines:5d} {secs:6.1f}s {note}",
                       flush=True)
                 if crashed and not t.alive():
                     raise SystemExit("server could not be restarted; stopping")
-                if crashed:
-                    restarts.append({"after": test})
     finally:
         total = time.time() - started
         setup_log.append({"restarts": restarts})
-        write_summary(args, builddir, rows, setup_log, total, t)
+        write_summary(args, builddir, rows, setup_log, total, scheduled, selected)
         t.stop()
-        sh(["docker", "rm", "-f", CLIENT], check=False)
+        if not args.psql_client:
+            sh(["docker", "rm", "-f", CLIENT], check=False)
 
 
-def write_summary(args, builddir, rows, setup_log, total, t):
+def write_summary(args, builddir, rows, setup_log, total, scheduled, selected):
+    setup_commands = [entry for entry in setup_log if "stmt" in entry]
+    identities = [entry["session_identity"] for entry in setup_log if "session_identity" in entry]
+    setup_passed = bool(identities) and all(identities) and all(
+        entry["rc"] == 0 for entry in setup_commands)
+    has_replacement = any("unrecoverable_store" in restart for entry in setup_log
+                          for restart in entry.get("restarts", []))
+    completed = [row["test"] for row in rows]
     with open(os.path.join(builddir, "status.tsv"), "w") as f:
-        f.write("test\tstatus\tscope\thunks\tdiff_lines\tseconds\tmatched\tnote\n")
+        f.write("test\tstatus\tscope\thunks\tdiff_lines\tseconds\tmatched\tnote\tfixture_generation\n")
         for r in rows:
             f.write(f"{r['test']}\t{r['status']}\t{r['scope']}\t{r['hunks']}\t{r['diff_lines']}\t"
-                    f"{r['seconds']}\t{r['matched'] or ''}\t{r['note']}\n")
+                    f"{r['seconds']}\t{r['matched'] or ''}\t{r['note']}\t{r['fixture_generation']}\n")
     def count(sel):
         sub = [r for r in rows if sel(r)]
         return {"tests": len(sub), "pass": sum(r["status"] == "pass" for r in sub),
@@ -572,10 +793,19 @@ def write_summary(args, builddir, rows, setup_log, total, t):
         "pg_version": PG_VERSION, "target": args.target, "label": args.label,
         "date": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "bicdb_bin": args.bicdb_bin if args.target == "bicdb" else None,
+        "managed_concurrent_indexes": args.managed_concurrent_indexes,
+        "managed_cluster_setup": MANAGED_CLUSTER_SETUP if args.stock_role and args.managed_concurrent_indexes else None,
+        "stock_role": args.stock_role,
+        "session_identities": identities,
+        "setup_status": "pass" if setup_passed else "fail",
+        "psql_client": args.psql_client,
         "adaptations": (dict(ADAPTATIONS, **({"client_side_copy": CLIENT_SIDE_COPY}
                                              if args.adapt else {}))
                         if args.target == "bicdb" else {}),
         "setup": setup_log, "seconds": round(total, 1),
+        "schedule": {"total": len(scheduled), "selected": selected,
+                     "complete": completed == selected, "full": completed == scheduled,
+                     "continuous_store": not has_replacement},
         "all": count(lambda r: True),
         "in_scope": count(lambda r: r["scope"] == "in"),
         "out_of_scope": count(lambda r: r["scope"] != "in"),
@@ -585,6 +815,11 @@ def write_summary(args, builddir, rows, setup_log, total, t):
         json.dump(summary, f, indent=1)
     with open(os.path.join(builddir, "summary.md"), "w") as f:
         f.write(f"# PostgreSQL {PG_VERSION} regression suite against `{args.target}` {args.label}\n\n")
+        f.write(f"Ran {len(rows)}/{len(selected)} selected tests from the "
+                f"{len(scheduled)}-test upstream schedule.\n\n")
+        f.write(f"- Setup: {summary['setup_status']}\n")
+        if has_replacement:
+            f.write("- The run replaced the store. Later results use a new fixture generation.\n")
         for k in ("all", "in_scope", "out_of_scope"):
             c = summary[k]
             f.write(f"- {k}: {c['pass']}/{c['tests']} pass, {c['hunks']} failing diff hunks\n")

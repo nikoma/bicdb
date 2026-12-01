@@ -105,6 +105,13 @@ impl SqlSession<'_> {
                     dictionary.schema = schema;
                 }
             }
+            [owner, to, target @ ..] if keyword(owner, "owner") && keyword(to, "to") => {
+                dictionary.owner = self.text_search_new_owner(
+                    target,
+                    &dictionary.schema,
+                    &format!("{KIND} {written}"),
+                )?;
+            }
             [Token::LParen, ..] => apply_options(&mut dictionary, parse_options(rest)?, false)?,
             _ => return Err(syntax_error(rest.first())),
         }

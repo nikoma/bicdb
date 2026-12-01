@@ -45,6 +45,7 @@ impl<'db> SqlEngine<'db> {
                 .iter()
                 .find(|call| call.projection_index == projection_index)
             {
+                call.require_argument_type(|expr| self.constant_expr_pg_type(expr))?;
                 let arguments = call
                     .arguments
                     .iter()
@@ -86,6 +87,15 @@ impl<'db> SqlEngine<'db> {
         query: &Query,
     ) -> Result<SqlResult> {
         let mut rows = vec![SlotRow::new()];
+        if !oracle::simple_case::enabled() {
+            if let Some(selection) = &select.selection {
+                // A FROM-less SELECT supplies one implicit row. WHERE must
+                // filter that row before any window evaluates its arguments.
+                if sql_value_truth(self.eval_select_output_expr(selection)?)? != Some(true) {
+                    rows.clear();
+                }
+            }
+        }
         let mut columns = Vec::new();
         self.apply_row_windows(select, query, &mut rows, &mut columns)?;
         self.apply_row_order_by(
@@ -389,6 +399,9 @@ impl<'db> SqlEngine<'db> {
                         return Ok(value);
                     }
                 }
+                if let Some(value) = eval_integer_float8_call(function, &name, &args, &arg_types)? {
+                    return Ok(value);
+                }
                 if execute_projection
                     && self.sequence_values.is_some()
                     && is_sequence_function_name(&name)
@@ -403,9 +416,13 @@ impl<'db> SqlEngine<'db> {
                 {
                     return Ok(value);
                 }
-                if let Some(value) =
-                    eval_privilege_function_value(self.db_ref(), &name, &args, &self.session_gucs)?
-                {
+                if let Some(value) = eval_privilege_function_value(
+                    self.db_ref(),
+                    self.tx,
+                    &name,
+                    &args,
+                    &self.session_gucs,
+                )? {
                     return Ok(value);
                 }
                 if let Some(value) = eval_db_catalog_function_value_with_engine(
@@ -430,7 +447,7 @@ impl<'db> SqlEngine<'db> {
                 )? {
                     return Ok(value);
                 }
-                if let Some(value) = eval_json_function_call_value(function, &args)? {
+                if let Some(value) = eval_json_function_call_value(function, &args, &arg_types)? {
                     return Ok(value);
                 }
                 if let Some(value) = crate::eval_xml_function_value(&name, &args, Some(&arg_types))?
@@ -745,7 +762,8 @@ impl<'db> SqlEngine<'db> {
         }
         if crate::foreign_data::is_catalog_relation(table) {
             let reader = rls_check_user_from_gucs(&self.session_gucs);
-            let mut rows = crate::foreign_data::catalog_rows(self.db_ref(), table, Some(&reader))?;
+            let mut rows =
+                crate::foreign_data::catalog_rows(self.db_ref(), self.tx, table, Some(&reader))?;
             if let Some(tableoid) = virtual_catalog_table_oid(table) {
                 for row in &mut rows {
                     row.entry("tableoid".to_string())
@@ -755,6 +773,14 @@ impl<'db> SqlEngine<'db> {
             return Ok(rows);
         }
         let stripped = table.strip_prefix("pg_catalog.").unwrap_or(table);
+        if stripped == "pg_stat_activity" {
+            return match self.runtime.as_deref() {
+                Some(runtime) => {
+                    crate::stat_activity::rows(self.db_ref(), &self.session_gucs, runtime)
+                }
+                None => Ok(Vec::new()),
+            };
+        }
         if stripped == "pg_locks" {
             if let Some(runtime) = &self.runtime {
                 let database = current_database_from_gucs(&self.session_gucs);
@@ -773,7 +799,23 @@ impl<'db> SqlEngine<'db> {
                 return Ok(runtime.advisory_lock_rows(database_oid));
             }
         }
-        let rows = virtual_rows_with_selection(self.db_ref(), table, alias, selection)?;
+        let mut rows =
+            virtual_rows_with_selection(self.db_ref(), self.tx, table, alias, selection)?;
+        if stripped == "pg_settings" {
+            for row in &mut rows {
+                if let Some(SqlValue::String(name)) = row.get("name") {
+                    if crate::timeout_guc::is_timeout(name) {
+                        let millis = self
+                            .session_gucs
+                            .get(name)
+                            .and_then(|value| crate::postgres_timeout_milliseconds(value));
+                        if let Some(millis) = millis {
+                            row.insert("setting".into(), SqlValue::String(millis.to_string()));
+                        }
+                    }
+                }
+            }
+        }
         self.filter_virtual_rows_for_role(table, rows)
     }
 
@@ -881,8 +923,17 @@ impl<'db> SqlEngine<'db> {
                 return Ok(result);
             }
         }
-        if let TableFactor::Table { name, .. } = &from.relation {
-            self.reject_encrypted_predicates(&relation_name(name)?, select.selection.as_ref())?;
+        if let TableFactor::Table { name, args, .. } = &from.relation {
+            let relation = relation_name(name)?;
+            if args.is_none() && self.cte(&relation).is_none() {
+                crate::foreign_data::reject_foreign_scan(
+                    self.db_ref(),
+                    self.tx,
+                    &relation,
+                    &current_user_from_gucs(&self.session_gucs),
+                )?;
+            }
+            self.reject_encrypted_predicates(&relation, select.selection.as_ref())?;
         }
         if let Some(result) = self.odoo_auto_install_dependency_query(select, query, from)? {
             return Ok(result);
@@ -977,13 +1028,15 @@ impl<'db> SqlEngine<'db> {
             Some(row_set) => row_set,
             None => {
                 let needed_columns = self.referenced_column_names_cached(select, query);
-                self.row_set_from_table_with_joins_with_selection(
+                let mut row_set = self.row_set_from_table_with_joins_with_selection(
                     from,
                     select.selection.as_ref(),
                     Some(&select.projection),
                     query.order_by.as_ref(),
                     needed_columns.as_deref(),
-                )?
+                )?;
+                self.filter_partitioned_anti_query_outer_rows(select, query, &mut row_set)?;
+                row_set
             }
         };
         self.execute_materialized_row_query(select, query, from, row_set)
@@ -2399,7 +2452,7 @@ impl<'db> SqlEngine<'db> {
                             .collect(),
                         false,
                     )
-                } else if is_virtual_table(&table) {
+                } else if is_bound_virtual_table(self.db_ref(), &table) {
                     // Virtual catalogs have declared labels but no physical
                     // collection for the ordinary relation-name resolver.
                     // Match relation_table_columns precedence so Describe
@@ -2648,6 +2701,57 @@ impl<'db> SqlEngine<'db> {
                 if *with_ordinality {
                     columns.push(("ordinality".to_string(), Some("int8".to_string())));
                 }
+                env.push(RelationColumns {
+                    alias: alias_name.to_ascii_lowercase(),
+                    row_type: None,
+                    columns: rename_relation_columns(columns, alias_columns)?,
+                });
+                Some(())
+            }
+
+            TableFactor::Table {
+                name,
+                alias,
+                args: Some(TableFunctionArgs { args, .. }),
+                with_ordinality,
+                ..
+            }
+            | TableFactor::Function {
+                name,
+                alias,
+                args,
+                with_ordinality,
+                ..
+            } if args.is_empty()
+                && object_name(name).is_ok_and(|name| {
+                    crate::routine_srf_projection::builtin_table_columns(&name).is_some()
+                }) =>
+            {
+                let name = object_name(name).ok()?;
+                let definition = crate::routine_srf_projection::builtin_table_columns(&name)?;
+                let alias_name = alias
+                    .as_ref()
+                    .map(|alias| ident_value(&alias.name))
+                    .unwrap_or_else(|| name.rsplit('.').next().unwrap_or(&name).to_string());
+                let names = table_function_source_columns_for_alias(
+                    alias.as_ref(),
+                    &alias_name,
+                    definition
+                        .iter()
+                        .map(|(column, _)| (*column).into())
+                        .collect(),
+                );
+                let mut columns = names
+                    .into_iter()
+                    .zip(definition.iter().map(|(_, kind)| Some((*kind).into())))
+                    .collect::<Vec<_>>();
+                if *with_ordinality {
+                    columns.push(("ordinality".to_string(), Some("int8".to_string())));
+                }
+                let alias_columns = alias
+                    .as_ref()
+                    .map(|alias| alias.columns.as_slice())
+                    .unwrap_or(&[]);
                 env.push(RelationColumns {
                     alias: alias_name.to_ascii_lowercase(),
                     row_type: None,
@@ -3011,7 +3115,7 @@ impl<'db> SqlEngine<'db> {
                 Some(RelationRowSchema::View(Arc::new(schema))),
             ));
         }
-        if is_virtual_table(table) {
+        if is_bound_virtual_table(self.db_ref(), table) {
             let columns = virtual_table_column_types(table)?;
             return Some((rename_relation_columns(columns, alias_cols)?, None));
         }
@@ -3244,6 +3348,9 @@ impl<'db> SqlEngine<'db> {
         expr: &Expr,
         env: &[RelationColumns],
     ) -> Option<String> {
+        if let Some(pg_type) = jsonb_each_target_pg_type(expr) {
+            return Some(pg_type);
+        }
         match expr {
             Expr::Value(_) => literal_expr_type(expr),
             Expr::Nested(inner) | Expr::Collate { expr: inner, .. } => {
@@ -3588,6 +3695,10 @@ impl<'db> SqlEngine<'db> {
         }
         let name = object_name(&function.name).ok()?.to_ascii_lowercase();
         let bare_name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+        if function.over.is_some() && is_statistical_window_aggregate(bare_name) {
+            let input = self.infer_env_expr_type(function_arg_list(function).first()?, env)?;
+            return stat_aggregate_result_type(bare_name, Some(&input));
+        }
         // A user-defined function that takes a built-in name's call.
         if bare_name == name
             && crate::routine_overloads::user_function_names(self.db_ref())
@@ -3611,6 +3722,24 @@ impl<'db> SqlEngine<'db> {
                 return Some(pg_type);
             }
         }
+        if let Some(arg) = integer_float8_call_argument(function, &name) {
+            if self
+                .infer_env_expr_type(arg, env)
+                .as_deref()
+                .is_some_and(is_integer_float8_input)
+            {
+                return Some("float8".into());
+            }
+        }
+        // The lowered SQL/XML constructor has a fixed result type. Describe
+        // can use it without evaluating the source rows or their expressions.
+        if matches!(
+            name.as_str(),
+            "bicdb_xmlforest" | "pg_catalog.bicdb_xmlforest"
+        ) && matches!(oracle::is_oracle_database(self.db_ref()), Ok(false))
+        {
+            return crate::xml_function_pg_type(&name).map(str::to_owned);
+        }
         // ARRAY(SELECT x ...) is an array of the subquery column's type.
         if let (true, FunctionArguments::Subquery(query)) = (bare_name == "array", &function.args) {
             let element = self.scalar_query_output_type(query)?;
@@ -3621,6 +3750,9 @@ impl<'db> SqlEngine<'db> {
             });
         }
         let args = function_args(function);
+        if args.len() == 2 && crate::pg_scalar_extra::pg_int8_shift_operator(&name).is_some() {
+            return Some("int8".into());
+        }
         if let Some(pg_type) = crate::pg_hash::scalar_hash_result_type(&name, args.len()) {
             return Some(pg_type.into());
         }
@@ -3647,6 +3779,24 @@ impl<'db> SqlEngine<'db> {
         ) && args.is_empty()
         {
             return Some("name".to_string());
+        }
+        if bare_name == "pg_terminate_backend" && matches!(args.len(), 1 | 2) {
+            return Some("bool".to_string());
+        }
+        if args.is_empty() {
+            if let Some(columns) = crate::routine_srf_projection::builtin_table_columns(&name) {
+                return Some(
+                    if columns.len() == 1 {
+                        columns[0].1
+                    } else {
+                        "record"
+                    }
+                    .to_string(),
+                );
+            }
+        }
+        if let Some(pg_type) = temp_schema_function_pg_type(bare_name, args.len()) {
+            return Some(pg_type.into());
         }
         if bare_name == "pg_backend_pid" && args.is_empty() {
             return Some("int4".to_string());
@@ -3817,6 +3967,9 @@ impl<'db> SqlEngine<'db> {
             };
         }
         match bare_name {
+            "pg_get_statisticsobjdef" | "pg_get_statisticsobjdef_columns" if args.len() == 1 => {
+                return Some("text".to_string());
+            }
             "pg_current_snapshot" => return Some("pg_snapshot".to_string()),
             "txid_current_snapshot" => return Some("txid_snapshot".to_string()),
             "txid_current" => return Some("int8".to_string()),
@@ -3928,6 +4081,11 @@ impl<'db> SqlEngine<'db> {
                 Some("timestamptz".to_string())
             }
             "date_part" | "pg_catalog.date_part" => Some("float8".to_string()),
+            "date_bin" | "pg_catalog.date_bin" => {
+                crate::pg_scalar_extra::infer_date_bin_type(function, |arg| {
+                    self.infer_env_expr_type(arg, env)
+                })
+            }
             "date_trunc" | "pg_catalog.date_trunc" => Some(date_trunc_result_type(
                 self.infer_env_expr_type(args.get(1)?, env).as_deref(),
             )),
@@ -3947,7 +4105,15 @@ impl<'db> SqlEngine<'db> {
                     .and_then(|arg| self.infer_env_expr_type(arg, env))
                     .as_deref(),
             ),
-            "row_number" | "rank" | "dense_rank" | "ntile" => Some("int8".to_string()),
+            "row_number" | "rank" | "dense_rank" => Some("int8".to_string()),
+            "ntile" | "pg_catalog.ntile" if args.len() == 1 => Some(
+                if oracle::is_oracle_database(self.db_ref()).ok()? {
+                    "int8"
+                } else {
+                    "int4"
+                }
+                .to_string(),
+            ),
             "percent_rank" | "cume_dist" => Some("float8".to_string()),
             "min" | "max" => self.infer_env_expr_type(args.first()?, env),
             "bool_and"
@@ -4009,6 +4175,7 @@ impl<'db> SqlEngine<'db> {
             "bicdb_oracle_current_sqlcode" => Some("int4".into()),
             "nextval" | "currval" | "setval" => Some("int8".to_string()),
             "starts_with" => Some("bool".to_string()),
+            "dcbrt" if args.len() == 1 && !oracle::simple_case::enabled() => Some("float8".into()),
             "log" if args.len() == 2 && !oracle::simple_case::enabled() => Some("numeric".into()),
             "pow" | "power" if !oracle::simple_case::enabled() => {
                 let types: Vec<_> = args
@@ -4091,8 +4258,10 @@ impl<'db> SqlEngine<'db> {
                     _ => Some("text".to_string()),
                 }
             }
-            "length" | "char_length" | "character_length" | "octet_length" | "bit_length"
-            | "position" | "strpos" | "ascii" => Some("int4".to_string()),
+            "length" | "pg_catalog.length" | "char_length" | "character_length"
+            | "octet_length" | "bit_length" | "position" | "strpos" | "ascii" => {
+                Some("int4".to_string())
+            }
             "bit_count" | "crc32" | "crc32c" => Some("int8".to_string()),
             "bicdb_oracle_blob_getlength"
             | "bicdb_oracle_blob_istemporary"
@@ -4517,7 +4686,7 @@ impl<'db> SqlEngine<'db> {
             }
         }
 
-        let (relation, joins) = self.plan_row_join_order(from, selection)?;
+        let (relation, mut joins) = self.plan_row_join_order(from, selection)?;
         let can_push_join_selection = joins.iter().all(is_reorderable_inner_join);
         let base_pushdown_selection = if can_push_join_selection {
             selection_with_join_transitive_predicates(selection, &relation, &joins)?
@@ -4555,6 +4724,7 @@ impl<'db> SqlEngine<'db> {
         let mut cumulative_inner_selection = can_push_join_selection
             .then(|| selection.cloned())
             .flatten();
+        self.constrain_catalog_index_description_join(&relation, &mut joins, selection);
         for join in &joins {
             self.check_cancellation()?;
             row_set = self.apply_row_join(

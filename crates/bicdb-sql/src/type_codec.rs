@@ -2,16 +2,17 @@ use std::cmp::Ordering;
 
 use serde_json::Value as JsonValue;
 
+use crate::schema_meta::load_user_type_column_by_name;
+
 use crate::{
     canonical_array_from_sql, canonical_json_value_key, cast_value_to_pg_type, format_bytea_hex,
-    format_pg_lsn, format_pg_multirange, load_user_type, parse_bytea_text,
-    parse_pg_canonical_special, parse_postgres_uuid, parse_timestamptz,
-    pg_array_element_spec_by_oid, pg_internal_char_byte, pg_internal_char_text,
-    pg_type_spec_by_oid, sql_value_to_vector, BicDb, ColumnSchema, EnumLabelSchema, PgArray,
-    PgArrayDimension, PgBitString, PgCanonicalValue, PgComposite, PgCompositeField, PgDate,
-    PgFloat4, PgFloat8, PgInterval, PgIpAddress, PgNumeric, PgOidAlias, PgRange, PgRangeBound,
-    PgTime, PgTimeTz, PgTimestamp, PgTsQuery, PgTsVector, PgTypeSpec, Result, SqlComposite,
-    SqlError, SqlValue, UserTypeKind,
+    format_pg_lsn, format_pg_multirange, parse_bytea_text, parse_pg_canonical_special,
+    parse_postgres_uuid, parse_timestamptz, pg_array_element_spec_by_oid, pg_internal_char_byte,
+    pg_internal_char_text, pg_type_spec_by_oid, sql_value_to_vector, BicDb, ColumnSchema,
+    EnumLabelSchema, PgArray, PgArrayDimension, PgBitString, PgCanonicalValue, PgComposite,
+    PgCompositeField, PgDate, PgFloat4, PgFloat8, PgInterval, PgIpAddress, PgNumeric, PgOidAlias,
+    PgRange, PgRangeBound, PgTime, PgTimeTz, PgTimestamp, PgTsQuery, PgTsVector, PgTypeSpec,
+    Result, SqlComposite, SqlError, SqlValue, UserTypeKind,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,10 +127,16 @@ impl PgScalarCodec for PgCanonicalTextCodec {
 
     fn index_key(&self, value: &SqlValue, context: PgCodecContext) -> Result<Vec<u8>> {
         let codec_type = codec_type(context)?;
-        canonical_index_key(
-            codec_type.spec,
-            &canonical_value_for_type(codec_type, value)?,
-        )
+        // Existing index labels were derived by parsing the displayed scalar.
+        // Keep that encoding while evaluation uses the canonical coordinates.
+        let canonical = match value {
+            SqlValue::PgGeometric(geometry) => canonical_value_for_type(
+                codec_type,
+                &SqlValue::String(geometry.to_postgres_text()),
+            )?,
+            _ => canonical_value_for_type(codec_type, value)?,
+        };
+        canonical_index_key(codec_type.spec, &canonical)
     }
 }
 
@@ -214,6 +221,11 @@ pub(crate) fn canonical_value(spec: &PgTypeSpec, value: &SqlValue) -> Result<PgC
     reject_pseudo(spec)?;
     if matches!(value, SqlValue::Null) {
         return Ok(PgCanonicalValue::Null);
+    }
+    if let SqlValue::PgGeometric(value) = value {
+        if value.pg_type() == spec.name {
+            return Ok(PgCanonicalValue::Geometric((**value).clone()));
+        }
     }
     let text = value.to_cell();
     let invalid = || invalid_value(spec, value);
@@ -965,6 +977,9 @@ pub(crate) fn column_typed_compare(
             "{} is only a shell",
             user_type.formatted_name()
         ))),
+        kind if crate::citext::is_member(kind) && !user_type.array => {
+            Ok(column_typed_index_key(column, left)?.cmp(&column_typed_index_key(column, right)?))
+        }
         UserTypeKind::Base { .. } => Err(SqlError::undefined_function(format!(
             "type {} has no registered comparison operator",
             user_type.formatted_name()
@@ -1008,7 +1023,7 @@ pub(crate) fn pg_typed_compare_for_db(
     left: &SqlValue,
     right: &SqlValue,
 ) -> Result<Ordering> {
-    let Some(user_type) = user_type_column_for_name(db, pg_type)? else {
+    let Some(user_type) = load_user_type_column_by_name(db, pg_type)? else {
         return pg_typed_compare(pg_type, left, right);
     };
     let column = enum_runtime_column(user_type);
@@ -1021,7 +1036,7 @@ pub(crate) fn comparison_base_type_for_db(db: &BicDb, pg_type: &str) -> Result<S
     if crate::pg_type_oid_by_name(pg_type).is_some() {
         return Ok(pg_type.to_string());
     }
-    let Some(user_type) = user_type_column_for_name(db, pg_type)? else {
+    let Some(user_type) = load_user_type_column_by_name(db, pg_type)? else {
         return Ok(pg_type.to_string());
     };
     let mut column = enum_runtime_column(user_type);
@@ -1043,7 +1058,7 @@ pub(crate) fn enum_comparison_for_db(
     if crate::pg_type_oid_by_name(pg_type).is_some() {
         return Ok(None);
     }
-    let Some(user_type) = user_type_column_for_name(db, pg_type)? else {
+    let Some(user_type) = load_user_type_column_by_name(db, pg_type)? else {
         return Ok(None);
     };
     if !matches!(user_type.kind, UserTypeKind::Enum { .. }) {
@@ -1057,7 +1072,7 @@ pub(crate) fn pg_typed_index_key_for_db(
     pg_type: &str,
     value: &SqlValue,
 ) -> Result<Vec<u8>> {
-    let Some(user_type) = user_type_column_for_name(db, pg_type)? else {
+    let Some(user_type) = load_user_type_column_by_name(db, pg_type)? else {
         return pg_typed_index_key(pg_type, value);
     };
     column_typed_index_key(&enum_runtime_column(user_type), value)
@@ -1068,25 +1083,10 @@ pub(crate) fn pg_typed_index_label_for_db(
     pg_type: &str,
     value: &SqlValue,
 ) -> Result<String> {
-    let Some(user_type) = user_type_column_for_name(db, pg_type)? else {
+    let Some(user_type) = load_user_type_column_by_name(db, pg_type)? else {
         return pg_typed_index_label(pg_type, value);
     };
     column_typed_index_label(&enum_runtime_column(user_type), value)
-}
-
-fn user_type_column_for_name(
-    db: &BicDb,
-    pg_type: &str,
-) -> Result<Option<crate::UserTypeColumnSchema>> {
-    let (name, array) = pg_type
-        .strip_suffix("[]")
-        .map(|name| (name, true))
-        .unwrap_or((pg_type, false));
-    let (schema_name, name) = name
-        .rsplit_once('.')
-        .map(|(schema_name, name)| (schema_name, name))
-        .unwrap_or(("public", name));
-    Ok(load_user_type(db, schema_name, name)?.map(|user_type| user_type.column_type(array)))
 }
 
 fn enum_runtime_column(user_type: crate::UserTypeColumnSchema) -> ColumnSchema {
@@ -1282,6 +1282,13 @@ pub(crate) fn column_typed_index_key(column: &ColumnSchema, value: &SqlValue) ->
                 user_type.formatted_name()
             )))
         }
+        kind if crate::citext::is_member(kind) && !user_type.array => {
+            let SqlValue::String(spelling) = value else {
+                return Err(crate::citext::unsupported_heap_use());
+            };
+            let folded = SqlValue::String(bicdb_core::index_key_lower(spelling));
+            key.extend_from_slice(&pg_typed_index_key("text", &folded)?);
+        }
         UserTypeKind::Base { .. } => {
             return Err(SqlError::undefined_function(format!(
                 "could not identify an ordering operator for type {}",
@@ -1382,6 +1389,9 @@ pub(crate) fn column_typed_storage_key(column: &ColumnSchema, value: &SqlValue) 
     let Some(user_type) = &column.user_type else {
         return pg_typed_index_key(&column.pg_type, value);
     };
+    if crate::citext::is_member(&user_type.kind) && !user_type.array {
+        return column_typed_index_key(column, value);
+    }
     if let UserTypeKind::Base { codec_type, .. } = &user_type.kind {
         let codec_type = if user_type.array {
             format!("{codec_type}[]")
@@ -1811,6 +1821,7 @@ mod tests {
                     (_, SqlValue::JsonText(value)) => value.parsed().clone(),
                     (_, SqlValue::Json(value)) => (**value).clone(),
                     (_, SqlValue::Geometry(_)) => unreachable!("no geometry key fixtures"),
+                    (_, SqlValue::PgGeometric(value)) => json!(value.to_postgres_text()),
                     (_, SqlValue::Composite(_)) => unreachable!("no composite key fixtures"),
                     (_, SqlValue::OracleLob(_)) => unreachable!("no Oracle LOB array fixtures"),
                 };

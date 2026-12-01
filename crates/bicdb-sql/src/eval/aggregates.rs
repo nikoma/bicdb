@@ -1292,23 +1292,8 @@ pub(crate) fn numeric_combine_pg_type(left: Option<&str>, right: Option<&str>) -
     }
 }
 
-pub(crate) fn common_type_user_schema(
-    db: &BicDb,
-    pg_type: &str,
-) -> Result<Option<UserTypeColumnSchema>> {
-    let (scalar, array) = pg_type
-        .strip_suffix("[]")
-        .map(|scalar| (scalar, true))
-        .unwrap_or((pg_type, false));
-    let (schema_name, name) = scalar
-        .rsplit_once('.')
-        .map(|(schema, name)| (schema, name))
-        .unwrap_or(("public", scalar));
-    Ok(load_user_type(db, schema_name, name)?.map(|schema| schema.column_type(array)))
-}
-
 pub(crate) fn common_type_base_name(db: &BicDb, pg_type: &str) -> Result<String> {
-    let Some(user_type) = common_type_user_schema(db, pg_type)? else {
+    let Some(user_type) = crate::schema_meta::load_user_type_column_by_name(db, pg_type)? else {
         let (scalar, array) = pg_type
             .strip_suffix("[]")
             .map(|scalar| (scalar, true))
@@ -1348,7 +1333,7 @@ pub(crate) fn common_type_category(db: &BicDb, pg_type: &str) -> Result<char> {
     if let Some(spec) = pg_type_spec(pg_type) {
         return Ok(spec.category);
     }
-    let Some(user_type) = common_type_user_schema(db, pg_type)? else {
+    let Some(user_type) = crate::schema_meta::load_user_type_column_by_name(db, pg_type)? else {
         return Ok('U');
     };
     Ok(match user_type.kind {
@@ -1940,6 +1925,9 @@ fn memoized_expr_pg_type(
 }
 
 fn projected_expr_pg_type_uncached(expr: &Expr, schema: Option<&TableSchema>) -> Option<String> {
+    if let Some(pg_type) = crate::engine::jsonb_each_target_pg_type(expr) {
+        return Some(pg_type);
+    }
     #[cfg(test)]
     EXPR_TYPE_UNCACHED_CALLS.with(|calls| calls.set(calls.get() + 1));
     if let Expr::Nested(expr) | Expr::Collate { expr, .. } = expr {
@@ -2133,6 +2121,18 @@ fn projected_expr_pg_type_uncached(expr: &Expr, schema: Option<&TableSchema>) ->
         let argument_nodes = function_arg_list(function);
         let name = object_name(&function.name).ok()?.to_ascii_lowercase();
         let unqualified_name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+        if function.over.is_some() && is_statistical_window_aggregate(unqualified_name) {
+            let input = projected_expr_pg_type(argument_nodes.first()?, schema)?;
+            return stat_aggregate_result_type(unqualified_name, Some(&input));
+        }
+        if let Some(arg) = integer_float8_call_argument(function, &name) {
+            if projected_expr_pg_type(arg, schema)
+                .as_deref()
+                .is_some_and(is_integer_float8_input)
+            {
+                return Some("float8".into());
+            }
+        }
         if let Some(pg_type) = crate::pg_hash::scalar_hash_result_type(&name, argument_nodes.len())
         {
             return Some(pg_type.into());
@@ -2161,8 +2161,30 @@ fn projected_expr_pg_type_uncached(expr: &Expr, schema: Option<&TableSchema>) ->
         if unqualified_name == "regexp_replace" {
             return Some("text".to_string());
         }
+        if matches!(
+            unqualified_name,
+            "pg_get_statisticsobjdef" | "pg_get_statisticsobjdef_columns"
+        ) && argument_nodes.len() == 1
+        {
+            return Some("text".to_string());
+        }
+        if unqualified_name == "pg_terminate_backend" && matches!(argument_nodes.len(), 1 | 2) {
+            return Some("bool".to_string());
+        }
+        if let Some(pg_type) = temp_schema_function_pg_type(unqualified_name, argument_nodes.len())
+        {
+            return Some(pg_type.into());
+        }
         if unqualified_name == "pg_backend_pid" && argument_nodes.is_empty() {
             return Some("int4".to_string());
+        }
+        if (unqualified_name == "pg_relation_size" && matches!(argument_nodes.len(), 1 | 2))
+            || (matches!(
+                unqualified_name,
+                "pg_table_size" | "pg_total_relation_size" | "pg_indexes_size" | "pg_database_size"
+            ) && argument_nodes.len() == 1)
+        {
+            return Some("int8".to_string());
         }
         if matches!(
             unqualified_name,
@@ -2229,6 +2251,11 @@ fn projected_expr_pg_type_uncached(expr: &Expr, schema: Option<&TableSchema>) ->
         if unqualified_name == "date_part" {
             return Some("float8".to_string());
         }
+        if unqualified_name == "date_bin" {
+            return crate::pg_scalar_extra::infer_date_bin_type(function, |arg| {
+                projected_expr_pg_type(arg, schema)
+            });
+        }
         if unqualified_name == "date_trunc" {
             return Some(date_trunc_result_type(
                 projected_expr_pg_type(argument_nodes.get(1)?, schema).as_deref(),
@@ -2240,11 +2267,18 @@ fn projected_expr_pg_type_uncached(expr: &Expr, schema: Option<&TableSchema>) ->
         ) {
             return Some("interval".to_string());
         }
-        if matches!(
-            unqualified_name,
-            "row_number" | "rank" | "dense_rank" | "ntile"
-        ) {
+        if matches!(unqualified_name, "row_number" | "rank" | "dense_rank") {
             return Some("int8".to_string());
+        }
+        if unqualified_name == "ntile" && argument_nodes.len() == 1 {
+            return Some(
+                if oracle::simple_case::enabled() {
+                    "int8"
+                } else {
+                    "int4"
+                }
+                .into(),
+            );
         }
         if matches!(
             name.as_str(),
@@ -2594,6 +2628,11 @@ fn projected_expr_pg_type_uncached(expr: &Expr, schema: Option<&TableSchema>) ->
                 return Some(pg_type);
             }
         }
+        if argument_nodes.len() == 2
+            && crate::pg_scalar_extra::pg_int8_shift_operator(&name).is_some()
+        {
+            return Some("int8".into());
+        }
         // Result types of the scalar functions in pg_scalar_extra.rs.
         match unqualified_name {
             "nextval" | "currval" | "setval" => return Some("int8".to_string()),
@@ -2620,6 +2659,9 @@ fn projected_expr_pg_type_uncached(expr: &Expr, schema: Option<&TableSchema>) ->
             // reverse/btrim/ltrim/rtrim keep their bytea-aware typing below.
             "lpad" | "rpad" | "repeat" => return Some("text".to_string()),
             "starts_with" => return Some("bool".to_string()),
+            "dcbrt" if argument_nodes.len() == 1 && !oracle::simple_case::enabled() => {
+                return Some("float8".into());
+            }
             "ln" | "log" | "log10" | "sqrt" | "round" | "trunc" | "ceil" | "ceiling" | "floor"
             | "power" | "pow"
                 if !oracle::simple_case::enabled() =>

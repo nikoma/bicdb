@@ -93,6 +93,8 @@ mod identity;
 pub mod oracle;
 mod partition_info;
 mod pg_condition_names;
+mod pg_keywords;
+pub mod pg_notification;
 pub mod sql_text;
 mod stack_depth;
 mod string_constants;
@@ -133,6 +135,7 @@ mod pg_casts;
 pub use function_call::{postgres_function_call_signature, PgFunctionCallSignature};
 mod pg_large_objects;
 pub use pg_large_objects::{SqlLargeObjectSavepoint, SqlLargeObjectTransactionCleanup};
+mod operator_type_calls;
 mod pg_opclasses;
 mod pg_operators;
 mod trigram;
@@ -233,12 +236,16 @@ mod fetch_ties;
 mod foreign_data;
 mod grouping_sets;
 mod join_budget;
+#[doc(hidden)]
+pub mod postgres_fdw;
 mod rows_from;
 mod statement_context;
 mod window_exclusion;
 pub use statement_context::SqlDescriptionScope;
 mod session;
 pub use session::*;
+mod update_row_images;
+pub use update_row_images::postgres_update_row_images_describe_sql;
 mod runtime;
 pub use runtime::*;
 mod application_copy;
@@ -248,6 +255,7 @@ pub mod datestyle_output;
 mod datetime_input;
 mod datetime_template;
 mod overlaps;
+mod stat_activity;
 pub use datestyle_output::TemporalOutput;
 mod json_table;
 mod lock_lists;
@@ -268,7 +276,10 @@ mod user_aggregates;
 mod user_casts;
 pub use application_copy::{copy_application_tables, ApplicationCopyReport};
 pub(crate) use constraint_nulls::*;
-pub use role_settings::role_session_settings;
+pub use role_settings::{
+    capture_current_catalog_setting, login_session_defaults,
+    resolve_role_setting_subject_for_replay, role_session_settings, CatalogSettingCapture,
+};
 pub(crate) use routine_overloads::*;
 mod statement_cache;
 pub use schema_meta::*;
@@ -289,8 +300,11 @@ mod hstore;
 mod identifier_truncation;
 mod inheritance;
 mod max_stack_depth;
+mod timeout_guc;
+pub use timeout_guc::{normalize_startup_timeout, postgres_timeout_milliseconds};
 mod only_rewrite;
 mod persistence_ddl;
+mod pg_encoding;
 mod pg_float_text_functions;
 mod pg_functions_more;
 mod pg_number_input;
@@ -332,7 +346,9 @@ pub(crate) use select_exec::*;
 mod catalog_identifiers;
 pub use catalog_identifiers::verify_catalog_identifiers;
 mod catalog_rows;
+mod citext;
 pub(crate) use catalog_rows::*;
+pub use citext::pg_citext_type_oid_by_name;
 mod virtual_tables;
 pub(crate) use virtual_tables::*;
 mod broker_fns;
@@ -1537,6 +1553,12 @@ fn sql_index_definitions_for_collection(db: &BicDb, collection: &str) -> Vec<Ind
         .filter(|index| {
             index.collection == collection
                 && index.predicate.is_none()
+                // The CITEXT heap binder proves folded equality separately.
+                // Generic predicates, range bounds and index-only output must
+                // not treat the folding key as ordinary column storage.
+                && !schema.as_ref().is_some_and(|schema| {
+                    index.fields.iter().any(|field| crate::citext::index_column(schema, field).is_some())
+                })
                 // Core metadata B-tree keys preserve JSON object order and
                 // scalar representation. SQL JSONB equality and ordering do
                 // not: using those keys can omit equivalent objects, confuse
@@ -2781,6 +2803,7 @@ fn bicdb_error_sqlstate(error: &BicDbError) -> &'static str {
         BicDbError::ArchiveBackpressure(_) => "53100",
         BicDbError::ReadOnlyStandby(_) => "25006",
         BicDbError::QueryCanceled | BicDbError::QueryTimedOut => "57014",
+        BicDbError::RowLockTimedOut => "55P03",
         BicDbError::Flashback(message) => bicdb_core::flashback_error_sqlstate(message),
         BicDbError::PreparedTransaction { sqlstate, .. } => sqlstate,
         BicDbError::EmptyRecordId
@@ -3195,6 +3218,7 @@ fn composite_field_text(field: &SqlCompositeField) -> String {
         match (&field.value, float_type(&field.pg_type)) {
             // A float4 field prints as float4out, not as the widened double.
             (SqlValue::Float(value), Some(float_type)) => postgres_float_text(*value, float_type),
+            (SqlValue::Json(value), _) if field.pg_type == "jsonb" => postgres_jsonb_text(value),
             // boolout: a record shows t/f.
             (SqlValue::Bool(value), _) => if *value { "t" } else { "f" }.to_string(),
             _ => field.value.to_cell(),
@@ -3274,10 +3298,22 @@ pub enum SqlValue {
     JsonText(PgJsonText),
     Json(std::sync::Arc<JsonValue>),
     Geometry(Geometry),
+    #[serde(skip_deserializing, serialize_with = "serialize_sql_pg_geometric")]
+    PgGeometric(std::sync::Arc<PgGeometric>),
     TsQuery(#[serde(serialize_with = "serialize_sql_tsquery")] PgTsQuery),
     Composite(SqlComposite),
     #[serde(skip_deserializing, serialize_with = "serialize_sql_lob")]
     OracleLob(std::sync::Arc<oracle::lobs::Value>),
+}
+
+fn serialize_sql_pg_geometric<S>(
+    value: &PgGeometric,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(&value.to_postgres_text())
 }
 
 fn serialize_sql_lob<S>(
@@ -3413,6 +3449,15 @@ fn sql_value_memory_estimate(value: &SqlValue) -> usize {
         SqlValue::JsonText(value) => value.raw.len() + value.parsed.to_string().len(),
         SqlValue::Json(value) => value.to_string().len(),
         SqlValue::Geometry(value) => format!("{value:?}").len(),
+        SqlValue::PgGeometric(value) => {
+            std::mem::size_of::<PgGeometric>()
+                + match value.as_ref() {
+                    PgGeometric::Path { points, .. } | PgGeometric::Polygon { points } => points
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<PgPoint>()),
+                    _ => 0,
+                }
+        }
         SqlValue::Composite(value) => value
             .fields
             .iter()
@@ -3488,6 +3533,7 @@ impl SqlValue {
             Self::JsonText(value) => value.raw.clone(),
             Self::Json(value) => crate::jsonb::compact_jsonb_cell_text(value),
             Self::Geometry(value) => value.to_wkt(),
+            Self::PgGeometric(value) => value.to_postgres_text(),
             Self::Composite(value) => value.to_postgres_text(),
         }
     }
@@ -3731,6 +3777,9 @@ struct PartitionOfSchema {
     bound: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     execution_version: Option<u32>,
+    /// The child and parent constraint-owned indexes are attached.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    primary_index_attached: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3760,7 +3809,7 @@ struct ColumnSchema {
     vector_dim: Option<usize>,
     #[serde(default)]
     default_sequence: Option<String>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_column_default_value")]
     default_value: Option<SqlValue>,
     #[serde(default)]
     default_expr: Option<String>,
@@ -3772,6 +3821,23 @@ struct ColumnSchema {
     /// or read (named and NOT VALID not-null constraints, ...).
     #[serde(default, skip_serializing_if = "ColumnAttributes::is_default")]
     attributes: ColumnAttributes,
+}
+
+// Catalog defaults retain the historical scalar-string layout. Geometry
+// text here is replay input, so it is independent of output precision.
+fn serialize_column_default_value<S>(
+    value: &Option<SqlValue>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match value {
+        Some(SqlValue::PgGeometric(geometry)) => {
+            serializer.serialize_some(&geometry.to_postgres_roundtrip_text())
+        }
+        _ => value.serialize(serializer),
+    }
 }
 
 /// Catalog-level attributes of a column (see [`ColumnSchema::attributes`]).
@@ -3791,6 +3857,9 @@ struct ColumnAttributes {
     /// is the type's default. Catalog-only: values are always stored whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     storage: Option<char>,
+    /// Per-relation optimizer statistics target exposed by `pg_attribute`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    statistics_target: Option<i16>,
     /// Whether this definition is also local when it has inheritance
     /// parents. Legacy records did not retain explicit redeclarations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4298,6 +4367,11 @@ struct IndexSchema {
     access_method: String,
     #[serde(default)]
     metadata_only: bool,
+    /// A PostgreSQL ON ONLY parent has a catalog row and no physical index.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    partition_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    included_columns: Vec<String>,
     /// `CREATE INDEX ... WHERE predicate` text of a partial index (PostgreSQL rendering for the catalog).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     predicate: Option<String>,
@@ -4540,6 +4614,11 @@ struct RoleSchema {
     /// Session defaults set by `ALTER ROLE ... SET` (`pg_db_role_setting`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     settings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    database_settings: BTreeMap<String, BTreeMap<String, String>>,
+    /// Cluster defaults set by ALTER ROLE ALL, stored with the bootstrap identity.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    global_settings: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -4619,6 +4698,10 @@ pub enum DatabaseDdl {
         setting: String,
         value: Option<String>,
     },
+    SetSettingFromCurrent {
+        name: String,
+        setting: String,
+    },
     /// `ALTER DATABASE name RESET ALL`.
     ResetAllSettings {
         name: String,
@@ -4648,6 +4731,8 @@ struct ExtensionSchema {
     name: String,
     schema: String,
     version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    citext_type: Option<UserTypeSchema>,
 }
 
 const FIRST_USER_TYPE_OID: i64 = 800_000;
@@ -4690,10 +4775,35 @@ impl UserTypeColumnSchema {
 
     fn formatted_name(&self) -> String {
         let suffix = if self.array { "[]" } else { "" };
-        if self.schema_name == "public" {
-            format!("{}{suffix}", self.name)
+        // Preserve components of separator-bearing domain identities as
+        // they pass through expression type metadata.
+        fn render_domain_part(name: &str) -> Cow<'_, str> {
+            if name.contains(['.', '"', '[', ']']) {
+                Cow::Owned(pg_quote_ident(name))
+            } else {
+                Cow::Borrowed(name)
+            }
+        }
+        let (schema, name) = if matches!(self.kind, UserTypeKind::Domain { .. }) {
+            (
+                render_domain_part(&self.schema_name),
+                render_domain_part(&self.name),
+            )
+        } else if self.schema_name != "public" && crate::citext::is_member(&self.kind) {
+            (
+                Cow::Owned(pg_quote_ident(&self.schema_name)),
+                Cow::Borrowed(self.name.as_str()),
+            )
         } else {
-            format!("{}.{}{suffix}", self.schema_name, self.name)
+            (
+                Cow::Borrowed(self.schema_name.as_str()),
+                Cow::Borrowed(self.name.as_str()),
+            )
+        };
+        if self.schema_name == "public" {
+            format!("{name}{suffix}")
+        } else {
+            format!("{schema}.{name}{suffix}")
         }
     }
 
@@ -6523,6 +6633,11 @@ mod cell_rows_tests;
 /// column or function name, else ?column?). `None` when the SQL does not
 /// parse as one query or its select list has a wildcard.
 pub fn query_output_column_names(sql: &str) -> Option<Vec<String>> {
+    query_output_column_names_for_profile(sql, oracle::POSTGRES_PROFILE)
+}
+
+/// Output names from already lowered SQL in the selected wire profile.
+pub fn query_output_column_names_for_profile(sql: &str, profile: &str) -> Option<Vec<String>> {
     use sqlparser::ast::{SelectItem, SetExpr, Statement};
     let statements =
         sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, sql)
@@ -6545,7 +6660,13 @@ pub fn query_output_column_names(sql: &str) -> Option<Vec<String>> {
         .projection
         .iter()
         .map(|item| match item {
-            SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
+            SelectItem::ExprWithAlias { alias, .. } => {
+                Some(if oracle::is_oracle_profile(profile) {
+                    alias.value.clone()
+                } else {
+                    ident_value(alias)
+                })
+            }
             SelectItem::UnnamedExpr(expr) => Some(select_expr_column_name(expr)),
             _ => None,
         })

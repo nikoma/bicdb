@@ -84,7 +84,7 @@ pub fn is_postgres_text_search_ddl(sql: &str) -> bool {
 
 fn parse_inference_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
     if let Some((stripped, _)) = postgres_transaction_deferrability(sql)? {
-        return parse_statements(&stripped);
+        return parse_profiled_statements(db, &stripped);
     }
     if is_constraint_timing_command(sql)?
         || is_postgres_rule_command(sql)?
@@ -92,8 +92,11 @@ fn parse_inference_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
     {
         return Ok(Vec::new());
     }
+    if crate::session::role_default_privileges::is_role_default_privileges(db, sql)? {
+        return Ok(Vec::new());
+    }
     if crate::recursive_search_cycle::lower(sql).is_some() {
-        let statements = parse_statements(sql)?;
+        let statements = parse_profiled_statements(db, sql)?;
         oracle::lock_waits::validate(db, &statements)?;
         return Ok(statements);
     }
@@ -104,7 +107,15 @@ fn parse_inference_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
         raw_do_block_language(sql)?;
         return Ok(Vec::new());
     }
-    if let Some(statements) = parse_postgres_conflict_inference(sql)? {
+    if crate::json_table::mentions_json_table(sql)
+        && crate::conflict_inference::requires_lowering(sql)
+    {
+        let statements = parse_profiled_statements(db, sql)?;
+        oracle::lock_waits::validate(db, &statements)?;
+        return Ok(statements);
+    }
+    if let Some(mut statements) = parse_postgres_conflict_inference(sql)? {
+        fold_profiled_select_aliases(db, &mut statements)?;
         oracle::lock_waits::validate(db, &statements)?;
         return Ok(statements);
     }
@@ -115,12 +126,22 @@ fn parse_inference_statements(db: &BicDb, sql: &str) -> Result<Vec<Statement>> {
     reject_oversized_sql(sql_for_parse)?;
     let bounded_sql = crate::boolean_parse::prepare(sql_for_parse)?;
     let sql_for_parse = bounded_sql.as_ref();
-    let statements = match Parser::parse_sql(&PostgreSqlDialect {}, sql_for_parse) {
+    let mut statements = match Parser::parse_sql(&PostgreSqlDialect {}, sql_for_parse) {
         Ok(statements) => statements,
         Err(error) => oracle::lock_waits::parse_lowered(sql_for_parse)?
             .ok_or_else(|| SqlError::InvalidSql(error.to_string()))?,
     };
     reject_deep_expressions(&statements)?;
+    if sql_for_parse.contains("bicdb_xmlattributes") || sql_for_parse.contains("bicdb_xmlforest") {
+        crate::xml::validate_xml_constructor_names(&statements)?;
+    }
+    if sql_for_parse.contains(crate::xml::XMLTABLE_DUPLICATE_NAMESPACE) {
+        crate::xml::validate_xmltable_namespaces(&statements)?;
+    }
+    if crate::json_table::mentions_json_table(sql) {
+        crate::json_table::validate_authored_columns(db, &statements)?;
+    }
+    fold_profiled_select_aliases(db, &mut statements)?;
     oracle::lock_waits::validate(db, &statements)?;
     Ok(statements)
 }
@@ -139,6 +160,16 @@ pub fn parse_postgres_conflict_inference(sql: &str) -> Result<Option<Vec<Stateme
 /// context. Entries remain `None` only when PostgreSQL's unknown-input rules
 /// have no stronger context; the wire layer then applies the protocol default.
 pub fn infer_parameter_types(db: &BicDb, sql: &str) -> Result<Vec<Option<String>>> {
+    infer_parameter_types_with_oids(db, sql, &[])
+}
+
+/// Infer unresolved parameters while retaining declared wire types for
+/// functions whose argument signatures are checked during Parse.
+pub fn infer_parameter_types_with_oids(
+    db: &BicDb,
+    sql: &str,
+    supplied_oids: &[i32],
+) -> Result<Vec<Option<String>>> {
     let _schemas = SqlSchemaCacheScope::new();
     if oracle::collections::declaration(db, sql)?.is_some() {
         return Ok(Vec::new());
@@ -146,8 +177,14 @@ pub fn infer_parameter_types(db: &BicDb, sql: &str) -> Result<Vec<Option<String>
     let statements = parse_inference_statements(db, sql)?;
     let engine = SqlEngine::new(db);
     let mut resolver = ParameterTypeResolver::new(&engine);
+    resolver
+        .supplied_parameter_oids
+        .extend_from_slice(supplied_oids);
     for statement in &statements {
         resolver.statement(statement);
+    }
+    if let Some(error) = resolver.signature_error {
+        return Err(error);
     }
     // The resolver only types the shapes it understands; the parameter count
     // must still cover every placeholder or Bind would reject the statement.
@@ -213,7 +250,9 @@ pub fn infer_query_result_columns(
             return Ok(None);
         };
         let engine = SqlEngine::new(db);
-        Ok(engine.query_output_columns(&query))
+        let bound = crate::operator_type_calls::bind_describe_query(&engine, &query, None)?;
+        let query = bound.as_deref().unwrap_or(&query);
+        Ok(engine.query_output_columns(query))
     })
 }
 
@@ -227,7 +266,7 @@ pub fn infer_query_result_columns_without_from(
     db: &BicDb,
     sql: &str,
 ) -> Result<Option<Vec<(String, Option<String>)>>> {
-    infer_describe_columns(db, sql, false)
+    infer_describe_columns(db, sql, false, None)
 }
 
 /// Describe fully typed projections without running their FROM or
@@ -237,7 +276,17 @@ pub fn infer_query_result_columns_for_describe(
     db: &BicDb,
     sql: &str,
 ) -> Result<Option<Vec<(String, Option<String>)>>> {
-    infer_describe_columns(db, sql, true)
+    infer_describe_columns(db, sql, true, None)
+}
+
+/// Describe using the connection's schema path for extension-owned scalar types.
+pub fn infer_query_result_columns_for_describe_with_session(
+    db: &BicDb,
+    sql: &str,
+    gucs: &HashMap<String, String>,
+    temp_schema: Option<&str>,
+) -> Result<Option<Vec<(String, Option<String>)>>> {
+    infer_describe_columns(db, sql, true, Some((gucs, temp_schema)))
 }
 
 /// Resolve direct-column origins without executing the query. Names and types
@@ -271,6 +320,7 @@ fn infer_describe_columns(
     db: &BicDb,
     sql: &str,
     explicit_from: bool,
+    session: Option<(&HashMap<String, String>, Option<&str>)>,
 ) -> Result<Option<Vec<(String, Option<String>)>>> {
     validate_catalog_reads(db, || {
         let _schemas = SqlSchemaCacheScope::new();
@@ -292,16 +342,21 @@ fn infer_describe_columns(
             return Ok(None);
         }
         let engine = SqlEngine::new(db);
-        let columns = if explicit_from
+        let bound = crate::operator_type_calls::bind_describe_query(&engine, &query, session)?;
+        let query = bound.as_deref().unwrap_or(&query);
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            unreachable!("operator type-call binding preserves SELECT");
+        };
+        let mut columns = if explicit_from
             && select.projection.iter().any(|item| {
                 matches!(
                     item,
                     SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
                 )
             }) {
-            engine.query_describe_output_columns(&query)
+            engine.query_describe_output_columns(query)
         } else {
-            engine.query_output_columns(&query)
+            engine.query_output_columns(query)
         };
         if new_projection
             && columns
@@ -309,6 +364,9 @@ fn infer_describe_columns(
                 .is_some_and(|columns| columns.iter().any(|(_, kind)| kind.is_none()))
         {
             return Ok(None);
+        }
+        if let Some(columns) = columns.as_mut() {
+            crate::citext::describe_projection_types(db, query, session, columns)?;
         }
         Ok(columns)
     })
@@ -335,14 +393,15 @@ pub(crate) fn validate_comparison_signatures(
         ComparisonStatement::Update(update) => resolver.update(update),
         ComparisonStatement::Delete(delete) => resolver.delete(delete),
     }
-    resolver.comparison_error.map_or(Ok(()), Err)
+    resolver.signature_error.map_or(Ok(()), Err)
 }
 
 struct ParameterTypeResolver<'engine, 'db> {
     engine: &'engine SqlEngine<'db>,
     types: Vec<Option<String>>,
+    supplied_parameter_oids: Vec<i32>,
     ctes: BTreeMap<String, Vec<(String, Option<String>)>>,
-    comparison_error: Option<SqlError>,
+    signature_error: Option<SqlError>,
     check_comparisons: bool,
     inline_routine_scope: Option<RelationColumns>,
     query_depth: usize,
@@ -353,8 +412,9 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
         Self {
             engine,
             types: Vec::new(),
+            supplied_parameter_oids: Vec::new(),
             ctes: BTreeMap::new(),
-            comparison_error: None,
+            signature_error: None,
             check_comparisons: false,
             inline_routine_scope: None,
             query_depth: 0,
@@ -369,7 +429,7 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
         env: &[RelationColumns],
     ) {
         if !self.check_comparisons
-            || self.comparison_error.is_some()
+            || self.signature_error.is_some()
             || !matches!(
                 op,
                 BinaryOperator::Eq
@@ -379,14 +439,36 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
                     | BinaryOperator::Gt
                     | BinaryOperator::GtEq
             )
-            || crate::planner::is_unknown_literal(left)
-            || crate::planner::is_unknown_literal(right)
         {
+            return;
+        }
+        let left_money_literal = money_comparison_literal(left);
+        let right_money_literal = money_comparison_literal(right);
+        if let (Some(literal), None) | (None, Some(literal)) =
+            (left_money_literal, right_money_literal)
+        {
+            // Type input errors occur even when the query has no rows.
+            let peer = if left_money_literal.is_some() {
+                right
+            } else {
+                left
+            };
+            if !oracle::simple_case::enabled()
+                && !matches!(literal.value, Value::Null)
+                && self.expr_type(peer, env).as_deref() == Some("money")
+            {
+                self.signature_error = literal_to_value(literal)
+                    .and_then(|value| money_cents(&value))
+                    .err();
+                return;
+            }
+        }
+        if crate::planner::is_unknown_literal(left) || crate::planner::is_unknown_literal(right) {
             return;
         }
         let left = self.expr_type(left, env);
         let right = self.expr_type(right, env);
-        self.comparison_error = if self.inline_routine_scope.is_some() {
+        self.signature_error = if self.inline_routine_scope.is_some() {
             inline_routine::validate_catalog_comparison(self.engine, left, op, right).err()
         } else {
             reject_comparison_for_db(self.engine.db_ref(), left.as_deref(), op, right.as_deref())
@@ -637,7 +719,26 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
         let Some((schema_columns, _)) = self.engine.relation_table_columns(&table, &[]) else {
             return;
         };
-        let target_types = if insert.columns.is_empty() {
+        let indirection = if crate::session::insert_targets::has_insert_indirection(insert) {
+            let table = resolve_session_relation_name_if_exists(self.engine.db_ref(), &table);
+            load_schema_shared(self.engine.db_ref(), &table)
+                .ok()
+                .flatten()
+                .and_then(|schema| {
+                    crate::session::insert_targets::InsertTargets::bind(&table, &schema, insert)
+                        .ok()
+                        .flatten()
+                })
+        } else {
+            None
+        };
+        let target_types = if let Some(indirection) = indirection {
+            indirection
+                .targets
+                .into_iter()
+                .map(|target| Some(target.value_type.pg_type))
+                .collect()
+        } else if insert.columns.is_empty() {
             schema_columns
                 .iter()
                 .map(|(_, pg_type)| pg_type.clone())
@@ -1272,10 +1373,10 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
                     .as_deref()
                     .and_then(|pg_type| pg_type.strip_suffix("[]"));
                 if self.check_comparisons
-                    && self.comparison_error.is_none()
+                    && self.signature_error.is_none()
                     && !crate::planner::is_unknown_literal(left)
                 {
-                    self.comparison_error = reject_comparison_for_db(
+                    self.signature_error = reject_comparison_for_db(
                         self.engine.db_ref(),
                         left_type.as_deref(),
                         compare_op,
@@ -1307,7 +1408,7 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
             }
             Expr::InSubquery { expr, subquery, .. } => {
                 if self.check_comparisons
-                    && self.comparison_error.is_none()
+                    && self.signature_error.is_none()
                     && !crate::planner::is_unknown_literal(expr)
                 {
                     let left = self.expr_type(expr, env);
@@ -1316,7 +1417,7 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
                         .query_output_columns(subquery)
                         .and_then(|columns| columns.into_iter().next())
                         .and_then(|(_, kind)| kind);
-                    self.comparison_error = reject_comparison_for_db(
+                    self.signature_error = reject_comparison_for_db(
                         self.engine.db_ref(),
                         left.as_deref(),
                         &BinaryOperator::Eq,
@@ -1346,7 +1447,48 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
             .ok()
             .or_else(|| expected.map(str::to_string));
         let bare_name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+        if bare_name == "ntile" {
+            match oracle::is_oracle_database(self.engine.db_ref()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if self.signature_error.is_none() {
+                        self.signature_error = (|| {
+                            let mut types = arg_types;
+                            for (arg, kind) in args.iter().zip(&mut types) {
+                                if let Some(declared) = self.declared_parameter_type(arg)? {
+                                    *kind = Some(declared);
+                                }
+                            }
+                            validate_postgres_ntile(
+                                self.engine.db_ref(),
+                                &name,
+                                function,
+                                &args,
+                                &types,
+                            )
+                        })()
+                        .err();
+                    }
+                    for arg in &args {
+                        self.expr(arg, env, Some("int4"));
+                    }
+                    return;
+                }
+                Err(error) => {
+                    if self.signature_error.is_none() {
+                        self.signature_error = Some(error);
+                    }
+                    return;
+                }
+            }
+        }
         if self.polymorphic_array_function(bare_name, &args, env, expected) {
+            return;
+        }
+        if bare_name == "pg_terminate_backend" {
+            for (index, arg) in args.iter().enumerate() {
+                self.expr(arg, env, Some(if index == 0 { "int4" } else { "int8" }));
+            }
             return;
         }
         if bare_name == "split_part" {
@@ -1427,6 +1569,26 @@ impl<'engine, 'db> ParameterTypeResolver<'engine, 'db> {
         for arg in args {
             self.expr(&arg, env, argument_type);
         }
+    }
+
+    fn declared_parameter_type(&self, expr: &Expr) -> Result<Option<String>> {
+        let Some(oid) = placeholder_index(unwrap_nested_expr(expr))
+            .and_then(|index| index.checked_sub(1))
+            .and_then(|index| self.supplied_parameter_oids.get(index))
+            .copied()
+            .filter(|&oid| oid != 0)
+        else {
+            return Ok(None);
+        };
+        if let Some(spec) = pg_type_spec_by_oid(oid) {
+            return Ok(Some(spec.name.to_string()));
+        }
+        Ok(
+            load_user_type_by_oid(self.engine.db_ref(), i64::from(oid))?.map(|kind| {
+                kind.column_type(kind.array_oid == i64::from(oid))
+                    .formatted_name()
+            }),
+        )
     }
 
     fn polymorphic_array_function(
@@ -3056,6 +3218,7 @@ pub(crate) enum ArrayProjectionSetReturningFunction {
     /// element, `n` counting from 1. PgJDBC's key and index metadata expand
     /// `pg_index.indkey` with it.
     ExpandArray,
+    JsonbEach(JsonSetReturningFunction),
 }
 
 #[derive(Clone, Debug)]
@@ -3068,9 +3231,42 @@ pub(crate) struct ArrayProjectionSetReturningCall {
 }
 
 impl ArrayProjectionSetReturningCall {
+    pub(crate) fn require_argument_type(
+        &self,
+        infer: impl FnOnce(&Expr) -> Option<String>,
+    ) -> Result<()> {
+        if let ArrayProjectionSetReturningFunction::JsonbEach(function) = self.function {
+            if let Some(input) = infer(&self.arguments[0]) {
+                if !matches!(input.as_str(), "jsonb" | "unknown") {
+                    return Err(SqlError::undefined_function(format!(
+                        "function {}({}) does not exist",
+                        function.name(),
+                        common_type_display(&input),
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The values this call produces for one input row, after the record field
     /// selection `(srf(...)).field` when there is one.
-    pub(crate) fn values(&self, arguments: Vec<SqlValue>) -> Result<Vec<SqlValue>> {
+    pub(crate) fn values(&self, mut arguments: Vec<SqlValue>) -> Result<Vec<SqlValue>> {
+        if matches!(
+            self.function,
+            ArrayProjectionSetReturningFunction::JsonbEach(_)
+        ) {
+            let mut arg = &self.arguments[0];
+            while let Expr::Nested(inner) = arg {
+                arg = inner;
+            }
+            if matches!(arg, Expr::Value(value) if matches!(
+                value.value,
+                Value::SingleQuotedString(_) | Value::EscapedStringLiteral(_) | Value::DollarQuotedString(_)
+            )) {
+                arguments[0] = cast_value_to_pg_type(arguments[0].clone(), "jsonb")?;
+            }
+        }
         let values = array_projection_set_values(self.function, arguments)?;
         let Some(field) = self.field.as_deref() else {
             return Ok(values);
@@ -3099,6 +3295,9 @@ impl ArrayProjectionSetReturningCall {
     /// The result column type when the call's output type is fixed.
     pub(crate) fn output_pg_type(&self) -> Option<String> {
         match (self.function, self.field.as_deref()) {
+            (ArrayProjectionSetReturningFunction::JsonbEach(function), field) => {
+                jsonb_each_projection_type(function, field).map(str::to_owned)
+            }
             (ArrayProjectionSetReturningFunction::ExpandArray, None) => Some("record".to_string()),
             (ArrayProjectionSetReturningFunction::ExpandArray, Some(field))
                 if field.eq_ignore_ascii_case("n") =>
@@ -3155,11 +3354,45 @@ fn projection_set_returning_target(expr: &Expr) -> (&Expr, Option<String>) {
                 inner = nested.as_ref();
             }
             if matches!(inner, Expr::Function(_)) {
-                return (inner, Some(field.value.clone()));
+                return (inner, Some(ident_value(field)));
             }
         }
     }
     (expr, None)
+}
+
+fn jsonb_each_projection_type(
+    function: JsonSetReturningFunction,
+    field: Option<&str>,
+) -> Option<&'static str> {
+    match field {
+        None => Some("record"),
+        Some("key") => Some("text"),
+        Some("value") if function == JsonSetReturningFunction::JsonbEach => Some("jsonb"),
+        Some("value") => Some("text"),
+        Some(_) => None,
+    }
+}
+
+pub(crate) fn jsonb_each_target_pg_type(expr: &Expr) -> Option<String> {
+    let (root, field) = projection_set_returning_target(expr);
+    let Expr::Function(function) = root else {
+        return None;
+    };
+    let name = &function.name.0.last()?.as_ident()?.value;
+    if !name.eq_ignore_ascii_case("jsonb_each") && !name.eq_ignore_ascii_case("jsonb_each_text") {
+        return None;
+    }
+    let kind = JsonSetReturningFunction::from_name(
+        &object_name(&function.name).ok()?.to_ascii_lowercase(),
+    )?;
+    if matches!(
+        kind,
+        JsonSetReturningFunction::JsonbEach | JsonSetReturningFunction::JsonbEachText
+    ) {
+        return jsonb_each_projection_type(kind, field.as_deref()).map(str::to_owned);
+    }
+    None
 }
 
 /// A scalar-typed name for a value, used for the element field of a record
@@ -3189,6 +3422,12 @@ pub(crate) fn array_projection_set_returning_calls(
         let name = object_name(&function.name)?.to_ascii_lowercase();
         let name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
         let kind = match name {
+            "jsonb_each" => {
+                ArrayProjectionSetReturningFunction::JsonbEach(JsonSetReturningFunction::JsonbEach)
+            }
+            "jsonb_each_text" => ArrayProjectionSetReturningFunction::JsonbEach(
+                JsonSetReturningFunction::JsonbEachText,
+            ),
             "unnest" => ArrayProjectionSetReturningFunction::Unnest,
             "_pg_expandarray" | "information_schema._pg_expandarray" => {
                 ArrayProjectionSetReturningFunction::ExpandArray
@@ -3201,22 +3440,44 @@ pub(crate) fn array_projection_set_returning_calls(
             "generate_series" => ArrayProjectionSetReturningFunction::GenerateSeries(None),
             _ => continue,
         };
-        let arguments = function_args(function);
+        let arguments = if matches!(kind, ArrayProjectionSetReturningFunction::JsonbEach(_)) {
+            positional_json_set_function_args(&function.args)?
+        } else {
+            function_args(function)
+        };
         let kind = match kind {
             ArrayProjectionSetReturningFunction::GenerateSeries(_) => {
-                if !(2..=3).contains(&arguments.len()) {
+                if !(2..=4).contains(&arguments.len()) {
                     return Err(SqlError::InvalidSql(format!(
-                        "generate_series expects 2 or 3 arguments, got {}",
+                        "generate_series expects between 2 and 4 arguments, got {}",
                         arguments.len()
                     )));
                 }
                 ArrayProjectionSetReturningFunction::GenerateSeries(generate_series_declared_kind(
                     &arguments,
-                ))
+                )?)
             }
             other => other,
         };
         match kind {
+            ArrayProjectionSetReturningFunction::JsonbEach(function) => {
+                if arguments.len() != 1 {
+                    return Err(SqlError::undefined_function(format!(
+                        "function {} with {} arguments does not exist",
+                        function.name(),
+                        arguments.len()
+                    )));
+                }
+                if let Some(field) = field.as_deref() {
+                    if jsonb_each_projection_type(function, Some(field)).is_none() {
+                        return Err(SqlError::data_exception_public(
+                            "42703",
+                            format!("could not identify column \"{field}\" in record data type"),
+                            None,
+                        ));
+                    }
+                }
+            }
             ArrayProjectionSetReturningFunction::Unnest if arguments.len() != 1 => {
                 return Err(SqlError::InvalidSql(format!(
                     "UNNEST expects one array argument in a SELECT list, got {}",
@@ -3259,15 +3520,16 @@ pub(crate) fn array_projection_set_returning_calls(
 }
 
 /// The `generate_series` form its argument types settle, if they do.
-fn generate_series_declared_kind(arguments: &[Expr]) -> Option<GenerateSeriesKind> {
+fn generate_series_declared_kind(arguments: &[Expr]) -> Result<Option<GenerateSeriesKind>> {
     let types = arguments
         .iter()
         .map(|argument| projected_expr_pg_type(argument, None))
         .collect::<Vec<_>>();
-    if types.iter().all(Option::is_none) {
-        return None;
+    validate_zoned_generate_series_types(&types)?;
+    if types.len() != 4 && types.iter().all(Option::is_none) {
+        return Ok(None);
     }
-    Some(GenerateSeriesKind::resolve(&types, &SqlValue::Null))
+    Ok(Some(GenerateSeriesKind::resolve(&types, &SqlValue::Null)))
 }
 
 fn generate_series_column_names(
@@ -3356,9 +3618,7 @@ fn generate_series_integer_values(arguments: &[SqlValue]) -> Result<Vec<SqlValue
     let stop = integer(&arguments[1])?;
     let step = arguments.get(2).map(integer).transpose()?.unwrap_or(1);
     if step == 0 {
-        return Err(SqlError::InvalidSql(
-            "generate_series step size cannot equal zero".to_string(),
-        ));
+        return Err(generate_series_integer_zero_step_error());
     }
     let row_count = generate_series_row_count(start, stop, step)?;
     let mut values = Vec::new();
@@ -3380,6 +3640,38 @@ pub(crate) fn array_projection_set_values(
     arguments: Vec<SqlValue>,
 ) -> Result<Vec<SqlValue>> {
     match function {
+        ArrayProjectionSetReturningFunction::JsonbEach(function) => {
+            let value = arguments
+                .into_iter()
+                .next()
+                .expect("checked jsonb_each argument");
+            if matches!(&value, SqlValue::Json(document) if !document.is_object()) {
+                return Err(SqlError::data_exception_public(
+                    "22023",
+                    format!("cannot call {} on a non-object", function.name()),
+                    None,
+                ));
+            }
+            let value_type = jsonb_each_projection_type(function, Some("value")).unwrap();
+            Ok(json_set_function_rows(function, value)?
+                .into_iter()
+                .map(|row| {
+                    SqlValue::Composite(SqlComposite {
+                        type_oid: None,
+                        type_name: "record".to_owned(),
+                        fields: [("key", "text"), ("value", value_type)]
+                            .into_iter()
+                            .zip(row)
+                            .map(|((name, pg_type), value)| SqlCompositeField {
+                                name: name.to_owned(),
+                                pg_type: pg_type.to_owned(),
+                                value,
+                            })
+                            .collect(),
+                    })
+                })
+                .collect())
+        }
         ArrayProjectionSetReturningFunction::Unnest => {
             unnest_values_from_sql(arguments.into_iter().next().unwrap_or(SqlValue::Null))
         }
@@ -4131,6 +4423,11 @@ pub(crate) fn row_columns_expr_pg_type<'a>(
     if let Expr::Function(function) = expr {
         let name = object_name(&function.name).ok()?.to_ascii_lowercase();
         let bare_name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+        if bare_name == "date_bin" {
+            return crate::pg_scalar_extra::infer_date_bin_type(function, |arg| {
+                row_columns_expr_pg_type(db, arg, columns.iter().copied())
+            });
+        }
         if matches!(bare_name, "sum" | "avg") {
             if let [arg] = function_args(function).as_slice() {
                 let input_type = row_columns_expr_pg_type(db, arg, columns.iter().copied());
@@ -4396,6 +4693,7 @@ pub(crate) type SharedBoundContextCache = Rc<RefCell<BTreeMap<Vec<String>, Bound
 pub struct SqlEngine<'db> {
     pub(crate) db: &'db BicDb,
     pub(crate) tx: Option<&'db Transaction>,
+    pub(crate) in_subtransaction: bool,
     /// Preserve physical heap identities only while materializing locking reads.
     pub(crate) heap_lock_identity: bool,
     pub(crate) settings: SqlSettings,
@@ -4682,6 +4980,7 @@ impl<'db> SqlEngine<'db> {
             fts_limits: bicdb_core::FtsQueryLimits::UNLIMITED,
             routine_host: None,
             sequence_values: None,
+            in_subtransaction: false,
         }
     }
 
@@ -4721,6 +5020,7 @@ impl<'db> SqlEngine<'db> {
             fts_limits: bicdb_core::FtsQueryLimits::UNLIMITED,
             routine_host: None,
             sequence_values: None,
+            in_subtransaction: false,
         }
     }
 
@@ -4781,6 +5081,7 @@ impl<'db> SqlEngine<'db> {
             fts_limits,
             routine_host: None,
             sequence_values: None,
+            in_subtransaction: false,
         }
     }
 
@@ -4822,6 +5123,7 @@ impl<'db> SqlEngine<'db> {
             fts_limits: bicdb_core::FtsQueryLimits::UNLIMITED,
             routine_host: None,
             sequence_values: None,
+            in_subtransaction: false,
         }
     }
 
@@ -5068,6 +5370,7 @@ impl<'db> SqlEngine<'db> {
             .with_routine_host(self.routine_host)
             .with_oracle_output(self.oracle_output.clone());
         engine.heap_lock_identity = self.heap_lock_identity;
+        engine.in_subtransaction = self.in_subtransaction;
         engine.app_exact_decimal_units = self.app_exact_decimal_units;
         engine.sequence_values.clone_from(&self.sequence_values);
         if engine.outer_row.is_none() {
@@ -5105,6 +5408,16 @@ impl<'db> SqlEngine<'db> {
             None
         };
         let _catalog_scope = crate::search_path::CatalogScope::enter(&self.session_gucs);
+        let bound = if crate::search_path::mentions_activity(sql) {
+            crate::search_path::bind_statement_sql(
+                self.db_ref(),
+                sql,
+                crate::search_path::active_path().as_deref(),
+            )?
+        } else {
+            None
+        };
+        let sql = bound.as_deref().unwrap_or(sql);
         let mut profile = SqlProfileScope::new(sql);
         let _schema_cache = SqlSchemaCacheScope::new();
         let result = self.execute_inner(sql);
@@ -5122,7 +5435,7 @@ impl<'db> SqlEngine<'db> {
             return Ok(result);
         }
 
-        let statements = parse_statements(sql)?;
+        let statements = parse_profiled_statements(self.db_ref(), sql)?;
         oracle::lock_waits::validate(self.db_ref(), &statements)?;
         let [statement] = statements.as_slice() else {
             return Err(SqlError::Unsupported(
@@ -5375,58 +5688,17 @@ impl<'db> SqlEngine<'db> {
                     vec![vec![SqlValue::String(crate::max_stack_depth::display(kb))]],
                 )))
             }
-            "show statement_timeout" => {
-                let value = self
-                    .session_gucs
-                    .get("statement_timeout")
-                    .cloned()
-                    .unwrap_or_else(|| "0".to_string());
+            command
+                if command
+                    .strip_prefix("show ")
+                    .is_some_and(crate::timeout_guc::is_timeout) =>
+            {
+                let name = &command["show ".len()..];
+                let value = crate::timeout_guc::display_setting(
+                    self.session_gucs.get(name).map(String::as_str),
+                );
                 Ok(Some(SqlResult::new(
-                    vec!["statement_timeout".to_string()],
-                    vec![vec![SqlValue::String(value)]],
-                )))
-            }
-            "show lock_timeout" => {
-                let value = self
-                    .session_gucs
-                    .get("lock_timeout")
-                    .cloned()
-                    .unwrap_or_else(|| "0".to_string());
-                Ok(Some(SqlResult::new(
-                    vec!["lock_timeout".to_string()],
-                    vec![vec![SqlValue::String(value)]],
-                )))
-            }
-            "show idle_in_transaction_session_timeout" => {
-                let value = self
-                    .session_gucs
-                    .get("idle_in_transaction_session_timeout")
-                    .cloned()
-                    .unwrap_or_else(|| "0".to_string());
-                Ok(Some(SqlResult::new(
-                    vec!["idle_in_transaction_session_timeout".to_string()],
-                    vec![vec![SqlValue::String(value)]],
-                )))
-            }
-            "show idle_session_timeout" => {
-                let value = self
-                    .session_gucs
-                    .get("idle_session_timeout")
-                    .cloned()
-                    .unwrap_or_else(|| "0".to_string());
-                Ok(Some(SqlResult::new(
-                    vec!["idle_session_timeout".to_string()],
-                    vec![vec![SqlValue::String(value)]],
-                )))
-            }
-            "show transaction_timeout" => {
-                let value = self
-                    .session_gucs
-                    .get("transaction_timeout")
-                    .cloned()
-                    .unwrap_or_else(|| "0".to_string());
-                Ok(Some(SqlResult::new(
-                    vec!["transaction_timeout".to_string()],
+                    vec![name.to_owned()],
                     vec![vec![SqlValue::String(value)]],
                 )))
             }
@@ -5463,7 +5735,7 @@ impl<'db> SqlEngine<'db> {
                     .session_gucs
                     .get("search_path")
                     .cloned()
-                    .unwrap_or_else(|| "\"$user\", public".to_string());
+                    .unwrap_or_else(|| crate::search_path::DEFAULT_SEARCH_PATH.to_string());
                 Ok(Some(SqlResult::new(
                     vec!["search_path".to_string()],
                     vec![vec![SqlValue::String(value)]],
@@ -5609,6 +5881,13 @@ impl<'db> SqlEngine<'db> {
         crate::session::recycle_bin::ensure_replica_catalog_ready(self.db_ref())?;
         let _column_allowances = crate::column_privileges::AllowanceScope::enter();
         self.require_from_relations_readable(query)?;
+        let citext_bound = crate::citext::bind_heap_query(self.db_ref(), query)?;
+        let _citext_temporary_types = citext_bound
+            .as_ref()
+            .map(|_| crate::eval::suspend_expr_type_scope());
+        let query = citext_bound.as_deref().unwrap_or(query);
+        let operator_casts = crate::operator_type_calls::bind_query(self, query)?;
+        let query = operator_casts.as_deref().unwrap_or(query);
         validate_comparison_signatures(self, ComparisonStatement::Query(query))?;
         let bound_units = self.bind_exact_units_scales(query)?;
         let query = bound_units.as_ref().unwrap_or(query);
@@ -6114,7 +6393,7 @@ pub(crate) fn aggregate_filter_from_expr(expr: &Expr) -> Option<&Expr> {
     }
 }
 
-pub(crate) fn scalar_subquery_value(result: SqlResult) -> Result<SqlValue> {
+pub(crate) fn scalar_subquery_value(db: &BicDb, result: SqlResult) -> Result<SqlValue> {
     if result.columns.len() != 1 {
         return Err(SqlError::InvalidSql(
             "scalar subquery must return one column".to_string(),
@@ -6123,8 +6402,13 @@ pub(crate) fn scalar_subquery_value(result: SqlResult) -> Result<SqlValue> {
     match result.rows.as_slice() {
         [] => Ok(SqlValue::Null),
         [row] => Ok(row.first().cloned().unwrap_or(SqlValue::Null)),
-        _ => Err(SqlError::InvalidSql(
+        _ if oracle::is_oracle_database(db)? => Err(SqlError::InvalidSql(
             "scalar subquery returned more than one row".to_string(),
+        )),
+        _ => Err(SqlError::data_exception(
+            "21000",
+            "more than one row returned by a subquery used as an expression",
+            None,
         )),
     }
 }
@@ -6329,6 +6613,7 @@ impl<'db> SqlEngine<'db> {
             fts_limits: self.fts_limits,
             routine_host: self.routine_host,
             sequence_values: self.sequence_values.clone(),
+            in_subtransaction: self.in_subtransaction,
         }
     }
 }

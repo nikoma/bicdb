@@ -87,6 +87,197 @@ fn statistics_aggregates_match_postgresql_values_and_types() {
 }
 
 #[test]
+fn statistical_windows_match_postgresql_moving_frames() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    let variance = [
+        (
+            "var_pop",
+            [
+                "21704.000000000000",
+                "13868.750000000000",
+                "11266.666666666667",
+                "4225.0000000000000000",
+                "0",
+            ],
+        ),
+        (
+            "var_samp",
+            [
+                "27130.000000000000",
+                "18491.666666666667",
+                "16900.000000000000",
+                "8450.0000000000000000",
+                "",
+            ],
+        ),
+        (
+            "variance",
+            [
+                "27130.000000000000",
+                "18491.666666666667",
+                "16900.000000000000",
+                "8450.0000000000000000",
+                "",
+            ],
+        ),
+    ];
+    let stddev = [
+        (
+            "stddev_pop",
+            [
+                "147.322774885623",
+                "147.322774885623",
+                "117.765657133139",
+                "106.144555520604",
+                "65.0000000000000000",
+                "0",
+            ],
+        ),
+        (
+            "stddev_samp",
+            [
+                "164.711869639076",
+                "164.711869639076",
+                "135.984067694222",
+                "130.000000000000",
+                "91.9238815542511782",
+                "",
+            ],
+        ),
+        (
+            "stddev",
+            [
+                "164.711869639076",
+                "164.711869639076",
+                "135.984067694222",
+                "130.000000000000",
+                "91.9238815542511782",
+                "",
+            ],
+        ),
+    ];
+    let frame = "ORDER BY i ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING";
+    for input_type in ["bigint", "int", "smallint", "numeric"] {
+        for (function, expected) in variance {
+            let result = cells(
+                &mut session,
+                &format!(
+                    "SELECT {function}(n::{input_type}) OVER ({frame})
+                     FROM (VALUES(1,600),(2,470),(3,170),(4,430),(5,300)) r(i,n)"
+                ),
+            );
+            assert_eq!(
+                result,
+                expected.map(|value| vec![value]),
+                "{function}({input_type})"
+            );
+        }
+        for (function, expected) in stddev {
+            let result = cells(
+                &mut session,
+                &format!(
+                    "SELECT {function}(n::{input_type}) OVER ({frame})
+                     FROM (VALUES(1,NULL),(2,600),(3,470),(4,170),(5,430),(6,300)) r(i,n)"
+                ),
+            );
+            assert_eq!(
+                result,
+                expected.map(|value| vec![value]),
+                "{function}({input_type})"
+            );
+        }
+    }
+}
+
+#[test]
+fn statistical_windows_preserve_empty_frame_and_filter_types() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = BicDb::open(root.path()).unwrap();
+    SqlSession::new(&mut db)
+        .execute(
+            "CREATE TABLE window_stats(i integer, n numeric, f double precision);
+             INSERT INTO window_stats VALUES (1, NULL, NULL), (2, 3, 3), (3, 5, 5);
+             CREATE SEQUENCE window_filter_calls",
+        )
+        .unwrap();
+    let query = "SELECT pg_catalog.var_pop(n) OVER w AS population,
+                        pg_catalog.stddev_samp(f) OVER w AS sample
+                 FROM window_stats
+                 WINDOW w AS (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)";
+    let described = bicdb_sql::infer_query_result_columns_for_describe(&db, query)
+        .unwrap()
+        .unwrap();
+    let expected_types = [Some("numeric"), Some("float8")];
+    assert_eq!(
+        described
+            .iter()
+            .map(|(_, kind)| kind.as_deref())
+            .collect::<Vec<_>>(),
+        expected_types,
+    );
+    let mut session = SqlSession::new(&mut db);
+    let result = session.execute(query).unwrap();
+    assert_eq!(
+        result
+            .column_types
+            .iter()
+            .map(Option::as_deref)
+            .collect::<Vec<_>>(),
+        expected_types,
+    );
+    assert_eq!(
+        result.rows,
+        [
+            [SqlValue::Null, SqlValue::Null],
+            [SqlValue::Null, SqlValue::Null],
+            [text("0"), SqlValue::Null],
+        ],
+    );
+    let result = session
+        .execute(
+            "SELECT i, var_pop(sum(f)) OVER ()
+             FROM window_stats WHERE i > 1 GROUP BY i ORDER BY i",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            [int(2), SqlValue::Float(1.0)],
+            [int(3), SqlValue::Float(1.0)],
+        ],
+    );
+    assert_eq!(result.column_types[1].as_deref(), Some("float8"));
+    let result = session
+        .execute(
+            "SELECT pg_catalog.var_pop(3::float4)
+                      FILTER (WHERE nextval('window_filter_calls') = 1) OVER (),
+                    var_samp(NULL::numeric) OVER ()",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [[SqlValue::Float(0.0), SqlValue::Null]]);
+    assert_eq!(
+        result
+            .column_types
+            .iter()
+            .map(Option::as_deref)
+            .collect::<Vec<_>>(),
+        [Some("float8"), Some("numeric")],
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT currval('window_filter_calls')"),
+        [[int(1)]],
+    );
+    for query in [
+        "SELECT var_pop(DISTINCT i) OVER () FROM window_stats",
+        "SELECT stddev(i ORDER BY n) OVER () FROM window_stats",
+    ] {
+        assert_eq!(session.execute(query).unwrap_err().sqlstate(), "0A000");
+    }
+}
+
+#[test]
 fn regression_and_bit_aggregates() {
     let root = tempfile::tempdir().unwrap();
     let mut db = BicDb::open(root.path()).unwrap();

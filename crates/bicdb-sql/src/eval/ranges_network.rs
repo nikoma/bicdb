@@ -4108,7 +4108,7 @@ pub(crate) fn eval_typed_timestamptz_arithmetic(
         (right, left, false)
     };
     let timestamp_text = timestamp.to_cell();
-    let mut timestamp = parse_timestamptz(&timestamp_text)
+    let timestamp = parse_timestamptz(&timestamp_text)
         .map_err(|error| postgres_timestamptz_input_error(&timestamp_text, error))?;
     let interval_text = interval.to_cell();
     let mut interval = PgInterval::from_postgres_text(&interval_text).map_err(|_| {
@@ -4140,39 +4140,51 @@ pub(crate) fn eval_typed_timestamptz_arithmetic(
             })?,
         };
     }
+    let result = shift_timestamptz_finite_interval(timestamp, interval, &current_timezone_name())?;
+    Ok(Some(SqlValue::String(render_timestamptz(result))))
+}
+
+/// Applies the month and day fields in the local calendar, resolving the
+/// UTC offset after each. The final microsecond field is elapsed time.
+pub(crate) fn shift_timestamptz_finite_interval(
+    mut timestamp: PgTimestamp,
+    interval: PgInterval,
+    timezone: &str,
+) -> Result<PgTimestamp> {
     let Some(mut utc_micros) = timestamp.finite_micros() else {
-        return Ok(Some(SqlValue::String(render_timestamptz(timestamp))));
+        return Ok(timestamp);
     };
-    let timezone = current_timezone_name();
-    if interval.months != 0 || interval.days != 0 {
-        let offset = timezone_offset_at_timestamp(&timezone, timestamp).ok_or_else(|| {
+    let overflow = || SqlError::data_exception("22008", "timestamptz out of range", None);
+    for (months, days) in [(interval.months, 0), (0, interval.days)] {
+        if months == 0 && days == 0 {
+            continue;
+        }
+        let offset = timezone_offset_at_timestamp(timezone, timestamp).ok_or_else(|| {
             SqlError::invalid_parameter_value(format!("time zone \"{timezone}\" not recognized"))
         })?;
         let local = PgTimestamp::Finite(
             utc_micros
                 .checked_add(i64::from(offset) * 1_000_000)
-                .ok_or_else(|| {
-                    SqlError::data_exception("22008", "timestamptz out of range", None)
-                })?,
+                .ok_or_else(overflow)?,
         );
         let local = local
             .checked_add_interval(PgInterval {
-                months: interval.months,
-                days: interval.days,
+                months,
+                days,
                 micros: 0,
             })
-            .map_err(|_| SqlError::data_exception("22008", "timestamptz out of range", None))?;
-        timestamp = parse_timestamptz_in_zone(&local.to_iso_text(false), &timezone)
-            .map_err(|error| postgres_timestamptz_input_error(&timestamp_text, error))?;
-        utc_micros = timestamp
+            .map_err(|_| overflow())?;
+        let offset = local_timestamp_offset_seconds(local, timezone).ok_or_else(overflow)?;
+        utc_micros = local
             .finite_micros()
-            .ok_or_else(|| SqlError::data_exception("22008", "timestamptz out of range", None))?;
+            .and_then(|micros| micros.checked_sub(i64::from(offset) * 1_000_000))
+            .ok_or_else(overflow)?;
+        timestamp = PgTimestamp::Finite(utc_micros);
     }
-    let result = utc_micros
+    utc_micros
         .checked_add(interval.micros)
         .map(PgTimestamp::Finite)
-        .ok_or_else(|| SqlError::data_exception("22008", "timestamptz out of range", None))?;
-    Ok(Some(SqlValue::String(render_timestamptz(result))))
+        .ok_or_else(overflow)
 }
 
 pub(crate) fn is_date_integer_type(pg_type: &str) -> bool {
@@ -4216,7 +4228,11 @@ pub(crate) fn compare_expr_values_resolved(
     schema: Option<&TableSchema>,
     types: [Option<String>; 2],
 ) -> Result<Option<bool>> {
-    let [left_expr_type, right_expr_type] = types;
+    let [left_expr_type, right_expr_type] = money_comparison_operand_types(
+        left_expr,
+        right_expr,
+        types.each_ref().map(Option::as_deref),
+    );
     reject_undefined_comparison(left_expr_type.as_deref(), op, right_expr_type.as_deref())?;
     if matches!(
         op,
@@ -4286,10 +4302,10 @@ pub(crate) fn compare_expr_values_resolved(
         return Ok(truth);
     }
     let left_type = left_expr_type
-        .clone()
+        .map(str::to_owned)
         .or_else(|| projected_arithmetic_operand_pg_type(left_expr, schema));
     let right_type = right_expr_type
-        .clone()
+        .map(str::to_owned)
         .or_else(|| projected_arithmetic_operand_pg_type(right_expr, schema));
     if left_type.as_deref() == Some("oid") || right_type.as_deref() == Some("oid") {
         let left = oid_comparison_value(left, left_type.as_deref(), right_type.as_deref())?;
@@ -4459,4 +4475,40 @@ pub(crate) fn compare_expr_values_resolved(
         }));
     }
     compare_values(left, op, right)
+}
+
+/// Only a SQL constant can take the known MONEY operand's type. An
+/// explicitly typed text value or a column with unresolved metadata cannot.
+pub(crate) fn money_comparison_literal(expr: &Expr) -> Option<&ValueWithSpan> {
+    let Expr::Value(literal) = unwrap_nested_expr(expr) else {
+        return None;
+    };
+    matches!(
+        literal.value,
+        Value::Null
+            | Value::SingleQuotedString(_)
+            | Value::EscapedStringLiteral(_)
+            | Value::UnicodeStringLiteral(_)
+            | Value::DollarQuotedString(_)
+    )
+    .then_some(literal)
+}
+
+pub(crate) fn money_comparison_operand_types<'a>(
+    left: &Expr,
+    right: &Expr,
+    [mut left_type, mut right_type]: [Option<&'a str>; 2],
+) -> [Option<&'a str>; 2] {
+    if left_type == Some("money")
+        && money_comparison_literal(right).is_some()
+        && !oracle::simple_case::enabled()
+    {
+        right_type = Some("money");
+    } else if right_type == Some("money")
+        && money_comparison_literal(left).is_some()
+        && !oracle::simple_case::enabled()
+    {
+        left_type = Some("money");
+    }
+    [left_type, right_type]
 }

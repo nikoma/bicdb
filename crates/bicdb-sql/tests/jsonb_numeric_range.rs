@@ -18,6 +18,97 @@ fn assert_numeric_overflow(session: &mut SqlSession<'_>, json: &str) {
 }
 
 #[test]
+fn json_introspection_binds_unknown_string_literals() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+    let result = session
+        .execute(
+            r#"SELECT jsonb_typeof('{}'), pg_catalog.jsonb_typeof(('[]')),
+                      jsonb_typeof('1'), jsonb_typeof('null'), jsonb_typeof(NULL),
+                      jsonb_typeof('true'), jsonb_typeof('"s"'),
+                      jsonb_array_length('[1,2,3,{"f1":1,"f2":[5,6]},4]'),
+                      jsonb_array_length('[]'), jsonb_array_length(NULL),
+                      json_array_length('[]'), json_typeof('1e131072'),
+                      jsonb_typeof('{"x":"\\u0000"}'::jsonb),
+                      json_typeof('{"x":"\u0000"}'::json)"#,
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            SqlValue::String("object".into()),
+            SqlValue::String("array".into()),
+            SqlValue::String("number".into()),
+            SqlValue::String("null".into()),
+            SqlValue::Null,
+            SqlValue::String("boolean".into()),
+            SqlValue::String("string".into()),
+            SqlValue::Int(5),
+            SqlValue::Int(0),
+            SqlValue::Null,
+            SqlValue::Int(0),
+            SqlValue::String("number".into()),
+            SqlValue::String("object".into()),
+            SqlValue::String("object".into()),
+        ]]
+    );
+
+    let with_from = session
+        .execute("SELECT val, jsonb_typeof('[1]'), jsonb_array_length('[1,2]') FROM (VALUES (1),(2)) AS s(val) ORDER BY val")
+        .unwrap();
+    assert_eq!(
+        with_from.rows,
+        [1, 2].map(|value| vec![
+            SqlValue::Int(value),
+            SqlValue::String("array".into()),
+            SqlValue::Int(2),
+        ])
+    );
+
+    for (sql, state, message) in [
+        (
+            r#"SELECT jsonb_array_length('{"f1":1,"f2":[5,6]}')"#,
+            "22023",
+            "cannot get array length of a non-array",
+        ),
+        (
+            "SELECT jsonb_array_length('4')",
+            "22023",
+            "cannot get array length of a scalar",
+        ),
+        (
+            "SELECT json_array_length('4')",
+            "22023",
+            "cannot get array length of a scalar",
+        ),
+        (
+            "SELECT jsonb_array_length('x')",
+            "22P02",
+            "invalid input syntax for type json",
+        ),
+        (
+            r#"SELECT jsonb_typeof('{"x":"\u0000"}')"#,
+            "22P05",
+            "unsupported Unicode escape sequence",
+        ),
+        (
+            r#"SELECT (json '{"\u0000":"value"}')::jsonb"#,
+            "22P05",
+            "unsupported Unicode escape sequence",
+        ),
+        (
+            "SELECT jsonb_typeof('1e131072')",
+            "22003",
+            "value overflows numeric format",
+        ),
+    ] {
+        let error = session.execute(sql).unwrap_err();
+        assert_eq!(error.sqlstate(), state, "{sql}");
+        assert!(error.to_string().contains(message), "{sql}: {error}");
+    }
+}
+
+#[test]
 fn jsonb_numeric_exponent_boundaries_match_postgres_18() {
     let (_dir, mut db) = session_db();
     let mut session = SqlSession::new(&mut db);

@@ -128,7 +128,7 @@ jobs:
       # --all-targets is the point: `cargo build` alone would not have caught
       # bicdb-sql's unit tests failing to compile against a changed signature.
       - name: cargo check --workspace --all-targets
-        run: python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/alltargets.jsonl" -- cargo check --workspace --all-targets --locked
+        run: python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/alltargets.jsonl" -- cargo check --workspace --all-targets --locked --keep-going
       # Workspace feature unification enables TLS in Core. Check this actual
       # consumer separately so TLS-only APIs cannot leak into its Core build.
       - name: Workflow consumer compiles without Core defaults
@@ -394,7 +394,7 @@ jobs:
         shell: bash
         run: |
           options=()
-          if [[ "$WORKSPACE_TEST_SHARD" == cli || "$WORKSPACE_TEST_SHARD" == app-runtime ]]; then
+          if [[ "$WORKSPACE_TEST_SHARD" == cli || "$WORKSPACE_TEST_SHARD" == app-runtime || "$WORKSPACE_TEST_SHARD" == bench ]]; then
             options+=(--keep-going)
           fi
           python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/workspace.jsonl" -- python3 scripts/platform/run_workspace_tests_bounded.py \

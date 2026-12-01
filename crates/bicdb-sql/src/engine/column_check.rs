@@ -486,6 +486,13 @@ impl SqlEngine<'_> {
                 if let Some(selection) = &update.selection {
                     self.check_expr_columns(selection, &scope, &[], false)?;
                 }
+                if crate::update_row_images::update_row_images(update, || {
+                    Ok(!oracle::is_oracle_database(self.db_ref())?)
+                })?
+                .is_some()
+                {
+                    return Ok(());
+                }
                 self.check_dml_returning(update.returning.as_deref(), &scope)
             }
             Statement::Delete(delete) => {
@@ -788,6 +795,7 @@ impl SqlEngine<'_> {
         }
         if let Some(selection) = &select.selection {
             self.check_expr_columns(selection, &scope, outer, false)?;
+            self.check_join_where_ambiguity(&select.from, selection)?;
         }
         if let GroupByExpr::Expressions(exprs, _) = &select.group_by {
             for expr in exprs {
@@ -845,6 +853,60 @@ impl SqlEngine<'_> {
                 for order in exprs {
                     self.check_expr_columns(&order.expr, &scope, outer, true)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_join_where_ambiguity(&self, from: &[TableWithJoins], selection: &Expr) -> Result<()> {
+        if from.is_empty()
+            || (from.len() == 1 && from[0].joins.is_empty())
+            || from.iter().any(|table| {
+                !matches!(&table.relation, TableFactor::Table { args: None, .. })
+                    || table.joins.iter().any(|join| {
+                        !matches!(&join.relation, TableFactor::Table { args: None, .. })
+                            || !(matches!(
+                                &join.join_operator,
+                                JoinOperator::CrossJoin(JoinConstraint::None)
+                            ) || matches!(
+                                join_constraint(&join.join_operator),
+                                Some(JoinConstraint::On(_))
+                            ))
+                    })
+            })
+        {
+            return Ok(());
+        }
+
+        // The typed FROM environment carries each source once. USING and
+        // NATURAL joins require a different check because they merge names.
+        let Some(relations) = self.from_relation_columns(from) else {
+            return Ok(());
+        };
+        if oracle::is_oracle_database(self.db_ref())? {
+            return Ok(());
+        }
+        let mut collector = ReferenceCollector::default();
+        let _ = selection.visit(&mut collector);
+        for reference in collector.references {
+            let [ident] = reference.as_slice() else {
+                continue;
+            };
+            let name = ident_value(ident);
+            if self.session_identity_value(&name).is_some()
+                || routine_var_from_name(&self.routine_vars, &name).is_some()
+            {
+                continue;
+            }
+            let mut owners = relations
+                .iter()
+                .filter(|relation| relation.columns.iter().any(|(column, _)| column == &name));
+            if owners.nth(1).is_some() {
+                return Err(SqlError::data_exception_public(
+                    "42702",
+                    format!("column reference \"{name}\" is ambiguous"),
+                    None,
+                ));
             }
         }
         Ok(())
@@ -947,6 +1009,20 @@ impl SqlEngine<'_> {
                     == target.relation
             {
                 target.visible_as_source = true;
+            }
+        }
+        if let TableFactor::Table {
+            name, args: None, ..
+        } = factor
+        {
+            let relation = relation_name(name)?;
+            if self.cte(&relation).is_none() {
+                crate::foreign_data::reject_foreign_scan(
+                    self.db_ref(),
+                    self.tx,
+                    &relation,
+                    &current_user_from_gucs(&self.session_gucs),
+                )?;
             }
         }
         let alias = table_factor_alias(factor);

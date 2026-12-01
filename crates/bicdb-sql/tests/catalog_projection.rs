@@ -99,3 +99,68 @@ fn narrow_catalog_join_does_not_retain_unreferenced_metadata() {
         .iter()
         .all(|r| matches!(&r[0], SqlValue::String(s) if s.contains("probe_23"))));
 }
+
+#[test]
+fn psql_18_index_description_fits_join_budget_and_keeps_null_constraints() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db =
+        BicDb::open_with_config(root.path(), DbConfig::default().with_fsync(false)).unwrap();
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute("CREATE TABLE catalog_describe_target(id int PRIMARY KEY, value int)")
+        .unwrap();
+    session
+        .execute("CREATE INDEX catalog_describe_target_value_idx ON catalog_describe_target(value)")
+        .unwrap();
+    for table in 0..64 {
+        session
+            .execute(&format!(
+                "CREATE TABLE catalog_describe_noise_{table}(id int PRIMARY KEY)"
+            ))
+            .unwrap();
+    }
+    let target = session
+        .execute("SELECT 'catalog_describe_target'::regclass::oid")
+        .unwrap();
+    let [SqlValue::Int(oid)] = target.rows[0].as_slice() else {
+        panic!("expected catalog target OID, got {:?}", target.rows);
+    };
+    // Stock psql 18.4 \d index footer, interpolating just the target's OID.
+    let sql = format!(
+        "SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true),
+  pg_catalog.pg_get_constraintdef(con.oid, true), contype, condeferrable, condeferred, i.indisreplident, c2.reltablespace, con.conperiod
+FROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i
+  LEFT JOIN pg_catalog.pg_constraint con ON (conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x'))
+WHERE c.oid = '{oid}' AND c.oid = i.indrelid AND i.indexrelid = c2.oid
+ORDER BY i.indisprimary DESC, c2.relname;"
+    );
+    let limit = 2 * 1024 * 1024;
+    let budget = QueryMemoryScope::new(limit);
+    let result = session.execute(&sql).unwrap();
+    assert!(budget.peak_bytes() <= limit);
+    let [primary, ordinary] = result.rows.as_slice() else {
+        panic!("expected PK and ordinary index, got {:?}", result.rows);
+    };
+    assert_eq!(
+        primary[0],
+        SqlValue::String("catalog_describe_target_pkey".into())
+    );
+    assert_eq!(primary[1], SqlValue::Bool(true));
+    assert_eq!(primary[6], SqlValue::String("PRIMARY KEY (id)".into()));
+    assert_eq!(primary[7], SqlValue::String("p".into()));
+    assert_eq!(
+        ordinary[0],
+        SqlValue::String("catalog_describe_target_value_idx".into())
+    );
+    assert_eq!(ordinary[1], SqlValue::Bool(false));
+    assert_eq!(
+        &ordinary[6..10],
+        &[
+            SqlValue::Null,
+            SqlValue::Null,
+            SqlValue::Null,
+            SqlValue::Null
+        ]
+    );
+    assert_eq!(ordinary[12], SqlValue::Null);
+}

@@ -210,6 +210,14 @@ pub use db::FullTextBuildStep;
 pub use db::FullTextStoredTextPage;
 pub use db::ReadCommittedRowReservation;
 pub use db::RecordReadSnapshot;
+#[doc(hidden)]
+pub use db::{
+    PagedConcurrentIndexBaseline, PagedConcurrentIndexBaselineBatch, PagedConcurrentIndexBuildWait,
+    PagedConcurrentIndexCatalogState, PagedConcurrentIndexDrop, PagedConcurrentIndexPublication,
+    PagedConcurrentIndexReservation, PagedConcurrentIndexValidation,
+    PagedConcurrentIndexValidationBatch, PagedConcurrentSqlIndex, PagedConcurrentSqlIndexIdentity,
+};
+
 pub use db::ReplicationWriterAuthority;
 pub use db::UniqueIndexRangeCursor;
 pub use db::{
@@ -253,13 +261,14 @@ pub use db::{
     SecureBicDb, SecureOperation, SecurityContext, SignedClusterSchemaBundle, SnappedRoadNode,
     SpatialPackReport, SpatialQueryResult, TableStatistics, TenantIsolationReport, Transaction,
     TransactionId, TransactionIsolation, TransactionOutcome, TransactionOutcomeObserver,
-    TransactionRollbackMark, TransactionWriteReceipt, TransactionWriteRollback, TxLogHandle,
-    TxState, TypedColumnStatistics, TypedValueFrequency, ValueFrequency, VersionedRecord,
-    VisibleRow, CLUSTER_SCHEMA_ACTIVATION_FORMAT_VERSION, CLUSTER_SCHEMA_BUNDLE_FORMAT_VERSION,
-    CLUSTER_SCHEMA_CATALOG_COLLECTIONS, CLUSTER_SCHEMA_FINALIZATION_FORMAT_VERSION,
-    CLUSTER_SCHEMA_STAGE_FORMAT_VERSION, DEFAULT_CLUSTER_SCHEMA_ACTIVATION,
-    DEFAULT_CLUSTER_SCHEMA_FINALIZATION, DEFAULT_CLUSTER_SCHEMA_STAGE, DEFAULT_COLLECTION_CATALOG,
-    DEFAULT_COMPACTION_CHECKPOINT, DEFAULT_FORMAT_METADATA, DEFAULT_GRAPH_DIR, DEFAULT_HA_STATE,
+    TransactionRollbackMark, TransactionSnapshotExport, TransactionWriteReceipt,
+    TransactionWriteRollback, TxLogHandle, TxState, TypedColumnStatistics, TypedValueFrequency,
+    ValueFrequency, VersionedRecord, VisibleRow, CLUSTER_SCHEMA_ACTIVATION_FORMAT_VERSION,
+    CLUSTER_SCHEMA_BUNDLE_FORMAT_VERSION, CLUSTER_SCHEMA_CATALOG_COLLECTIONS,
+    CLUSTER_SCHEMA_FINALIZATION_FORMAT_VERSION, CLUSTER_SCHEMA_STAGE_FORMAT_VERSION,
+    DEFAULT_CLUSTER_SCHEMA_ACTIVATION, DEFAULT_CLUSTER_SCHEMA_FINALIZATION,
+    DEFAULT_CLUSTER_SCHEMA_STAGE, DEFAULT_COLLECTION_CATALOG, DEFAULT_COMPACTION_CHECKPOINT,
+    DEFAULT_FORMAT_METADATA, DEFAULT_GRAPH_DIR, DEFAULT_HA_STATE,
     DEFAULT_INCREMENTAL_COMPACTION_STATE, DEFAULT_INDEX_CATALOG, DEFAULT_INDEX_MAINTENANCE,
     DEFAULT_PAGED_BTREE_BUILD_DIR, DEFAULT_PAGED_BUFFER_POOL_BYTES, DEFAULT_PAGED_DIR,
     DEFAULT_PAGED_PAGE_SIZE, DEFAULT_PAGED_READ_AHEAD_QUEUE_PAGES, DEFAULT_PAGED_WAL_MAX_BYTES,

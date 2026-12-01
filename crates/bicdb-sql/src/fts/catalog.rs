@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 const DEFAULT_PARSER: i64 = 3722;
 const SIMPLE_TEMPLATE: i64 = super::dictionary::SIMPLE_TEMPLATE as i64;
+const SYNONYM_TEMPLATE: i64 = super::dictionary::SYNONYM_TEMPLATE as i64;
+const ISPELL_TEMPLATE: i64 = super::dictionary::ISPELL_TEMPLATE as i64;
 const SNOWBALL_TEMPLATE: i64 = super::dictionary::SNOWBALL_TEMPLATE as i64;
 const PG_CATALOG_NAMESPACE: i64 = 11;
 const BOOTSTRAP_OWNER: i64 = 10;
@@ -96,6 +98,8 @@ pub(crate) fn rows(db: &BicDb, table: &str) -> Result<Vec<BTreeMap<String, SqlVa
         }
         "pg_ts_template" => [
             (SIMPLE_TEMPLATE, "simple", 3725, 3726),
+            (SYNONYM_TEMPLATE, "synonym", 3728, 3729),
+            (ISPELL_TEMPLATE, "ispell", 3731, 3732),
             (SNOWBALL_TEMPLATE, "snowball", 13232, 13233),
         ]
         .into_iter()

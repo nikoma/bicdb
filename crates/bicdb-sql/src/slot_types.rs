@@ -24,6 +24,7 @@ enum RelationTypes {
     Columns {
         columns: Rc<[RelationColumn]>,
         row_schema: Option<Arc<TableSchema>>,
+        materialized_derived: bool,
     },
 }
 
@@ -123,7 +124,15 @@ pub(crate) fn register_columns_with_collations(
     types: &[Option<String>],
     collations: &[Option<String>],
 ) {
-    register_projected_columns(qualifier, columns, types, collations, None);
+    register_projected_columns(qualifier, columns, types, collations, None, false);
+}
+
+pub(crate) fn register_derived_columns(
+    qualifier: &str,
+    columns: &[String],
+    types: &[Option<String>],
+) {
+    register_projected_columns(qualifier, columns, types, &[], None, true);
 }
 
 pub(crate) fn register_view(
@@ -132,7 +141,14 @@ pub(crate) fn register_view(
     cte: &CteResult,
     row_schema: Arc<TableSchema>,
 ) {
-    register_projected_columns(qualifier, columns, &cte.column_types, &[], Some(row_schema));
+    register_projected_columns(
+        qualifier,
+        columns,
+        &cte.column_types,
+        &[],
+        Some(row_schema),
+        false,
+    );
 }
 
 fn register_projected_columns(
@@ -141,6 +157,7 @@ fn register_projected_columns(
     types: &[Option<String>],
     collations: &[Option<String>],
     row_schema: Option<Arc<TableSchema>>,
+    materialized_derived: bool,
 ) {
     let columns = columns
         .iter()
@@ -156,6 +173,7 @@ fn register_projected_columns(
         RelationTypes::Columns {
             columns,
             row_schema,
+            materialized_derived,
         },
     );
 }
@@ -195,6 +213,43 @@ pub(crate) fn current_schema_qualifier_matches(parts: &[String]) -> Option<bool>
             matches = Some(matches.unwrap_or(true) && same);
         }
         matches
+    })
+}
+
+/// The types emitted by the materialized derived query in this exact frame.
+pub(crate) fn derived_record_array_fields(qualifier: &str) -> Option<Vec<String>> {
+    FRAMES.with(|frames| {
+        let frames = frames.borrow();
+        let mut sources = frames
+            .last()?
+            .relations
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(qualifier));
+        let RelationTypes::Columns {
+            columns,
+            materialized_derived: true,
+            ..
+        } = &sources.next()?.1
+        else {
+            return None;
+        };
+        if sources.next().is_some() || columns.len() < 2 {
+            return None;
+        }
+        Some(
+            columns
+                .iter()
+                .filter(|column| {
+                    column.pg_type.as_deref() == Some("record[]")
+                        && columns
+                            .iter()
+                            .filter(|entry| entry.name == column.name)
+                            .count()
+                            == 1
+                })
+                .map(|column| column.name.clone())
+                .collect(),
+        )
     })
 }
 
@@ -256,6 +311,20 @@ fn lookup_attribute(
             }
         }
         None
+    })
+}
+
+/// Find a qualified row slot for a single quoted column containing dots.
+pub(crate) fn quoted_dotted_column_slot<'a>(
+    columns: impl IntoIterator<Item = &'a str>,
+    column: &str,
+) -> Option<usize> {
+    columns.into_iter().position(|key| {
+        key.strip_suffix(column)
+            .and_then(|prefix| prefix.strip_suffix('.'))
+            .and_then(|qualifier| lookup(qualifier, column))
+            .flatten()
+            .is_some()
     })
 }
 

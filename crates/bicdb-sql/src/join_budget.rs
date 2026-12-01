@@ -251,7 +251,7 @@ fn clone_heap_bytes(value: &SqlValue, depth: usize) -> usize {
     match value {
         SqlValue::Null | SqlValue::Bool(_) | SqlValue::Int(_) | SqlValue::Float(_)
         // These payloads are shared by Arc; row cloning only copies the slot.
-        | SqlValue::Json(_) | SqlValue::OracleLob(_) => 0,
+        | SqlValue::Json(_) | SqlValue::OracleLob(_) | SqlValue::PgGeometric(_) => 0,
         SqlValue::String(text) => text.len(),
         SqlValue::JsonText(value) => value.raw().len().saturating_add(json_heap(value.parsed(), depth + 1)),
         SqlValue::Geometry(value) => geometry_heap(value, depth + 1),

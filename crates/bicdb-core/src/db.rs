@@ -76,11 +76,23 @@ pub use flashback::{
 };
 mod commit_resolution;
 mod fts_build;
+mod paged_btree_reindex;
+mod paged_concurrent_index;
+#[doc(hidden)]
+pub use paged_concurrent_index::{
+    Baseline as PagedConcurrentIndexBaseline, BaselineBatch as PagedConcurrentIndexBaselineBatch,
+    PagedConcurrentIndexBuildWait, PagedConcurrentIndexCatalogState, PagedConcurrentIndexDrop,
+    PagedConcurrentIndexPublication, PagedConcurrentIndexValidation,
+    PagedConcurrentIndexValidationBatch, PagedConcurrentSqlIndex, PagedConcurrentSqlIndexIdentity,
+    Reservation as PagedConcurrentIndexReservation,
+};
+
+mod paged_full_text_reindex;
 pub use commit_resolution::{CommitResolution, INCARNATION_JOURNAL};
 mod fts_query;
 mod index_binding;
 mod index_build;
-use index_binding::load_btree_bindings;
+use index_binding::load_index_binding_catalog;
 mod integrity_reservations;
 mod pitr_maintenance;
 mod range_image_final_pointer;
@@ -230,7 +242,7 @@ pub(crate) use range_image_bindings::RangeImageDbBindings;
 pub(crate) use range_image_native::ClosedImageOriginalWriter;
 mod read_committed_reservation;
 mod record_read_snapshot;
-pub use record_read_snapshot::RecordReadSnapshot;
+pub use record_read_snapshot::{RecordReadSnapshot, TransactionSnapshotExport};
 mod prepared_transactions;
 mod row_lock_waiters;
 mod spatial_paged;
@@ -357,7 +369,9 @@ pub // v2: `count_after_key_hex` holds the RAW store key of the last counted
 // entry (format-agnostic, v3-capable) with `count_after_pk` as an empty
 // sentinel; v1 stored the (encoded key, pk) pair, which cannot address a
 // v3 entry. A v1 in-flight build fails validation and restarts cleanly.
-const PAGED_BTREE_BUILD_FORMAT_VERSION: u32 = 2;
+const LEGACY_PAGED_BTREE_BUILD_FORMAT_VERSION: u32 = 2;
+pub const PAGED_BTREE_BUILD_FORMAT_VERSION: u32 = 3;
+const MAX_PAGED_BTREE_BUILD_STATE_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_PAGED_BTREE_BUILD_DIR: &str = "btree-index-builds";
 pub const DEFAULT_HA_STATE: &str = "ha-state.json";
 pub const DEFAULT_FORMAT_METADATA: &str = FORMAT_METADATA_FILE;
@@ -1649,20 +1663,28 @@ fn resolve_paged_entry_pk(
     value: &[u8],
     hints_on: bool,
 ) -> Result<String> {
-    let pk = match entry_ref {
-        crate::paged_collection::IndexEntryRef::Pk(pk) => pk,
-        crate::paged_collection::IndexEntryRef::Intern(id) => paged
-            .pk_for_intern_id(snapshot, collection, id)?
-            .ok_or_else(|| {
-                BicDbError::Index(format!(
-                    "durable index `{index}` entry references intern id {id} with no mapping"
-                ))
-            })?,
-    };
+    let pk = paged_entry_pk(index, entry_ref, |id| {
+        paged.pk_for_intern_id(snapshot, collection, id)
+    })?;
     if hints_on {
         stash_tid_hint(collection, &pk, value);
     }
     Ok(pk)
+}
+
+fn paged_entry_pk(
+    index: &str,
+    entry_ref: crate::paged_collection::IndexEntryRef,
+    intern_lookup: impl FnOnce(u64) -> Result<Option<String>>,
+) -> Result<String> {
+    match entry_ref {
+        crate::paged_collection::IndexEntryRef::Pk(pk) => Ok(pk),
+        crate::paged_collection::IndexEntryRef::Intern(id) => intern_lookup(id)?.ok_or_else(|| {
+            BicDbError::Index(format!(
+                "durable index `{index}` entry references intern id {id} with no mapping"
+            ))
+        }),
+    }
 }
 
 fn stashed_tid_hint(
@@ -4118,6 +4140,13 @@ pub struct BicDb {
     /// one covers the database root, so every storage mode is excluded rather
     /// than only the paged one.
     _directory_lock: Option<Arc<bicdb_page::DirectoryLock>>,
+    // Loaded on first raw/bulk admission and kept in step with checkpoint
+    // publication. The key is the logical build name, the value its table.
+    paged_btree_writer_fences: Mutex<Option<BTreeMap<String, String>>>,
+    // Unpublished build reservations are intentionally separate from the
+    // executable catalog and from every list of indexes maintained by DML.
+    paged_concurrent_index_reservations: BTreeMap<String, paged_concurrent_index::Reservation>,
+    live_paged_concurrent_sql_builds: Arc<paged_concurrent_index::LiveSqlBuilds>,
     // ONLY this BicDb owns a strong token; metadata leases receive Weak.
     native_metadata_open_lifetime: Arc<()>,
     config: DbConfig,
@@ -4130,6 +4159,8 @@ pub struct BicDb {
     native_catalog_allocation_facts_active: bool,
     native_imported_backing_origins_active: bool,
     sql_partition_execution_v1_active: AtomicBool,
+    sql_citext_heap_v1_active: AtomicBool,
+    sql_citext_btree_v1_active: AtomicBool,
     ha_state: HaState,
     replication_state: ReplicationApplyState,
     consensus_state: ConsensusState,
@@ -4178,6 +4209,8 @@ pub struct BicDb {
     /// Logical GIN name -> immutable physical build generation. Updating this
     /// tiny catalog is the atomic publication point for a completed build.
     fts_generations: Mutex<FtsGenerationCatalog>,
+    /// Serialize changes to each build workspace without blocking index reads.
+    fts_build_locks: [Mutex<()>; 64],
     btree_bindings: Mutex<BTreeMap<String, String>>,
     decimal_predicates_current: bool,
     decimal_predicate_upgrade: Option<decimal_predicate::UpgradePlan>,
@@ -4221,6 +4254,7 @@ pub struct BicDb {
     index_generation: AtomicU64,
     unique_reservation_indexes: RwLock<Option<unique_reservations::UniqueIndexCache>>,
     planner_stats: PlannerStatsCatalog,
+    legacy_planner_stats: BTreeMap<String, Value>,
     model_registry: RwLock<FxHashMap<String, ModelRegistryEntry>>,
     memory_indexes: RwLock<FxHashMap<String, MemoryIndexDefinition>>,
     memory_index_jobs: RwLock<Vec<MemoryIndexJob>>,
@@ -4692,6 +4726,7 @@ struct CollectionState {
     // Runtime identity survives catalog-only moves, but a dropped/recreated
     // backing never inherits a checked row capability from its old name.
     incarnation: Arc<()>,
+    planner_stats_identity: Option<Uuid>,
     /// Per-key-hash stripes (see [`SHARD_COUNT`]). Box<[..]> so the count is fixed
     /// after construction. Each shard has its own lock; commits to disjoint keys
     /// take only their shards' write locks and proceed concurrently.
@@ -4742,6 +4777,7 @@ impl CollectionState {
         Self {
             meta,
             incarnation: Arc::new(()),
+            planner_stats_identity: None,
             shards,
             vector_store: RwLock::new(VectorStore::default()),
             generation: AtomicU64::new(0),
@@ -4766,6 +4802,7 @@ impl CollectionState {
         Self {
             meta,
             incarnation: Arc::new(()),
+            planner_stats_identity: None,
             shards,
             vector_store: RwLock::new(VectorStore::default()),
             generation: AtomicU64::new(0),
@@ -7487,7 +7524,7 @@ impl PagedBTreeBuildLimits {
     pub fn validate(self) -> Result<()> {
         if !(1..=1_000_000).contains(&self.max_batch_rows)
             || !(64 * 1024..=1024 * 1024 * 1024).contains(&self.max_batch_bytes)
-            || !(64 * 1024..=64 * 1024 * 1024).contains(&self.max_state_bytes)
+            || !(64 * 1024..=MAX_PAGED_BTREE_BUILD_STATE_BYTES).contains(&self.max_state_bytes)
         {
             return Err(BicDbError::Index(
                 "paged B-tree build limits are invalid".to_string(),
@@ -7550,11 +7587,13 @@ impl PagedBTreeBuildState {
 
     pub fn validate(&self) -> Result<()> {
         self.limits.validate()?;
-        if self.format_version != PAGED_BTREE_BUILD_FORMAT_VERSION
-            || self.run_id.is_nil()
+        if !matches!(
+            self.format_version,
+            LEGACY_PAGED_BTREE_BUILD_FORMAT_VERSION | PAGED_BTREE_BUILD_FORMAT_VERSION
+        ) || self.run_id.is_nil()
             || self.definition.kind != IndexKind::BTree
             || self.definition.name.is_empty()
-            || self.physical_name.is_empty()
+            || self.physical_name != format!("{}.__btree.{}", self.definition.name, self.run_id)
             || self.created_at_ms > self.updated_at_ms
             || self.checksum_sha256.len() != 64
             || self.calculate_checksum()? != self.checksum_sha256
@@ -7728,13 +7767,13 @@ pub struct IntegrityReport {
 /// A bounded unique-index cursor retaining one durable read snapshot.
 pub struct UniqueIndexRangeCursor {
     store: Arc<crate::paged_collection::PagedRecords>,
-    snapshot: bicdb_page::Snapshot,
+    snapshot: Option<bicdb_page::PinnedSnapshot>,
     physical_index: String,
     collection: String,
+    physical_collection: String,
     prefix: Vec<IndexValue>,
     lower: (IndexValue, bool),
     upper: Option<(IndexValue, bool)>,
-    exhausted: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -9948,13 +9987,10 @@ pub struct Transaction {
     // catalog observations and serializable participant into the prepared
     // registry: drop must release none of them.
     prepared_detached: bool,
-    // Paged mode: the page-store snapshot captured when this transaction began,
-    // used to read rows a lazy collection has never touched this session (they
-    // have no shard entry to consult). Capturing at begin rather than at each
-    // read is what keeps those reads stable across the transaction's life —
-    // and correct after a deleted row's chain is GC'd out of the shards, since
-    // GC only runs once every snapshot entitled to the old value is gone.
-    paged_snapshot: Option<bicdb_page::Snapshot>,
+    // The physical view and vacuum pin have the same lifetime. A detached
+    // record snapshot or a snapshot importer can share this exact view.
+    paged_snapshot: Option<Arc<bicdb_page::PinnedSnapshot>>,
+    snapshot_export_lifetime: OnceLock<Arc<record_read_snapshot::TransactionSnapshotExports>>,
     _not_send: PhantomData<*mut BicDb>,
 }
 
@@ -9989,9 +10025,23 @@ impl DbSnapshot {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct CollectionCatalog {
     collections: Vec<CollectionMeta>,
+    // Local, derived-statistics attachment for the exact backing. This never
+    // participates in portable collection metadata or recovery authorization.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    planner_stats_identities: BTreeMap<String, Uuid>,
+}
+
+#[derive(Default, Deserialize)]
+struct StoredPlannerStats {
+    #[serde(default)]
+    tables_by_identity: BTreeMap<Uuid, TableStatistics>,
+    // Keep pre-identity samples as opaque evidence. They cannot be safely
+    // associated with the current incarnation of a name.
+    #[serde(default, alias = "tables")]
+    legacy_tables: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -10000,6 +10050,8 @@ struct IndexCatalog {
     indexes: Vec<IndexDefinition>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     btree_bindings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    paged_concurrent_index_reservations: Vec<paged_concurrent_index::Reservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decimal_predicate_semantics_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -10987,6 +11039,7 @@ impl BicDb {
         storage::initialize_backup_write_gate(&path)?;
 
         let encryption = encryption::open_runtime(&path, encryption_config, config.fsync)?;
+        let format_capabilities = format::read_or_legacy_metadata(&path)?.feature_flags;
         let decimal_admission =
             decimal_predicate::check_open_admission(&path, &encryption, &effective_mode, &config)?;
         if effective_mode == StorageMode::ServerPaged
@@ -11024,8 +11077,24 @@ impl BicDb {
             load_fts_generation_catalog(&path.join(DEFAULT_FTS_GENERATION_CATALOG))?;
         // Recovery exports can explicitly omit secondary index definitions.
         // Their atomic binding catalog lives in the same optional file.
+        let reservation_fenced = format_capabilities
+            .contains(format::PAGED_CONCURRENT_INDEX_RESERVATION_V1)
+            || format_capabilities.contains(format::PAGED_ORDINARY_INDEX_CONCURRENT_DROP_V1);
+        let mut index_binding_catalog = if config.load_secondary_indexes || reservation_fenced {
+            load_index_binding_catalog(&path.join(DEFAULT_INDEX_CATALOG), &encryption)?
+        } else {
+            IndexCatalog::default()
+        };
+        let paged_concurrent_index_reservations = paged_concurrent_index::take_reservations(
+            &mut index_binding_catalog,
+            &fts_generations.indexes,
+            &format_capabilities,
+            paged_records.is_some()
+                && config.load_secondary_indexes
+                && format_capabilities.contains(format::LOCAL_NAMESPACE_IDENTITY_FEATURE_FLAG),
+        )?;
         let btree_bindings = if config.load_secondary_indexes {
-            load_btree_bindings(&path.join(DEFAULT_INDEX_CATALOG), &encryption)?
+            index_binding_catalog.btree_bindings
         } else {
             BTreeMap::new()
         };
@@ -11085,8 +11154,10 @@ impl BicDb {
         let replication_state =
             load_replication_state(&path, &config.replication, tx_recovery.last_commit_seq)?;
         open_trace!("tx_recovery");
-        let mut metas = load_catalog(&path.join(DEFAULT_COLLECTION_CATALOG), &encryption)?;
-        let format_capabilities = format::read_or_legacy_metadata(&path)?.feature_flags;
+        let CollectionCatalog {
+            collections: mut metas,
+            planner_stats_identities,
+        } = load_collection_catalog(&path.join(DEFAULT_COLLECTION_CATALOG), &encryption)?;
         let local_namespace_identity_active =
             format_capabilities.contains(format::LOCAL_NAMESPACE_IDENTITY_FEATURE_FLAG);
         let native_collection_birth_active =
@@ -11172,6 +11243,7 @@ impl BicDb {
                 FrameKind::Index,
                 &serde_json::to_vec_pretty(&CollectionCatalog {
                     collections: metas.clone(),
+                    planner_stats_identities: planner_stats_identities.clone(),
                 })?,
                 true,
                 &encryption,
@@ -11198,6 +11270,13 @@ impl BicDb {
         if let Some(paged) = paged_records.as_ref() {
             paged.set_collection_aliases(storage_aliases.clone());
         }
+        let ready_private_indexes = paged_concurrent_index::ready_indexes_for_replay(
+            &paged_concurrent_index_reservations,
+            &metas,
+            paged_records.as_deref(),
+            &config,
+            tx_recovery.last_commit_seq,
+        )?;
         let mut collections = FxHashMap::default();
         let mut segment_replay = SegmentReplayIndex::default();
         // Which collections carry secondary indexes — read early because the
@@ -11720,6 +11799,7 @@ impl BicDb {
             &mut collections,
             paged_records.as_ref(),
             &paged_durable_defs,
+            &ready_private_indexes,
         )?;
         // In paged mode the row-recovery value is now spent, but the same WAL
         // may also contain committed broker-outbox frames. Do not truncate it
@@ -11788,7 +11868,31 @@ impl BicDb {
             FxHashMap::default()
         };
         open_trace!("build_indexes");
-        let planner_stats = load_planner_stats(&path.join(DEFAULT_PLANNER_STATS), &encryption)?;
+        let StoredPlannerStats {
+            mut tables_by_identity,
+            legacy_tables: legacy_planner_stats,
+        } = load_planner_stats(&path.join(DEFAULT_PLANNER_STATS), &encryption)?;
+        let mut seen = BTreeSet::new();
+        let mut ambiguous = BTreeSet::new();
+        for &identity in planner_stats_identities.values() {
+            if !seen.insert(identity) {
+                ambiguous.insert(identity);
+            }
+        }
+        let mut planner_stats = PlannerStatsCatalog::default();
+        for (name, state) in &mut collections {
+            let Some(&identity) = planner_stats_identities.get(name) else {
+                continue;
+            };
+            if identity.is_nil() || ambiguous.contains(&identity) {
+                continue;
+            }
+            state.get_mut().planner_stats_identity = Some(identity);
+            if let Some(mut stats) = tables_by_identity.remove(&identity) {
+                stats.collection.clone_from(name);
+                planner_stats.tables.insert(name.clone(), stats);
+            }
+        }
         let hnsw_indexes = RwLock::new(if config.load_secondary_indexes {
             load_hnsw_indexes(&path, &collections, paged_records.as_ref(), &encryption)?
         } else {
@@ -11950,6 +12054,9 @@ impl BicDb {
             path,
             durability: durability.clone(),
             incarnation: incarnation.clone(),
+            paged_btree_writer_fences: Mutex::new(None),
+            paged_concurrent_index_reservations,
+            live_paged_concurrent_sql_builds: Arc::default(),
             _directory_lock: Some(Arc::new(directory_lock)),
             native_metadata_open_lifetime: Arc::new(()),
             config,
@@ -11957,6 +12064,12 @@ impl BicDb {
             native_collection_birth_active,
             native_wal_backing_capture_active,
             sql_partition_execution_v1_active: AtomicBool::new(sql_partition_execution_v1_active),
+            sql_citext_heap_v1_active: AtomicBool::new(
+                format_capabilities.contains(format::SQL_CITEXT_HEAP_V1_FEATURE_FLAG),
+            ),
+            sql_citext_btree_v1_active: AtomicBool::new(
+                format_capabilities.contains(format::SQL_CITEXT_BTREE_V1_FEATURE_FLAG),
+            ),
             native_origin,
             fresh_directory_created,
             native_catalog_allocation_facts_active,
@@ -11977,6 +12090,7 @@ impl BicDb {
             paged_records,
             paged_maintenance_lock: Arc::new(Mutex::new(())),
             fts_generations: Mutex::new(fts_generations),
+            fts_build_locks: std::array::from_fn(|_| Mutex::new(())),
             btree_bindings: Mutex::new(btree_bindings),
             decimal_predicates_current: decimal_admission.current,
             decimal_predicate_upgrade: decimal_admission.plan,
@@ -11991,6 +12105,7 @@ impl BicDb {
             mesh_signer,
             indexes,
             planner_stats,
+            legacy_planner_stats,
             model_registry,
             memory_indexes,
             memory_index_jobs,
@@ -12092,6 +12207,111 @@ impl BicDb {
         result
     }
 
+    /// Older SQL recovery must not ignore the exact backing of a scoped move.
+    pub fn enable_sql_scoped_recycle_move_v1(&self) -> Result<()> {
+        self.ensure_writable("enable scoped SQL recycle moves")?;
+        self.install_replicated_reader_features(&[
+            format::SQL_SCOPED_RECYCLE_MOVE_V1_FEATURE_FLAG.into(),
+        ])?;
+        self.check_recovery_state()
+    }
+
+    pub fn require_sql_scoped_recycle_move_v1(&self) -> Result<()> {
+        if format::required_reader_features(&self.path)?
+            .iter()
+            .any(|feature| feature == format::SQL_SCOPED_RECYCLE_MOVE_V1_FEATURE_FLAG)
+        {
+            return Ok(());
+        }
+        Err(BicDbError::FormatCompatibility(
+            "scoped SQL recycle intent lacks its required reader capability".into(),
+        ))
+    }
+
+    /// Require readers that preserve the partition index and INCLUDE metadata.
+    pub fn enable_sql_partition_index_v1(&mut self) -> Result<()> {
+        self.ensure_writable("enable SQL partition index metadata")?;
+        self.install_replicated_reader_features(&[
+            format::SQL_PARTITION_INDEX_V1_FEATURE_FLAG.into()
+        ])?;
+        self.check_recovery_state()
+    }
+
+    pub fn require_sql_partition_index_v1(&self) -> Result<()> {
+        if format::required_reader_features(&self.path)?
+            .iter()
+            .any(|feature| feature == format::SQL_PARTITION_INDEX_V1_FEATURE_FLAG)
+        {
+            return Ok(());
+        }
+        Err(BicDbError::FormatCompatibility(
+            "SQL partition index metadata is missing its required reader capability".into(),
+        ))
+    }
+
+    /// Require readers that preserve resolved SQL statistics expression dependencies.
+    pub fn enable_sql_statistics_expression_binding_v1(&mut self) -> Result<()> {
+        self.ensure_writable("enable SQL statistics expression bindings")?;
+        self.install_replicated_reader_features(&[
+            format::SQL_STATISTICS_EXPRESSION_BINDING_V1_FEATURE_FLAG.into(),
+        ])?;
+        self.check_recovery_state()
+    }
+
+    pub fn require_sql_statistics_expression_binding_v1(&self) -> Result<()> {
+        if format::required_reader_features(&self.path)?
+            .iter()
+            .any(|feature| feature == format::SQL_STATISTICS_EXPRESSION_BINDING_V1_FEATURE_FLAG)
+        {
+            return Ok(());
+        }
+        Err(BicDbError::FormatCompatibility(
+            "SQL statistics expression binding is missing its required reader capability".into(),
+        ))
+    }
+
+    /// Require readers that interpret persisted SQL synonym dictionaries.
+    pub fn enable_sql_text_search_synonym_v1(&mut self) -> Result<()> {
+        self.ensure_writable("enable SQL synonym dictionaries")?;
+        self.install_replicated_reader_features(&[
+            format::SQL_TEXT_SEARCH_SYNONYM_V1_FEATURE_FLAG.into(),
+        ])?;
+        self.check_recovery_state()
+    }
+
+    pub fn require_sql_text_search_synonym_v1(&self) -> Result<()> {
+        if format::required_reader_features(&self.path)?
+            .iter()
+            .any(|feature| feature == format::SQL_TEXT_SEARCH_SYNONYM_V1_FEATURE_FLAG)
+        {
+            return Ok(());
+        }
+        Err(BicDbError::FormatCompatibility(
+            "SQL synonym dictionary is missing its required reader capability".into(),
+        ))
+    }
+
+    /// Require readers that interpret persisted SQL legacy Ispell dictionaries.
+    pub fn enable_sql_text_search_ispell_v1(&mut self) -> Result<()> {
+        self.ensure_writable("enable SQL Ispell dictionaries")?;
+        self.install_replicated_reader_features(&[
+            format::SQL_TEXT_SEARCH_ISPELL_V1_FEATURE_FLAG.into()
+        ])?;
+        self.check_recovery_state()
+    }
+
+    pub fn require_sql_text_search_ispell_v1(&self) -> Result<()> {
+        if format::required_reader_features(&self.path)?
+            .iter()
+            .any(|feature| feature == format::SQL_TEXT_SEARCH_ISPELL_V1_FEATURE_FLAG)
+        {
+            return Ok(());
+        }
+        Err(BicDbError::FormatCompatibility(
+            "SQL Ispell dictionary is missing its required reader capability".into(),
+        ))
+    }
+
     /// Fence readers that cannot replay generic SQL rename before-images.
     /// The SQL host must call this before its first rename journal write. This
     /// only installs the format capability; it does not perform DDL recovery.
@@ -12103,7 +12323,123 @@ impl BicDb {
         result
     }
 
+    pub fn sql_citext_heap_v1_enabled(&self) -> bool {
+        self.sql_citext_heap_v1_active.load(AtomicOrdering::Acquire)
+    }
+
+    /// Publish the required reader before SQL can publish a citext column.
+    pub fn enable_sql_citext_heap_v1(&mut self) -> Result<()> {
+        self.ensure_writable("enable SQL citext heap storage")?;
+        self.mark_sql_citext_heap_v1()?;
+        self.check_recovery_state()
+    }
+
+    fn mark_sql_citext_heap_v1(&self) -> Result<()> {
+        if format::enable_sql_citext_feature(
+            &self.path,
+            &self.durability,
+            format::SQL_CITEXT_HEAP_V1_FEATURE_FLAG,
+            "sql_citext_heap.format_fence",
+        )? {
+            self.schema_compatibility.invalidate();
+        }
+        self.sql_citext_heap_v1_active
+            .store(true, AtomicOrdering::Release);
+        Ok(())
+    }
+
+    pub fn sql_citext_btree_v1_enabled(&self) -> bool {
+        self.sql_citext_btree_v1_active
+            .load(AtomicOrdering::Acquire)
+    }
+
+    /// Fence readers before SQL publishes its first citext B-tree.
+    pub fn enable_sql_citext_btree_v1(&mut self) -> Result<()> {
+        self.ensure_writable("enable SQL citext B-tree indexes")?;
+        if !self.sql_citext_btree_v1_enabled() {
+            self.mark_sql_citext_btree_v1()?;
+        }
+        self.check_recovery_state()
+    }
+
+    fn mark_sql_citext_btree_v1(&self) -> Result<()> {
+        if format::enable_sql_citext_feature(
+            &self.path,
+            &self.durability,
+            format::SQL_CITEXT_BTREE_V1_FEATURE_FLAG,
+            "sql_citext_btree.format_fence",
+        )? {
+            self.schema_compatibility.invalidate();
+        }
+        self.sql_citext_btree_v1_active
+            .store(true, AtomicOrdering::Release);
+        Ok(())
+    }
+
+    /// Fence readers that do not recognize extension ownership of the
+    /// catalog-only PostgreSQL wrapper.
+    #[doc(hidden)]
+    pub fn enable_sql_postgres_fdw_wrapper_catalog_v1(&self) -> Result<()> {
+        self.ensure_writable("enable PostgreSQL foreign wrapper catalog")?;
+        self.install_replicated_reader_features(&[
+            format::SQL_POSTGRES_FDW_WRAPPER_CATALOG_V1.into()
+        ])?;
+        self.check_recovery_state()
+    }
+
+    #[doc(hidden)]
+    pub fn require_sql_postgres_fdw_wrapper_catalog_v1(&self) -> Result<()> {
+        if format::required_reader_features(&self.path)?
+            .iter()
+            .any(|feature| feature == format::SQL_POSTGRES_FDW_WRAPPER_CATALOG_V1)
+        {
+            return Ok(());
+        }
+        Err(BicDbError::FormatCompatibility(
+            "postgres_fdw wrapper catalog is missing its required reader capability".into(),
+        ))
+    }
+
+    /// Fence readers that do not recognize heapless relation and row-type identities.
+    #[doc(hidden)]
+    pub fn enable_sql_postgres_fdw_table_catalog_v1(&self) -> Result<()> {
+        self.ensure_writable("enable PostgreSQL foreign table catalog")?;
+        self.install_replicated_reader_features(&[
+            format::SQL_POSTGRES_FDW_TABLE_CATALOG_V1.into()
+        ])?;
+        self.check_recovery_state()
+    }
+
+    #[doc(hidden)]
+    pub fn require_sql_postgres_fdw_table_catalog_v1(&self) -> Result<()> {
+        if format::required_reader_features(&self.path)?
+            .iter()
+            .any(|feature| feature == format::SQL_POSTGRES_FDW_TABLE_CATALOG_V1)
+        {
+            return Ok(());
+        }
+        Err(BicDbError::FormatCompatibility(
+            "PostgreSQL foreign table catalog is missing its required reader capability".into(),
+        ))
+    }
+
     pub(crate) fn install_replicated_reader_features(&self, features: &[String]) -> Result<()> {
+        if features
+            .iter()
+            .any(|feature| feature == format::SQL_CITEXT_HEAP_V1_FEATURE_FLAG)
+            && !self.sql_citext_heap_v1_enabled()
+        {
+            format::validate_replicated_reader_features(features)?;
+            self.mark_sql_citext_heap_v1()?;
+        }
+        if features
+            .iter()
+            .any(|feature| feature == format::SQL_CITEXT_BTREE_V1_FEATURE_FLAG)
+            && !self.sql_citext_btree_v1_enabled()
+        {
+            format::validate_replicated_reader_features(features)?;
+            self.mark_sql_citext_btree_v1()?;
+        }
         if format::install_replicated_reader_features(&self.path, features)? {
             // Capabilities affect interpretation even when no SQL structural
             // record changes. Recompute placement/readiness identity.
@@ -14500,11 +14836,14 @@ impl BicDb {
 
     pub(super) fn drop_collection_inner(&mut self, name: &str) -> Result<bool> {
         validate_collection_name(name)?;
+        self.require_no_concurrent_index_baseline(name)?;
         if !self.collections.contains_key(name) {
             return Ok(false);
         }
         let _database_mutation = self.range_mutations.try_enter_database()?;
         self.invalidate_native_range_images_before_mutation(None, "drop collection")?;
+        self.cleanup_collection_paged_btree_reindexes(name)?;
+        self.cleanup_collection_paged_full_text_reindexes(name)?;
         // In server-paged mode the catalog is not the row store. Purge both
         // the record keyspace and its intern dictionary before publishing the
         // DROP; otherwise a same-name CREATE exposes the prior relation's
@@ -14522,6 +14861,7 @@ impl BicDb {
             )?;
         }
         self.collections.remove(name);
+        self.planner_stats.tables.remove(name);
         let before_indexes = self.indexes.len();
         self.indexes
             .retain(|_, index| index.get_mut().definition.collection != name);
@@ -14599,11 +14939,11 @@ impl BicDb {
     /// not this bypass, is what collapses WAL write amplification; do both.
     ///
     /// Falls back to `batch_insert` when the bypass would be unsound:
-    /// non-paged storage, a vector collection, or any index on the collection
-    /// (durable entries and resident structures alike are maintained by the
-    /// paths this skips). Not for updating rows that may be resident: the
-    /// session cache is not invalidated, so a previously read id would serve
-    /// its stale copy. Sync-outbox events and memory jobs are not emitted.
+    /// non-paged storage, a vector collection, or an indexed collection.
+    /// An unfinished B-tree build also needs a logical commit so its next step
+    /// notices the rows and restarts from the changed corpus. The bypass is
+    /// only for new rows because updating a resident row would leave its
+    /// cached copy stale. Sync-outbox events and memory jobs are not emitted.
     pub fn bulk_load_insert<I>(&mut self, collection: &str, records: I) -> Result<()>
     where
         I: IntoIterator<Item = Record>,
@@ -14623,7 +14963,12 @@ impl BicDb {
                     .values()
                     .any(|index| index.read().definition.collection == collection)
         };
-        if !bypass_is_sound {
+        if !bypass_is_sound
+            || self.has_concurrent_index_baseline(Some(collection))
+            || self
+                .has_paged_btree_writer_fence(Some(collection))
+                .unwrap_or(true)
+        {
             return self.batch_insert_with_memory_jobs(collection, records, true);
         }
         records.sort_unstable_by(|a, b| a.id.cmp(&b.id));
@@ -16480,57 +16825,6 @@ impl Transaction {
         self.isolation
     }
 
-    /// Adopt the fixed snapshot `snapshot` that the still-pending
-    /// transaction `exporter` exported (SQL `SET TRANSACTION SNAPSHOT`).
-    ///
-    /// Only a repeatable-read transaction that has not yet read, locked or
-    /// written anything may adopt a snapshot. The exporter's registration
-    /// keeps every version visible at `snapshot` from garbage collection; it
-    /// is confirmed still pending after this transaction registers the same
-    /// snapshot, so the versions stay protected once the exporter ends.
-    pub fn adopt_exported_snapshot(
-        &mut self,
-        snapshot: u64,
-        exporter: TransactionId,
-    ) -> Result<()> {
-        if self.state != TxState::Pending {
-            return Err(BicDbError::TransactionNotPending);
-        }
-        if self.isolation != TransactionIsolation::RepeatableRead
-            || self.postgres_serializable.is_some()
-        {
-            return Err(BicDbError::TransactionConflict(
-                "only a repeatable-read transaction can adopt an exported snapshot".into(),
-            ));
-        }
-        if self.write_len() != 0
-            || self.lock_len() != 0
-            || !self.observed_record_versions.lock().is_empty()
-            || self
-                .collection_incarnations
-                .lock()
-                .values()
-                .any(|binding| binding.snapshot_observed)
-        {
-            return Err(BicDbError::TransactionConflict(
-                "a snapshot can only be adopted before transaction access".into(),
-            ));
-        }
-        self.active_snapshots.incr(snapshot);
-        if self.tx_states.get_copied(&exporter.0) != Some(TxState::Pending) {
-            self.active_snapshots.decr_remove(snapshot);
-            return Err(BicDbError::TransactionConflict(
-                "the exporting transaction is no longer active".into(),
-            ));
-        }
-        self.active_snapshots.decr_remove(self.snapshot_tx.0);
-        self.snapshot_tx = TransactionId(snapshot);
-        self.applied_snapshot = self.applied_snapshot.min(snapshot);
-        self.statement_snapshot_deferred = false;
-        self.statement_snapshot_acquired = true;
-        Ok(())
-    }
-
     /// Whether the host has reached a statement that requires a snapshot.
     pub fn statement_snapshot_acquired(&self) -> bool {
         self.statement_snapshot_acquired
@@ -16618,6 +16912,7 @@ impl Transaction {
                 "isolation cannot change after row locking or mutation".into(),
             ));
         }
+        self.snapshot_export_lifetime.take();
         self.isolation = TransactionIsolation::ReadCommitted;
         self.refresh_read_committed_snapshot_after(floor)?;
         if fixed {
@@ -16655,20 +16950,16 @@ impl Transaction {
         if self.isolation != TransactionIsolation::ReadCommitted {
             return Ok(());
         }
-        let (snapshot, paged_snapshot) = {
-            let db = self.db_ref();
-            (
-                db.last_committed_tx.load(AtomicOrdering::SeqCst),
-                db.paged_records
-                    .as_ref()
-                    .map(|paged| paged.latest_snapshot()),
-            )
-        };
-        let applied_snapshot = snapshot;
-        let snapshot = snapshot.max(floor);
+        let db = self.db_ref();
+        let applied_snapshot = db.last_committed_tx.load(AtomicOrdering::SeqCst);
+        let snapshot = applied_snapshot.max(floor);
         if snapshot <= self.snapshot_tx.0 {
             return Ok(());
         }
+        let paged_snapshot = db
+            .paged_records
+            .as_ref()
+            .map(|paged| paged.pin_transaction_snapshot());
         self.active_snapshots.incr(snapshot);
         self.active_snapshots.decr_remove(self.snapshot_tx.0);
         self.snapshot_tx = TransactionId(snapshot);
@@ -17841,7 +18132,7 @@ impl Transaction {
                 Some(versions) => visible_version(versions, snapshot).is_some(),
                 None if state.paged_lazy => {
                     drop(shard);
-                    match (&self.paged_snapshot, &db.paged_records) {
+                    match (self.paged_read_snapshot(), &db.paged_records) {
                         (Some(snapshot), Some(paged)) => {
                             paged.get(snapshot, collection, id)?.is_some()
                         }
@@ -17865,7 +18156,7 @@ impl Transaction {
                 collection,
                 id,
                 self.snapshot_tx,
-                &self.paged_snapshot,
+                self.paged_read_snapshot(),
             )?;
         if let (Some(stored), Some(record)) = (read_stored, record.as_ref()) {
             // Only a fully resident row is worth remembering: an eviction stub
@@ -17971,7 +18262,7 @@ impl Transaction {
                 // caller materialized the row from this snapshot, existence is
                 // already proven and the per-row point lookup is skipped.
                 drop(shard);
-                match (&self.paged_snapshot, &db.paged_records) {
+                match (self.paged_read_snapshot(), &db.paged_records) {
                     (Some(snapshot), Some(paged))
                         if rows_materialized || paged.get(snapshot, collection, pk)?.is_some() =>
                     {
@@ -18029,7 +18320,8 @@ impl Transaction {
             }
             shard.rowid_to_pk.get(&rowid).cloned()
         };
-        let (Some(pk), Some(snapshot), Some(paged)) = (pk, &self.paged_snapshot, &db.paged_records)
+        let (Some(pk), Some(snapshot), Some(paged)) =
+            (pk, self.paged_read_snapshot(), &db.paged_records)
         else {
             return Ok(None);
         };
@@ -18337,7 +18629,7 @@ impl Transaction {
         };
         let mut out = deserialize_stored_batch(stored)?;
         if !lazy_misses.is_empty() {
-            if let (Some(snapshot), Some(paged)) = (&self.paged_snapshot, &db.paged_records) {
+            if let (Some(snapshot), Some(paged)) = (self.paged_read_snapshot(), &db.paged_records) {
                 for index in lazy_misses {
                     out[index] = paged.get(snapshot, collection, &pks[index])?.map(Arc::new);
                 }
@@ -18375,7 +18667,8 @@ impl Transaction {
         }
         let state = db.collection_state(collection)?;
         if state.paged_lazy {
-            let (Some(paged), Some(snapshot)) = (&db.paged_records, &self.paged_snapshot) else {
+            let (Some(paged), Some(snapshot)) = (&db.paged_records, self.paged_read_snapshot())
+            else {
                 return Ok(None);
             };
             fn set_verdict(
@@ -18775,7 +19068,7 @@ impl Transaction {
         // the baseline versions seeded on first touch, so a chain verdict of
         // "invisible" genuinely means the row is gone for this snapshot.
         if state.paged_lazy {
-            if let (Some(snapshot), Some(paged)) = (&self.paged_snapshot, &db.paged_records) {
+            if let (Some(snapshot), Some(paged)) = (self.paged_read_snapshot(), &db.paged_records) {
                 for record in paged.scan(snapshot, collection)? {
                     let record = record?;
                     crate::query_budget::retain_record(&mut retained_bytes, &record)?;
@@ -18906,7 +19199,7 @@ impl Transaction {
             // Base ids from the page store, then per-key chain overrides —
             // same shape as `scan_collection`, for the same reason.
             let mut ids = BTreeSet::new();
-            if let (Some(snapshot), Some(paged)) = (&self.paged_snapshot, &db.paged_records) {
+            if let (Some(snapshot), Some(paged)) = (self.paged_read_snapshot(), &db.paged_records) {
                 for record in paged.scan(snapshot, collection)? {
                     let record = record?;
                     if record.id.starts_with(id_prefix) {
@@ -18995,7 +19288,7 @@ impl Transaction {
         }
         let limit = limit.max(1);
         let mut paged_ids = Vec::new();
-        if let (Some(snapshot), Some(paged)) = (&self.paged_snapshot, &db.paged_records) {
+        if let (Some(snapshot), Some(paged)) = (self.paged_read_snapshot(), &db.paged_records) {
             paged_ids =
                 paged.scan_ids_in_range(snapshot, collection, lower, upper, descending, limit)?;
         }
@@ -19057,7 +19350,7 @@ impl Transaction {
         self.bind_collection_incarnation(collection)?;
         let state = db.collection_state(collection)?;
         let paged = if state.paged_lazy {
-            match (&self.paged_snapshot, &db.paged_records) {
+            match (self.paged_read_snapshot(), &db.paged_records) {
                 (Some(snapshot), Some(paged)) => paged
                     .scan_ids_in_range(snapshot, collection, lower, upper, descending, limit)?,
                 _ => Vec::new(),
@@ -19135,7 +19428,7 @@ impl Transaction {
             return self.snapshot_record_ids_with_prefix(collection, id_prefix);
         }
         let mut ids = BTreeSet::new();
-        if let (Some(snapshot), Some(paged)) = (&self.paged_snapshot, &db.paged_records) {
+        if let (Some(snapshot), Some(paged)) = (self.paged_read_snapshot(), &db.paged_records) {
             for id in paged.scan_ids(snapshot, collection)? {
                 let id = id?;
                 if id.starts_with(id_prefix) {
@@ -19237,7 +19530,7 @@ impl Transaction {
                 }
                 None if state.paged_lazy => {
                     drop(shard);
-                    let record = match (&self.paged_snapshot, &db.paged_records) {
+                    let record = match (self.paged_read_snapshot(), &db.paged_records) {
                         (Some(snapshot), Some(paged)) => paged
                             .get(snapshot, collection, id)?
                             .map(|record| VisibleRow::Pending(Arc::new(record))),
@@ -19324,7 +19617,7 @@ impl Transaction {
                     None => {
                         drop(shard);
                         let row = if state.paged_lazy {
-                            match (&self.paged_snapshot, &db.paged_records) {
+                            match (self.paged_read_snapshot(), &db.paged_records) {
                                 (Some(snapshot), Some(paged)) => paged
                                     .get(snapshot, collection, pk)?
                                     .map(|record| VisibleRow::Pending(Arc::new(record))),
@@ -22350,6 +22643,7 @@ fn apply_unmaterialized_transaction_log(
     // B-tree index definitions per collection, so replayed writes maintain the
     // durable index entries exactly as the live commit path does.
     paged_durable_defs: &FxHashMap<String, Vec<PagedDurableIndexDef>>,
+    ready_private_indexes: &FxHashMap<String, paged_concurrent_index::ReadyIndex>,
 ) -> Result<()> {
     let mut replayed_collections = FxHashSet::default();
     // MVCC stamps are commit_seq values, so replay committed transactions in
@@ -22432,10 +22726,17 @@ fn apply_unmaterialized_transaction_log(
                     // Logical replay uses the same structural admission as
                     // every writer; durable redo never grants a steal waiver.
                     let (xid, _) = paged.begin();
-                    let index_defs = paged_durable_defs
+                    let published = paged_durable_defs
                         .get(&write.collection)
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
+                    let mut index_defs = std::borrow::Cow::Borrowed(published);
+                    if let Some(ready) = ready_private_indexes
+                        .get(&write.collection)
+                        .filter(|ready| commit_seq > ready.after_commit_seq)
+                    {
+                        index_defs.to_mut().push(ready.definition.clone());
+                    }
                     let pre_snapshot = bicdb_page::Snapshot {
                         xid: 0,
                         xmax: xid,
@@ -22459,7 +22760,7 @@ fn apply_unmaterialized_transaction_log(
                                     paged,
                                     xid,
                                     &write.collection,
-                                    index_defs,
+                                    &index_defs,
                                     previous.as_ref(),
                                     record,
                                     Some((locator, xid)),
@@ -22472,7 +22773,7 @@ fn apply_unmaterialized_transaction_log(
                                         paged,
                                         xid,
                                         &write.collection,
-                                        index_defs,
+                                        &index_defs,
                                         previous,
                                         &write.record_id,
                                     )?;
@@ -23702,18 +24003,25 @@ fn add_frame_verification(report: &mut IntegrityReport, verification: storage::F
 }
 
 fn load_catalog(path: &Path, encryption: &EncryptionRuntime) -> Result<Vec<CollectionMeta>> {
+    Ok(load_collection_catalog(path, encryption)?.collections)
+}
+
+fn load_collection_catalog(
+    path: &Path,
+    encryption: &EncryptionRuntime,
+) -> Result<CollectionCatalog> {
     let Some(bytes) = read_optional_sidecar(path, FrameKind::Index, encryption)? else {
-        return Ok(Vec::new());
+        return Ok(CollectionCatalog::default());
     };
     if bytes.is_empty() {
-        return Ok(Vec::new());
+        return Ok(CollectionCatalog::default());
     }
 
     let catalog: CollectionCatalog = serde_json::from_slice(&bytes)?;
     for collection in &catalog.collections {
         validate_collection_meta_namespaces(collection)?;
     }
-    Ok(catalog.collections)
+    Ok(catalog)
 }
 
 fn load_index_catalog(
@@ -23749,12 +24057,12 @@ fn load_fts_generation_catalog(path: &Path) -> Result<FtsGenerationCatalog> {
     }
 }
 
-fn load_planner_stats(path: &Path, encryption: &EncryptionRuntime) -> Result<PlannerStatsCatalog> {
+fn load_planner_stats(path: &Path, encryption: &EncryptionRuntime) -> Result<StoredPlannerStats> {
     let Some(bytes) = read_optional_sidecar(path, FrameKind::Index, encryption)? else {
-        return Ok(PlannerStatsCatalog::default());
+        return Ok(StoredPlannerStats::default());
     };
     if bytes.is_empty() {
-        return Ok(PlannerStatsCatalog::default());
+        return Ok(StoredPlannerStats::default());
     }
 
     Ok(serde_json::from_slice(&bytes)?)
@@ -24565,8 +24873,13 @@ fn paged_index_state_from_rows(
                 // Bulk-built rows carry no in-row projection: their expected
                 // terms come from the index's doc-terms blob, same source the
                 // UPDATE/DELETE diff uses.
-                let (postings, _) =
-                    full_text_diff_postings(paged, &definition.name, &definition.fields, &record)?;
+                let (postings, _) = full_text_diff_postings(
+                    paged,
+                    &snapshot,
+                    &definition.name,
+                    &definition.fields,
+                    &record,
+                )?;
                 let terms: Vec<String> = postings.into_iter().map(|(term, _)| term).collect();
                 // `indexed_records` for full-text counts DISTINCT ROWIDS, and a
                 // row with an empty projection contributes none — count live
@@ -26926,6 +27239,7 @@ fn build_compact_impact_blocks(
 
 /// A secondary index whose entries are durably maintained in the page store,
 /// in the same paged transaction as the rows they describe.
+#[derive(Clone)]
 struct PagedDurableIndexDef {
     name: String,
     fields: Vec<IndexField>,
@@ -27001,7 +27315,15 @@ fn apply_paged_index_upsert(
                 let fields = full_text_fields(def)?;
                 let new_postings = record_full_text_postings(record, fields)?;
                 let (old_postings, old_from_blob) = previous
-                    .map(|previous| full_text_diff_postings(paged, &def.name, fields, previous))
+                    .map(|previous| {
+                        full_text_diff_postings(
+                            paged,
+                            &own_writes_snapshot(xid),
+                            &def.name,
+                            fields,
+                            previous,
+                        )
+                    })
                     .transpose()?
                     .unwrap_or_default();
                 // Both sides are sorted and deduped by term, so set difference
@@ -27233,8 +27555,13 @@ fn apply_paged_index_delete(
         match def.kind {
             IndexKind::FullText => {
                 let fields = full_text_fields(def)?;
-                let (old_postings, old_from_blob) =
-                    full_text_diff_postings(paged, &def.name, fields, previous)?;
+                let (old_postings, old_from_blob) = full_text_diff_postings(
+                    paged,
+                    &own_writes_snapshot(xid),
+                    &def.name,
+                    fields,
+                    previous,
+                )?;
                 for (term, payload) in old_postings {
                     let key = full_text_term_entry_key(&term);
                     let was_in_tail = paged.delete_index_entry(xid, &def.name, &key, record_id)?;
@@ -27542,9 +27869,11 @@ pub fn decode_fts_posting_payload(bytes: &[u8]) -> Option<(u32, u32, Vec<u16>)> 
 /// projection format), and direct-document ingestion still writes them
 /// because those terms are caller-tokenized with no row to rederive from.
 /// Returns `(postings, from_blob)`; the caller drops the blob once the
-/// row's own state becomes authoritative again.
+/// row's own state becomes authoritative again. Mutation callers include
+/// their own writes so a later operation cannot revive a retired blob.
 fn full_text_diff_postings(
     paged: &crate::paged_collection::PagedRecords,
+    snapshot: &bicdb_page::Snapshot,
     index: &str,
     fields: &[IndexField],
     record: &Record,
@@ -27553,8 +27882,7 @@ fn full_text_diff_postings(
     if !postings.is_empty() {
         return Ok((postings, false));
     }
-    let snapshot = paged.latest_snapshot();
-    if let Some(blob) = paged.get_doc_terms(&snapshot, index, &record.id)? {
+    if let Some(blob) = paged.get_doc_terms(snapshot, index, &record.id)? {
         let (doc_length, doc_distinct, terms) = crate::paged_collection::decode_doc_terms(&blob)?;
         let postings = terms
             .into_iter()
@@ -30825,6 +31153,87 @@ mod index_maintenance_tests {
 
     fn persistent_test_db(path: &Path) -> BicDb {
         BicDb::open_with_config(path, DbConfig::default().with_fsync(false)).unwrap()
+    }
+
+    #[test]
+    fn full_text_diff_does_not_reuse_a_blob_retired_earlier_in_the_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut db = BicDb::open_with_config(
+            root.path(),
+            DbConfig::default()
+                .with_storage_mode(StorageMode::ServerPaged)
+                .with_fsync(false),
+        )
+        .unwrap();
+        db.create_collection("docs").unwrap();
+        let index = "doc_terms";
+        let defs = [PagedDurableIndexDef {
+            name: index.to_string(),
+            fields: vec![IndexField::MetadataPath(vec!["projection".into()])],
+            kind: IndexKind::FullText,
+            predicate: None,
+            entry_format: crate::paged_collection::IndexEntryFormat::V2,
+            unique: false,
+            nulls_not_distinct: false,
+        }];
+        let lean = Record::new("row");
+        let empty = Record::new("row").with_metadata(json!({
+            "projection": {"v": 1, "len": 0, "distinct": 0, "lex": {}}
+        }));
+        let restored = Record::new("row").with_metadata(json!({
+            "projection": {"v": 1, "len": 1, "distinct": 1, "lex": {"alpha": [1]}}
+        }));
+        let key = full_text_term_entry_key("alpha");
+        let blob = BicDb::encode_fts_doc_terms(1, 1, &[("alpha".into(), vec![1])]);
+        db.in_paged_transaction(|paged, xid| {
+            paged.put(xid, "docs", &lean)?;
+            paged.put_doc_terms(xid, index, "row", &blob)?;
+            paged.put_index_entry(
+                xid,
+                index,
+                &key,
+                "row",
+                &encode_fts_posting_payload(1, 1, &[1]),
+            )
+        })
+        .unwrap();
+
+        db.in_paged_transaction(|paged, xid| {
+            let locator = paged.put(xid, "docs", &empty)?;
+            apply_paged_index_upsert(
+                paged,
+                xid,
+                "docs",
+                &defs,
+                Some(&lean),
+                &empty,
+                Some((locator, xid)),
+            )?;
+            let locator = paged.put(xid, "docs", &restored)?;
+            apply_paged_index_upsert(
+                paged,
+                xid,
+                "docs",
+                &defs,
+                Some(&empty),
+                &restored,
+                Some((locator, xid)),
+            )
+        })
+        .unwrap();
+
+        let paged = db.paged_records.as_ref().unwrap();
+        let snapshot = paged.latest_snapshot();
+        assert!(paged
+            .get_doc_terms(&snapshot, index, "row")
+            .unwrap()
+            .is_none());
+        let postings = paged
+            .scan_index(&snapshot, index)
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(postings, [(key, "row".to_string())]);
     }
 
     #[test]

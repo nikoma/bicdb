@@ -182,3 +182,62 @@ fn jsonpath_prints_and_scans_like_postgresql() {
         );
     });
 }
+
+#[test]
+fn date_bin_selects_compatible_temporal_overloads() {
+    with_session(|session| {
+        session
+            .execute("SET TIME ZONE 'America/Los_Angeles'")
+            .unwrap();
+        assert_eq!(
+            rows(
+                session,
+                "SELECT
+                  pg_typeof(date_bin('1 day', timestamp '2020-02-01', timestamptz '2020-01-01')),
+                  pg_typeof(date_bin('1 day', timestamptz '2020-02-01', timestamp '2020-01-01')),
+                  pg_typeof(date_bin('1 day', timestamp '2020-02-01', '2020-01-01')),
+                  pg_typeof(date_bin('1 day', '2020-02-01', '2020-01-01')),
+                  pg_typeof(date_bin('1 day', date '2020-02-01', date '2020-01-01')),
+                  pg_typeof(date_bin('1 day', date '2020-02-01', timestamp '2020-01-01'))",
+            ),
+            [vec![
+                "timestamp with time zone",
+                "timestamp with time zone",
+                "timestamp without time zone",
+                "timestamp with time zone",
+                "timestamp with time zone",
+                "timestamp without time zone",
+            ]],
+        );
+        assert_eq!(
+            rows(
+                session,
+                "SELECT
+                  date_bin('4 hours', timestamp '2020-07-02 00:25', timestamptz '2000-01-01 00:00Z') = timestamptz '2020-07-02 04:00Z',
+                  date_bin('4 hours', timestamptz '2020-07-02 00:25Z', timestamp '2000-01-01 01:00') = timestamptz '2020-07-01 21:00Z',
+                  date_bin('5 min', timestamptz '-infinity', timestamptz 'infinity'),
+                  date_bin('5 min', timestamp 'infinity', timestamp '-infinity'),
+                  date_bin('5 min', NULL::timestamp, timestamp 'infinity')",
+            ),
+            [vec!["true", "true", "-infinity", "infinity", ""]],
+        );
+        for (query, state) in [
+            ("SELECT date_bin('5 min'::text, timestamp '2020-01-01', timestamp '2000-01-01')", "42883"),
+            ("SELECT date_bin('5 min', timestamp '2020-01-01', timestamptz 'infinity')", "22008"),
+            ("SELECT date_bin('infinity'::interval, timestamp '2020-01-01', timestamp '2000-01-01')", "22008"),
+            ("SELECT date_bin('0 secs', timestamp '2020-01-01', timestamp '2000-01-01')", "22008"),
+        ] {
+            assert_eq!(error(session, query).0, state);
+        }
+        let result = session
+            .execute(
+                "SELECT pg_typeof(date_bin('1 day', x.source, x.origin)),
+                        date_bin('1 day', x.source, x.origin)
+                 FROM (VALUES (timestamp 'infinity', timestamp '2020-01-01')) x (source, origin)",
+            )
+            .unwrap();
+        assert_eq!(result.rows[0][0].to_cell(), "timestamp without time zone");
+        assert_eq!(result.rows[0][1].to_cell(), "infinity");
+        assert_eq!(result.column_types[1].as_deref(), Some("timestamp"));
+    });
+}

@@ -899,7 +899,11 @@ impl<'db> SqlEngine<'db> {
                     .unwrap_or(&[]),
                 &result.columns,
             )?;
-            crate::slot_types::register_columns(&alias_name, &columns, &result.column_types);
+            crate::slot_types::register_derived_columns(
+                &alias_name,
+                &columns,
+                &result.column_types,
+            );
             let rows = result
                 .rows
                 .iter()
@@ -1116,7 +1120,7 @@ impl<'db> SqlEngine<'db> {
             });
         }
 
-        if is_virtual_table(&table) {
+        if is_bound_virtual_table(self.db_ref(), &table) {
             let source_rows =
                 self.session_virtual_rows_with_selection(&table, &alias_name, selection)?;
             let mut source_columns = virtual_table_columns(&table).unwrap_or_else(|| {
@@ -1230,7 +1234,13 @@ impl<'db> SqlEngine<'db> {
                 }
             }
             if schema.has_descendant_tables() {
-                return self.partition_row_set(&table, &alias_name, &schema, needed_columns);
+                return self.partition_row_set(
+                    &table,
+                    &alias_name,
+                    &schema,
+                    needed_columns,
+                    selection.filter(|_| single_relation),
+                );
             }
         }
 
@@ -1481,12 +1491,216 @@ impl<'db> SqlEngine<'db> {
         Ok(RowSet { rows, columns })
     }
 
+    /// Integer restrictions on an unaliased outer partitioned table can
+    /// remove rows before a correlated anti query scans its inner partitions.
+    /// Keep the original WHERE and leave potentially throwing rows in place.
+    pub(super) fn filter_partitioned_anti_query_outer_rows(
+        &self,
+        select: &Select,
+        query: &Query,
+        row_set: &mut RowSet,
+    ) -> Result<()> {
+        if self.outer_row.is_some()
+            || self.security_context.is_some()
+            || self.heap_lock_identity
+            || query.with.is_some()
+            || !query.locks.is_empty()
+            || row_set.rows.is_empty()
+        {
+            return Ok(());
+        }
+        let Some(selection) = select.selection.as_ref() else {
+            return Ok(());
+        };
+        let terms = and_terms(selection);
+        let [Expr::Exists {
+            subquery,
+            negated: true,
+        }, filters @ ..] = terms.as_slice()
+        else {
+            return Ok(());
+        };
+        if filters.is_empty() || oracle::is_oracle_database(self.db_ref())? {
+            return Ok(());
+        }
+
+        let partitioned_source = |select: &Select| -> Option<(String, TableSchema)> {
+            let [TableWithJoins {
+                relation:
+                    TableFactor::Table {
+                        name,
+                        alias: None,
+                        args: None,
+                        sample: None,
+                        version: None,
+                        partitions,
+                        with_hints,
+                        with_ordinality: false,
+                        json_path: None,
+                        index_hints,
+                    },
+                joins,
+            }] = select.from.as_slice()
+            else {
+                return None;
+            };
+            if !joins.is_empty()
+                || !partitions.is_empty()
+                || !with_hints.is_empty()
+                || !index_hints.is_empty()
+            {
+                return None;
+            }
+            let source = relation_name(name).ok()?;
+            if self.cte(&source).is_some() {
+                return None;
+            }
+            let table = resolve_session_relation_name_if_exists(self.db_ref(), &source);
+            let schema = load_schema(self.db_ref(), &table).ok()??;
+            if schema.partitioning.is_none()
+                || !schema.inheritance_children.is_empty()
+                || schema.rls_enabled
+                || !schema.policies.is_empty()
+            {
+                return None;
+            }
+            Some((relation_default_alias(name), schema))
+        };
+        let Some((outer_alias, outer)) = partitioned_source(select) else {
+            return Ok(());
+        };
+        let SetExpr::Select(inner_select) = subquery.body.as_ref() else {
+            return Ok(());
+        };
+        let Some((inner_alias, inner)) = partitioned_source(inner_select) else {
+            return Ok(());
+        };
+        if inner_alias.eq_ignore_ascii_case(&outer_alias)
+            || subquery.with.is_some()
+            || subquery.order_by.is_some()
+            || subquery.limit_clause.is_some()
+            || subquery.fetch.is_some()
+            || !subquery.locks.is_empty()
+            || inner_select.top.is_some()
+            || inner_select.exclude.is_some()
+            || inner_select.prewhere.is_some()
+            || inner_select.qualify.is_some()
+            || inner_select.value_table_mode.is_some()
+            || inner_select.select_modifiers.is_some()
+            || !inner_select.lateral_views.is_empty()
+            || !inner_select.connect_by.is_empty()
+            || !inner_select.named_window.is_empty()
+            || !inner_select.cluster_by.is_empty()
+            || !inner_select.distribute_by.is_empty()
+            || !inner_select.sort_by.is_empty()
+            || !inner_select.optimizer_hints.is_empty()
+            || inner_select.distinct.is_some()
+            || inner_select.having.is_some()
+            || !matches!(&inner_select.group_by, GroupByExpr::Expressions(groups, modifiers)
+                if groups.is_empty() && modifiers.is_empty())
+            || !matches!(inner_select.projection.as_slice(), [SelectItem::UnnamedExpr(value)]
+                if partition_probe_int_literal(value) == Some(1))
+            // SqlEngine's direct query entry can bypass the session operator
+            // binder. Leave operator resolution to the original executor
+            // whenever user operators exist.
+            || !crate::pg_operators::user_operators(self.db_ref())
+                .is_ok_and(|operators| operators.is_empty())
+            || !super::exists_probe::probe_query_safe(self.db_ref(), query)
+            || self.require_from_relations_readable(subquery).is_err()
+        {
+            return Ok(());
+        }
+
+        let slot = |column: &str| {
+            let qualified = format!("{outer_alias}.{column}");
+            row_set.columns.iter().position(|name| name == &qualified)
+        };
+        let Some(filters) = filters
+            .iter()
+            .map(|expr| {
+                let Expr::BinaryOp { left, op, right } = expr else {
+                    return None;
+                };
+                let Expr::Identifier(identifier) = left.as_ref() else {
+                    return None;
+                };
+                if !matches!(op, BinaryOperator::Eq | BinaryOperator::Lt) {
+                    return None;
+                }
+                let column = ident_value(identifier);
+                partition_probe_int_column(&outer, &column)?;
+                Some((
+                    slot(&column)?,
+                    *op == BinaryOperator::Eq,
+                    partition_probe_int_literal(right)?,
+                ))
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(());
+        };
+        let Some(inner_filter) = inner_select.selection.as_ref() else {
+            return Ok(());
+        };
+        // Prove and collect every arithmetic operation in the inner filter.
+        // The ordinary executor still evaluates it for any row on which it
+        // could overflow. Qualified references cannot silently bind elsewhere.
+        let aliases = [(&outer_alias, &outer), (&inner_alias, &inner)];
+        let mut additions = Vec::new();
+        if !partition_probe_safe_inner_filter(inner_filter, &aliases, &mut additions) {
+            return Ok(());
+        }
+        let Some(additions) = additions
+            .into_iter()
+            .map(|(name, value)| Some((slot(&name)?, value)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(());
+        };
+
+        if !partition::physical_tables(self.db_ref(), &inner).is_ok_and(|sources| {
+            sources.iter().all(|schema| {
+                schema.inheritance_children.is_empty()
+                    && matches!(self.db_ref().collection_has_policy(&schema.name), Ok(false))
+            })
+        }) {
+            return Ok(());
+        }
+
+        let mut kept = Vec::new();
+        for (index, row) in row_set.rows.drain(..).enumerate() {
+            if index % 1024 == 0 {
+                self.check_cancellation()?;
+            }
+            let certainly_false = filters.iter().any(|&(slot, equality, expected)| {
+                matches!(row.get(slot), Some(SqlValue::Int(actual))
+                    if i32::try_from(*actual).is_ok() &&
+                        if equality { *actual != i64::from(expected) }
+                        else { *actual >= i64::from(expected) })
+            });
+            let arithmetic_is_safe = additions.iter().all(|&(slot, addend)| match row.get(slot) {
+                Some(SqlValue::Null) => true,
+                Some(SqlValue::Int(value)) => i32::try_from(*value)
+                    .ok()
+                    .and_then(|value| value.checked_add(addend))
+                    .is_some(),
+                _ => false,
+            });
+            if !certainly_false || !arithmetic_is_safe {
+                kept.push(row);
+            }
+        }
+        row_set.rows = kept;
+        Ok(())
+    }
+
     fn partition_row_set(
         &self,
         table: &str,
         alias: &str,
         schema: &TableSchema,
         needed_columns: Option<&ReferencedColumns>,
+        selection: Option<&Expr>,
     ) -> Result<RowSet> {
         let mut fields = FieldRef::wildcard(Some(schema));
         retain_referenced_fields(&mut fields, needed_columns, table, alias);
@@ -1494,6 +1708,12 @@ impl<'db> SqlEngine<'db> {
         columns.extend(postgres_system_output_columns(table, alias));
         if self.heap_lock_identity && primary_key_columns_for_schema(schema).is_empty() {
             columns.push(format!("{alias}.{}", super::row_locks::HEAP_LOCK_IDENTITY));
+        }
+        let prefix =
+            self.leading_partition_correlation(table, alias, schema, &fields, &columns, selection);
+        #[cfg(test)]
+        if self.outer_row.is_some() {
+            PARTITION_CORRELATED_SCANS.with(|scans| scans.set(scans.get() + 1));
         }
         let mut rows = Vec::new();
         for physical in partition::physical_tables(self.db_ref(), schema)? {
@@ -1504,7 +1724,14 @@ impl<'db> SqlEngine<'db> {
             let mut records = Vec::new();
             let different_keys =
                 primary_key_columns_for_schema(&physical) != primary_key_columns_for_schema(schema);
-            for record in self.scan_raw_records(&physical.name)? {
+            for (position, record) in self
+                .scan_raw_records(&physical.name)?
+                .into_iter()
+                .enumerate()
+            {
+                if prefix.is_some() && position % 1024 == 0 {
+                    self.check_cancellation()?;
+                }
                 let record = if different_keys {
                     let mut record = (*record).clone();
                     partition::materialize_primary_key_fields(&physical, &mut record)?;
@@ -1519,6 +1746,19 @@ impl<'db> SqlEngine<'db> {
                     &record,
                     Some(schema),
                 )? {
+                    if let Some((field, local_type, outer_value)) = prefix {
+                        // NULL equality is UNKNOWN; a following conjunct can
+                        // still raise an error. Only a proven FALSE skips it.
+                        let local = field
+                            .value(&record)
+                            .and_then(|value| enforce_integer_value_type(value, Some(local_type)));
+                        if matches!(local, Ok(SqlValue::Int(value)) if value != outer_value) {
+                            #[cfg(test)]
+                            PARTITION_CORRELATION_REJECTED_ROWS
+                                .with(|rows| rows.set(rows.get() + 1));
+                            continue;
+                        }
+                    }
                     records.push(record);
                 }
             }
@@ -1548,6 +1788,114 @@ impl<'db> SqlEngine<'db> {
         }
         sql_profile_sql_rows_materialized(&rows);
         Ok(RowSet { rows, columns })
+    }
+
+    /// Drop only rows whose first WHERE conjunct is already known false.
+    /// Physical source admission and the original SQL filter remain in place.
+    fn leading_partition_correlation<'a>(
+        &self,
+        table: &str,
+        alias: &str,
+        schema: &TableSchema,
+        fields: &'a [FieldRef],
+        columns: &[String],
+        selection: Option<&Expr>,
+    ) -> Option<(&'a FieldRef, &'a str, i64)> {
+        let outer = self.outer_row.as_ref()?;
+        let integer = |kind: &str| matches!(pg_type_oid_by_name(kind), Some(20 | 21 | 23));
+        if schema.partitioning.is_none()
+            || schema.rls_enabled
+            || !schema.policies.is_empty()
+            || oracle::simple_case::enabled()
+            || !fields.iter().all(|field| {
+                matches!(field, FieldRef::TypedColumn { pg_type, .. } | FieldRef::PrimaryKey { pg_type, .. } if integer(pg_type))
+            })
+        {
+            return None;
+        }
+        let terms = and_terms(selection?);
+        let (first, rest) = terms.split_first()?;
+        let Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } = first
+        else {
+            return None;
+        };
+        let Expr::CompoundIdentifier(local) = unwrap_nested_expr(left) else {
+            return None;
+        };
+        let Expr::CompoundIdentifier(correlated) = unwrap_nested_expr(right) else {
+            return None;
+        };
+        let ([local_alias, local_name], [outer_alias, outer_name]) =
+            (local.as_slice(), correlated.as_slice())
+        else {
+            return None;
+        };
+        let local_name = ident_value(local_name);
+        let outer_alias = ident_value(outer_alias);
+        let outer_name = ident_value(outer_name);
+        if [alias, &local_name, &outer_alias, &outer_name]
+            .iter()
+            .any(|part| part.contains('.'))
+            || ident_value(local_alias) != alias
+            || outer_alias.eq_ignore_ascii_case(alias)
+            || outer_alias.eq_ignore_ascii_case(table)
+        {
+            return None;
+        }
+        let column = schema.column(&local_name)?;
+        if column.name != local_name || column.hidden || column.user_type.is_some() {
+            return None;
+        }
+        let field = fields.iter().find(|field| field.name() == local_name)?;
+        let (FieldRef::TypedColumn {
+            pg_type: local_type,
+            ..
+        }
+        | FieldRef::PrimaryKey {
+            pg_type: local_type,
+            ..
+        }) = field
+        else {
+            return None;
+        };
+        let key = format!("{outer_alias}.{outer_name}");
+        if columns
+            .iter()
+            .any(|column| column.eq_ignore_ascii_case(&key))
+            || !outer.columns().iter().any(|column| column == &key)
+        {
+            return None;
+        }
+        let outer_type = row_columns_expr_pg_type(
+            self.db_ref(),
+            right,
+            outer.columns().iter().map(String::as_str),
+        )
+        .filter(|kind| integer(kind))?;
+        if !rest.is_empty() {
+            let columns = columns.iter().cloned().collect::<BTreeSet<_>>();
+            // The join materializer can independently evaluate qualified
+            // local filters before WHERE. Keep that path, including its
+            // errors, whenever any of the later conjuncts could run there.
+            if rest
+                .iter()
+                .any(|term| predicate_references_only_columns(term, &columns))
+            {
+                return None;
+            }
+        }
+        // The regular outer lookup also marks the subquery as correlated for
+        // the statement memo, including when this prefilter rejects all rows.
+        let value = outer.value_from_parts(&[outer_alias, outer_name])?;
+        let SqlValue::Int(value) = enforce_integer_value_type(value, Some(&outer_type)).ok()?
+        else {
+            return None;
+        };
+        Some((field, local_type, value))
     }
 
     // The record ids come from rows this statement just materialized, so the
@@ -2964,6 +3312,31 @@ impl<'db> SqlEngine<'db> {
         true
     }
 
+    fn citext_index_record_ids(
+        &self,
+        table: &str,
+        schema: &TableSchema,
+        selection: &Expr,
+    ) -> Result<Option<Vec<String>>> {
+        let Some((index, key)) = crate::citext::index_probe(self.db_ref(), schema, selection)?
+        else {
+            return Ok(None);
+        };
+        let ids = self.lookup_index_cached(&index, &[key])?;
+        let ids = self.record_ids_with_pending_candidates(table, ids);
+        crate::plan_diagnostics::record_route_decision(
+            table,
+            crate::plan_diagnostics::PlanSignature {
+                kind: "IndexLookup",
+                index: Some(index),
+                prefix_len: 1,
+            },
+            Vec::new(),
+            ids.len(),
+        );
+        Ok(Some(ids.to_vec()))
+    }
+
     pub(crate) fn indexed_record_locators_for_table_selection(
         &self,
         table: &str,
@@ -2977,6 +3350,11 @@ impl<'db> SqlEngine<'db> {
         let Some(selection) = selection else {
             return Ok(None);
         };
+        if let Some(schema) = schema {
+            if let Some(ids) = self.citext_index_record_ids(table, schema, selection)? {
+                return Ok(Some(RecordLocators::Pks(ids)));
+            }
+        }
         if self.selection_contradiction_proven(table, alias, schema, selection) {
             return Ok(Some(RecordLocators::Rowids(Vec::new())));
         }
@@ -3192,6 +3570,11 @@ impl<'db> SqlEngine<'db> {
         let Some(selection) = selection else {
             return Ok(None);
         };
+        if let Some(schema) = schema {
+            if let Some(ids) = self.citext_index_record_ids(table, schema, selection)? {
+                return Ok(Some(ids));
+            }
+        }
         #[cfg(test)]
         SQL_INDEXED_SELECTION_PLAN_CALLS.with(|calls| *calls.borrow_mut() += 1);
         if self.selection_contradiction_proven(table, alias, schema, selection)
@@ -5367,13 +5750,14 @@ impl<'db> SqlEngine<'db> {
             }
             Ok(())
         };
+        validate_zoned_generate_series_types(&types)?;
         let series =
             match GenerateSeriesKind::resolve(&types, values.first().unwrap_or(&SqlValue::Null)) {
                 GenerateSeriesKind::Numeric => {
                     Some(generate_series_numeric_values(&values, check)?)
                 }
                 kind @ (GenerateSeriesKind::Timestamp | GenerateSeriesKind::Timestamptz)
-                    if values.len() == 3 =>
+                    if matches!(values.len(), 3 | 4) =>
                 {
                     Some(generate_series_timestamp_values(kind, &values, check)?)
                 }
@@ -6000,7 +6384,7 @@ impl<'db> SqlEngine<'db> {
                 &current_user_from_gucs(&self.session_gucs),
             )?
         } else {
-            self.filter_virtual_rows_for_role(table, virtual_rows(self.db_ref(), table)?)?
+            self.filter_virtual_rows_for_role(table, virtual_rows(self.db_ref(), self.tx, table)?)?
         };
         let mut source_columns = virtual_table_columns(table).unwrap_or_else(|| {
             source_rows
@@ -6051,6 +6435,14 @@ impl<'db> SqlEngine<'db> {
         let Some(mut result) = self.stored_routine_table_function_result(table, &call_args)? else {
             return Ok(None);
         };
+        let builtin_columns = crate::routine_srf_projection::builtin_table_columns(table);
+        if builtin_columns.is_some_and(|columns| columns.len() == 1) {
+            let alias_name = table_alias
+                .map(|alias| alias.name.value.clone())
+                .unwrap_or_else(|| crate::runtime::LISTENING_CHANNELS.to_string());
+            result.columns =
+                table_function_source_columns_for_alias(table_alias, &alias_name, result.columns);
+        }
         if with_ordinality {
             // WITH ORDINALITY numbers the function's rows from 1 in a last
             // bigint column named `ordinality`.
@@ -6058,6 +6450,9 @@ impl<'db> SqlEngine<'db> {
                 row.push(SqlValue::Int(index as i64 + 1));
             }
             result.columns.push("ordinality".to_string());
+            if builtin_columns.is_some() {
+                result.column_types.push(Some("int8".to_string()));
+            }
         }
         let alias_name = table_alias
             .map(|alias| alias.name.value.clone())
@@ -6077,6 +6472,7 @@ impl<'db> SqlEngine<'db> {
         args: &TableFunctionArgs,
     ) -> Result<RowSet> {
         let mut columns = Vec::new();
+        let mut types = Vec::new();
         for argument in table_function_expr_args(args)? {
             let (function, field) =
                 crate::routine_srf_projection::zip_call(&argument).ok_or_else(|| {
@@ -6084,8 +6480,19 @@ impl<'db> SqlEngine<'db> {
                 })?;
             let name = object_name(&function.name)?;
             let call_args = crate::routine_srf_projection::zip_call_args(function);
-            let plpgsql = resolve_routine_cached(self.db_ref(), RoutineKind::Function, &name)?
-                .is_some_and(|routine| !routine.schema.language.eq_ignore_ascii_case("sql"));
+            let builtin = crate::routine_srf_projection::builtin_table_columns(&name);
+            let field_name = field.map(ident_value);
+            let projected_type = builtin.and_then(|columns| match field_name.as_deref() {
+                Some(field_name) => columns.iter().find_map(|(column, kind)| {
+                    (*column == field_name).then(|| (*kind).to_string())
+                }),
+                None if columns.len() == 1 => Some(columns[0].1.to_string()),
+                None => Some("record".to_string()),
+            });
+            types.push(projected_type);
+            let plpgsql = builtin.is_none()
+                && resolve_routine_cached(self.db_ref(), RoutineKind::Function, &name)?
+                    .is_some_and(|routine| !routine.schema.language.eq_ignore_ascii_case("sql"));
             let result = match (plpgsql, self.routine_host) {
                 // PL/pgSQL runs in the owning session (privileges, security
                 // definer and transaction are the session's).
@@ -6107,7 +6514,10 @@ impl<'db> SqlEngine<'db> {
                     let index = result
                         .columns
                         .iter()
-                        .position(|column| column.eq_ignore_ascii_case(&field.value))
+                        .position(|column| match field_name.as_deref() {
+                            Some(field_name) if builtin.is_some() => column == field_name,
+                            _ => column.eq_ignore_ascii_case(&field.value),
+                        })
                         .ok_or_else(|| SqlError::UndefinedColumn {
                             table: name.clone(),
                             column: field.value.clone(),
@@ -6154,7 +6564,7 @@ impl<'db> SqlEngine<'db> {
         let names = (0..columns.len())
             .map(crate::routine_srf_projection::zip_column)
             .collect::<Vec<_>>();
-        let result = SqlResult::new(names, rows);
+        let result = SqlResult::new(names, rows).with_column_types(types);
         let alias_name = table_alias
             .map(|alias| alias.name.value.clone())
             .unwrap_or_else(|| table.to_string());
@@ -6176,6 +6586,12 @@ impl<'db> SqlEngine<'db> {
                 .unwrap_or(&[]),
             &result.columns,
         )?;
+        if result.column_types.iter().any(Option::is_some)
+            && (table == crate::routine_srf_projection::ZIP_FUNCTION
+                || crate::routine_srf_projection::builtin_table_columns(table).is_some())
+        {
+            crate::slot_types::register_columns(&alias_name, &columns, &result.column_types);
+        }
         let rows = result
             .rows
             .iter()
@@ -6201,6 +6617,27 @@ impl<'db> SqlEngine<'db> {
         table: &str,
         call_args: &[Expr],
     ) -> Result<Option<SqlResult>> {
+        if call_args.is_empty() {
+            if let Some(columns) = crate::routine_srf_projection::builtin_table_columns(table) {
+                let rows = if crate::pg_keywords::is_function(table) {
+                    crate::pg_keywords::rows()
+                } else {
+                    self.runtime
+                        .as_ref()
+                        .map(|runtime| runtime.listening_channels())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|channel| vec![SqlValue::String(channel)])
+                        .collect()
+                };
+                let names = columns.iter().map(|(name, _)| (*name).into()).collect();
+                let types = columns
+                    .iter()
+                    .map(|(_, kind)| Some((*kind).into()))
+                    .collect();
+                return Ok(Some(SqlResult::new(names, rows).with_column_types(types)));
+            }
+        }
         let Some(routine) = resolve_routine_cached(self.db_ref(), RoutineKind::Function, table)?
         else {
             return Ok(None);
@@ -6423,7 +6860,8 @@ impl<'db> SqlEngine<'db> {
                 let table = normalize_object_name(&object_name(name)?);
                 // The select-list SRF source checks EXECUTE per call it runs.
                 let zip = table == crate::routine_srf_projection::ZIP_FUNCTION;
-                let builtin = text_search_catalog_function_columns(&table).is_some();
+                let builtin = text_search_catalog_function_columns(&table).is_some()
+                    || crate::routine_srf_projection::builtin_table_columns(&table).is_some();
                 if builtin
                     || zip
                     || resolve_routine_cached(self.db_ref(), RoutineKind::Function, &table)?
@@ -6448,7 +6886,10 @@ impl<'db> SqlEngine<'db> {
                                 crate::routine_srf_projection::zip_call(argument)
                             {
                                 let called = normalize_object_name(&object_name(&function.name)?);
-                                if !role_can_execute_routine(self.db_ref(), &role, &called)? {
+                                if crate::routine_srf_projection::builtin_table_columns(&called)
+                                    .is_none()
+                                    && !role_can_execute_routine(self.db_ref(), &role, &called)?
+                                {
                                     return Err(SqlError::BicDb(BicDbError::Authorization(
                                         format!("permission denied for function {called}"),
                                     )));
@@ -7711,20 +8152,8 @@ impl<'db> SqlEngine<'db> {
 
         if let Some(args) = args {
             if is_generate_series_table_function(&table) {
-                if *with_ordinality {
-                    return Err(SqlError::Unsupported(
-                        "generate_series WITH ORDINALITY is not supported".to_string(),
-                    ));
-                }
-                let source_columns = vec!["generate_series".to_string()];
-                let columns = table_alias_columns(
-                    &table,
-                    &alias_name,
-                    table_alias
-                        .map(|alias| alias.columns.as_slice())
-                        .unwrap_or(&[]),
-                    &source_columns,
-                )?;
+                let columns =
+                    generate_series_column_names(table_alias, &alias_name, *with_ordinality)?;
                 return Ok(Some(aliased_row_output_columns(&alias_name, &columns)));
             }
             if crate::foreign_data::is_options_to_table_function(&table) {
@@ -7957,7 +8386,7 @@ impl<'db> SqlEngine<'db> {
             return Ok(Some(aliased_row_output_columns(&alias_name, &columns)));
         }
 
-        if is_virtual_table(&table) {
+        if is_bound_virtual_table(self.db_ref(), &table) {
             let Some(source_columns) = virtual_table_columns_for_empty_join(&table) else {
                 return Ok(None);
             };
@@ -9968,5 +10397,248 @@ pub(super) fn text_search_catalog_function_columns(
             ("lexemes", "text[]"),
         ]),
         _ => None,
+    }
+}
+
+fn partition_probe_int_column(schema: &TableSchema, name: &str) -> Option<()> {
+    let column = schema.column(name)?;
+    (column.name == name
+        && !column.hidden
+        && column.user_type.is_none()
+        && pg_type_oid_by_name(&column.pg_type) == Some(23))
+    .then_some(())
+}
+
+fn partition_probe_int_literal(expr: &Expr) -> Option<i32> {
+    match unwrap_nested_expr(expr) {
+        Expr::Value(value) => match &value.value {
+            Value::Number(value, false) => value.parse().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn partition_probe_safe_inner_filter(
+    expr: &Expr,
+    aliases: &[(&String, &TableSchema); 2],
+    additions: &mut Vec<(String, i32)>,
+) -> bool {
+    let column = |expr: &Expr| {
+        let Expr::CompoundIdentifier(parts) = unwrap_nested_expr(expr) else {
+            return None;
+        };
+        let [alias, name] = parts.as_slice() else {
+            return None;
+        };
+        let (alias, name) = (ident_value(alias), ident_value(name));
+        let role = aliases
+            .iter()
+            .position(|(known, _)| known.as_str() == alias)?;
+        partition_probe_int_column(aliases[role].1, &name)?;
+        Some((role, name))
+    };
+    let Expr::BinaryOp { left, op, right } = unwrap_nested_expr(expr) else {
+        return false;
+    };
+    match op {
+        BinaryOperator::And | BinaryOperator::Or => {
+            partition_probe_safe_inner_filter(left, aliases, additions)
+                && partition_probe_safe_inner_filter(right, aliases, additions)
+        }
+        BinaryOperator::Eq if matches!(column(left), Some((1, _))) => {
+            if column(right).is_some() || partition_probe_int_literal(right).is_some() {
+                return true;
+            }
+            let Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Plus,
+                right,
+            } = unwrap_nested_expr(right)
+            else {
+                return false;
+            };
+            let (Some((0, column)), Some(literal)) =
+                (column(left), partition_probe_int_literal(right))
+            else {
+                return false;
+            };
+            additions.push((column, literal));
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PARTITION_CORRELATION_REJECTED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PARTITION_CORRELATED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod partition_correlation_tests {
+    use super::*;
+    use bicdb_core::DbConfig;
+
+    fn set_up(session: &mut SqlSession<'_>) {
+        for sql in [
+            "CREATE TEMP TABLE probe_outer (a int, b int, c int) PARTITION BY RANGE(a)",
+            "CREATE TEMP TABLE probe_outer_1 PARTITION OF probe_outer FOR VALUES FROM (1) TO (4)",
+            "CREATE TEMP TABLE probe_inner (a int, b int, c int) PARTITION BY RANGE(a)",
+            "CREATE TEMP TABLE probe_inner_1 PARTITION OF probe_inner FOR VALUES FROM (1) TO (4)",
+            "CREATE TEMP TABLE probe_inner_default PARTITION OF probe_inner DEFAULT",
+        ] {
+            session.execute(sql).unwrap();
+        }
+    }
+
+    fn rejected() -> usize {
+        PARTITION_CORRELATION_REJECTED_ROWS.with(|rows| rows.replace(0))
+    }
+
+    #[test]
+    fn partitioned_not_exists_discards_only_definitely_false_correlated_prefix_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db =
+            BicDb::open_with_config(dir.path(), DbConfig::default().with_fsync(false)).unwrap();
+        let mut session = SqlSession::new(&mut db);
+        set_up(&mut session);
+        session
+            .execute("INSERT INTO probe_outer VALUES (2,91,91), (1,91,91)")
+            .unwrap();
+        session
+            .execute("INSERT INTO probe_inner VALUES (1,92,92), (3,99,99), (2,100,100), (NULL,5,0)")
+            .unwrap();
+        session.execute("CREATE INDEX ON probe_inner (b)").unwrap();
+        session.execute("CREATE INDEX ON probe_inner (c)").unwrap();
+
+        rejected();
+        let result = session.execute(
+            "SELECT * FROM probe_outer
+             WHERE NOT EXISTS (SELECT 1 FROM probe_inner
+               WHERE probe_inner.a=probe_outer.a AND (probe_inner.b=probe_outer.b+1 OR probe_inner.c=99))
+               AND a<20 AND c=91"
+        ).unwrap();
+        assert_eq!(
+            result.rows,
+            [vec![SqlValue::Int(2), SqlValue::Int(91), SqlValue::Int(91)]]
+        );
+        assert!(
+            rejected() >= 4,
+            "inner copies with a definitely false prefix can be eliminated"
+        );
+    }
+
+    #[test]
+    fn stock_partitioned_not_exists_probes_only_qualifying_outer_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db =
+            BicDb::open_with_config(dir.path(), DbConfig::default().with_fsync(false)).unwrap();
+        let mut session = SqlSession::new(&mut db);
+        for sql in [
+            "create temp table prtx1 (a integer, b integer, c integer) partition by range (a)",
+            "create temp table prtx1_1 partition of prtx1 for values from (1) to (11)",
+            "create temp table prtx1_2 partition of prtx1 for values from (11) to (21)",
+            "create temp table prtx1_3 partition of prtx1 for values from (21) to (31)",
+            "create temp table prtx2 (a integer, b integer, c integer) partition by range (a)",
+            "create temp table prtx2_1 partition of prtx2 for values from (1) to (11)",
+            "create temp table prtx2_2 partition of prtx2 for values from (11) to (21)",
+            "create temp table prtx2_3 partition of prtx2 for values from (21) to (31)",
+            "insert into prtx1 select 1 + i%30, i, i from generate_series(1,1000) i",
+            "insert into prtx2 select 1 + i%30, i, i from generate_series(1,500) i, generate_series(1,10) j",
+            "create index on prtx2 (b)",
+            "create index on prtx2 (c)",
+            "analyze prtx1",
+            "analyze prtx2",
+        ] {
+            session.execute(sql).unwrap();
+        }
+        const QUERY: &str = "select * from prtx1
+            where not exists (select 1 from prtx2
+                              where prtx2.a=prtx1.a and (prtx2.b=prtx1.b+1 or prtx2.c=99))
+              and a<20 and c=91";
+
+        PARTITION_CORRELATED_SCANS.with(|scans| scans.set(0));
+        let result = session.execute(QUERY).unwrap();
+        assert_eq!(
+            result.rows,
+            [vec![SqlValue::Int(2), SqlValue::Int(91), SqlValue::Int(91)]]
+        );
+        assert_eq!(PARTITION_CORRELATED_SCANS.with(|scans| scans.get()), 1);
+
+        // The inner predicate can still throw on a row rejected by the outer
+        // filters. Leave that row to the original executor.
+        session
+            .execute("insert into prtx1 values (2, 2147483647, 0)")
+            .unwrap();
+        assert_eq!(session.execute(QUERY).unwrap_err().sqlstate(), "22003");
+    }
+
+    #[test]
+    fn partitioned_anti_query_does_not_change_ambiguous_where_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db =
+            BicDb::open_with_config(dir.path(), DbConfig::default().with_fsync(false)).unwrap();
+        let mut session = SqlSession::new(&mut db);
+        set_up(&mut session);
+        session
+            .execute("INSERT INTO probe_outer VALUES (2,91,91)")
+            .unwrap();
+        session
+            .execute("INSERT INTO probe_inner VALUES (1,92,92)")
+            .unwrap();
+        let ambiguous = "select * from probe_outer cross join probe_inner
+            where not exists (select 1 from probe_inner i where i.a = probe_outer.a)
+              and a<20";
+        assert_eq!(session.execute(ambiguous).unwrap_err().sqlstate(), "42702");
+    }
+
+    #[test]
+    fn partitioned_exists_retains_null_and_error_order_and_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db =
+            BicDb::open_with_config(dir.path(), DbConfig::default().with_fsync(false)).unwrap();
+        let mut session = SqlSession::new(&mut db);
+        set_up(&mut session);
+        session
+            .execute("INSERT INTO probe_outer VALUES (1, 2147483647, 91)")
+            .unwrap();
+        session
+            .execute("INSERT INTO probe_inner VALUES (2, 0, 0)")
+            .unwrap();
+        let leading = "SELECT * FROM probe_outer o WHERE NOT EXISTS
+             (SELECT 1 FROM probe_inner i WHERE i.a=o.a AND (i.b=o.b+1 OR i.c=99))";
+        let reordered = "SELECT * FROM probe_outer o WHERE NOT EXISTS
+             (SELECT 1 FROM probe_inner i WHERE (i.b=o.b+1 OR i.c=99) AND i.a=o.a)";
+        let independent_local = "SELECT * FROM probe_outer o WHERE NOT EXISTS
+             (SELECT 1 FROM probe_inner i WHERE i.a=o.a AND i.b/(i.c-i.c)=0)";
+
+        rejected();
+        assert_eq!(session.execute(leading).unwrap().rows.len(), 1);
+        assert_eq!(rejected(), 1);
+        assert_eq!(session.execute(reordered).unwrap_err().sqlstate(), "22003");
+        assert_eq!(rejected(), 0);
+        assert_eq!(
+            session.execute(independent_local).unwrap_err().sqlstate(),
+            "22012"
+        );
+        assert_eq!(rejected(), 0);
+
+        session
+            .execute("INSERT INTO probe_inner VALUES (NULL,0,0)")
+            .unwrap();
+        assert_eq!(session.execute(leading).unwrap_err().sqlstate(), "22003");
+        rejected();
+
+        session
+            .execute("CREATE ROLE partition_probe_limited")
+            .unwrap();
+        session
+            .execute("GRANT SELECT ON probe_outer TO partition_probe_limited")
+            .unwrap();
+        session.execute("SET ROLE partition_probe_limited").unwrap();
+        assert_eq!(session.execute(leading).unwrap_err().sqlstate(), "42501");
+        assert_eq!(rejected(), 0);
     }
 }

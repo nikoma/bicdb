@@ -637,6 +637,16 @@ pub(crate) fn pg_class_rows_filtered(
     kinds: Option<&BTreeSet<String>>,
     oids: Option<&BTreeSet<i64>>,
 ) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    pg_class_rows_in_tx(db, None, names, kinds, oids)
+}
+
+pub(crate) fn pg_class_rows_in_tx(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+    names: Option<&BTreeSet<String>>,
+    kinds: Option<&BTreeSet<String>>,
+    oids: Option<&BTreeSet<i64>>,
+) -> Result<Vec<BTreeMap<String, SqlValue>>> {
     let table_oids = table_oids(db);
     let relation_names_for_oids = relation_names_for_oid_filter(&table_oids, oids);
     let oid_filter_is_only_relations = oids.is_some_and(|oids| {
@@ -680,7 +690,7 @@ pub(crate) fn pg_class_rows_filtered(
         .into_iter()
         .collect::<BTreeSet<_>>();
     let privileges = list_privileges(db)?;
-    let catalog_indexes = catalog_indexes(&schemas, db);
+    let catalog_indexes = postgres_catalog_indexes(&schemas, db)?;
     let indexed_collections = catalog_indexes
         .iter()
         .map(|index| index.collection.clone())
@@ -845,6 +855,40 @@ pub(crate) fn pg_class_rows_filtered(
         rows.push(row);
     }
 
+    if catalog_relkind_matches(kinds, "f") {
+        let foreign = crate::foreign_data::load_foreign_catalog(db, transaction)?;
+        for table in &foreign.tables {
+            if !catalog_name_matches(names, &table.name)
+                || oids.is_some_and(|oids| !oids.contains(&table.oid))
+            {
+                continue;
+            }
+            let mut row = pg_class_row(
+                table.oid,
+                &table.name,
+                namespace_oid(&table.schema),
+                Some(table.row_types.row_oid),
+                "f",
+                table.columns.len() as i64,
+                false,
+                false,
+                -1.0,
+                0,
+                false,
+                false,
+                false,
+                SqlValue::Null,
+                SqlValue::Null,
+                0,
+                false,
+                false,
+            );
+            row.insert("relowner".into(), SqlValue::Int(role_oid(&table.owner)));
+            row.insert("relfilenode".into(), SqlValue::Int(0));
+            rows.push(row);
+        }
+    }
+
     if catalog_name_matches(names, "pg_type")
         && catalog_relkind_matches(kinds, "r")
         && oids.is_none_or(|oids| oids.contains(&PG_TYPE_CATALOG_OID))
@@ -858,6 +902,35 @@ pub(crate) fn pg_class_rows_filtered(
             PG_TYPE_CATALOG_COLUMNS.len() as i64,
             false,
             false,
+            -1.0,
+            0,
+            false,
+            false,
+            false,
+            SqlValue::Null,
+            SqlValue::Null,
+            0,
+            false,
+            false,
+        );
+        row.insert("relfilenode".to_string(), SqlValue::Int(0));
+        rows.push(row);
+    }
+
+    if catalog_name_matches(names, crate::stat_activity::NAME)
+        && catalog_relkind_matches(kinds, "v")
+        && oids.is_none_or(|oids| oids.contains(&crate::stat_activity::RELATION_OID))
+        && crate::stat_activity::catalog_identity_available(db)?
+    {
+        let mut row = pg_class_row(
+            crate::stat_activity::RELATION_OID,
+            crate::stat_activity::NAME,
+            namespace_oid("pg_catalog"),
+            Some(crate::stat_activity::ROW_TYPE_OID),
+            "v",
+            crate::stat_activity::COLUMNS.len() as i64,
+            false,
+            true,
             -1.0,
             0,
             false,
@@ -947,7 +1020,10 @@ pub(crate) fn pg_class_rows_filtered(
                 0,
                 false,
                 false,
-                false,
+                table_schema
+                    .partition_of
+                    .as_ref()
+                    .is_some_and(|link| link.primary_index_attached),
                 SqlValue::Null,
                 SqlValue::Null,
                 403,
@@ -974,6 +1050,11 @@ pub(crate) fn pg_class_rows_filtered(
         if oids.is_some_and(|oids| !oids.contains(&oid)) {
             continue;
         }
+        let attached = schema_by_name.get(&index.collection).is_some_and(|schema| {
+            schema.indexes.iter().any(|definition| {
+                definition.name == index.name && definition.partition_parent.is_some()
+            })
+        });
         rows.push(temp_persistence(
             &index.schema_name,
             pg_class_row(
@@ -989,7 +1070,7 @@ pub(crate) fn pg_class_rows_filtered(
                 0,
                 false,
                 false,
-                false,
+                attached,
                 SqlValue::Null,
                 SqlValue::Null,
                 access_method_oid(&index.access_method),
@@ -1490,8 +1571,22 @@ pub(crate) fn pg_attribute_rows_for_attrelid(
     db: &BicDb,
     attrelid: i64,
 ) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    let foreign = crate::foreign_data::load_foreign_catalog(db, None)?;
+    if let Some(table) = foreign.tables.iter().find(|table| table.oid == attrelid) {
+        return Ok(pg_attribute_rows_for_columns(
+            attrelid,
+            table.catalog_columns(),
+        ));
+    }
     if attrelid == PG_TYPE_CATALOG_OID {
         return Ok(pg_type_attribute_rows());
+    }
+    if attrelid == crate::stat_activity::RELATION_OID {
+        return Ok(if crate::stat_activity::catalog_identity_available(db)? {
+            pg_stat_activity_attribute_rows()
+        } else {
+            Vec::new()
+        });
     }
     match catalog_relation_target_for_oid(db, attrelid)? {
         Some(CatalogRelationTarget::Relation(relation)) => pg_attribute_rows_with_grants(
@@ -1577,6 +1672,7 @@ fn index_attribute_columns(db: &BicDb, index_oid: i64) -> Result<Option<Vec<Colu
 
 pub(crate) fn pg_attribute_rows_for_attrelids(
     db: &BicDb,
+    transaction: Option<&Transaction>,
     attrelids: &BTreeSet<i64>,
 ) -> Result<Vec<BTreeMap<String, SqlValue>>> {
     let relation_by_oid = (*table_oids(db))
@@ -1606,10 +1702,20 @@ pub(crate) fn pg_attribute_rows_for_attrelids(
         })
         .collect::<BTreeMap<_, _>>();
 
+    let foreign = crate::foreign_data::load_foreign_catalog(db, transaction)?;
     let mut rows = Vec::new();
     for attrelid in attrelids {
         if *attrelid == PG_TYPE_CATALOG_OID {
             rows.extend(pg_type_attribute_rows());
+        } else if *attrelid == crate::stat_activity::RELATION_OID {
+            if crate::stat_activity::catalog_identity_available(db)? {
+                rows.extend(pg_stat_activity_attribute_rows());
+            }
+        } else if let Some(table) = foreign.tables.iter().find(|table| table.oid == *attrelid) {
+            rows.extend(pg_attribute_rows_for_columns(
+                *attrelid,
+                table.catalog_columns(),
+            ));
         } else if let Some(relation) = relation_by_oid.get(attrelid) {
             let own_schema = match load_schema(db, relation)? {
                 Some(schema) => Some(schema),
@@ -1760,7 +1866,13 @@ pub(crate) fn pg_attribute_rows_for_columns(
                 ("attislocal", SqlValue::Bool(true)),
                 ("attinhcount", SqlValue::Int(0)),
                 ("attcollation", SqlValue::Int(attcollation)),
-                ("attstattarget", SqlValue::Null),
+                (
+                    "attstattarget",
+                    column
+                        .attributes
+                        .statistics_target
+                        .map_or(SqlValue::Null, |target| SqlValue::Int(i64::from(target))),
+                ),
                 ("attacl", SqlValue::Null),
                 ("attoptions", SqlValue::Null),
                 ("attfdwoptions", SqlValue::Null),
@@ -1808,6 +1920,22 @@ fn pg_type_attribute_rows() -> Vec<BTreeMap<String, SqlValue>> {
     std::iter::once(tableoid).chain(columns).collect()
 }
 
+fn pg_stat_activity_attribute_rows() -> Vec<BTreeMap<String, SqlValue>> {
+    crate::stat_activity::COLUMNS
+        .iter()
+        .enumerate()
+        .map(|(index, &(name, pg_type))| {
+            pg_builtin_attribute_row(
+                crate::stat_activity::RELATION_OID,
+                (index + 1) as i64,
+                name,
+                pg_type,
+                false,
+            )
+        })
+        .collect()
+}
+
 fn pg_builtin_attribute_row(
     attrelid: i64,
     attnum: i64,
@@ -1853,10 +1981,16 @@ fn pg_builtin_attribute_row(
     ])
 }
 
-pub(crate) fn pg_attribute_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+pub(crate) fn pg_attribute_rows(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+) -> Result<Vec<BTreeMap<String, SqlValue>>> {
     let schemas = relation_schemas(db)?;
     let table_oids = table_oids(db);
     let mut rows = pg_type_attribute_rows();
+    if crate::stat_activity::catalog_identity_available(db)? {
+        rows.extend(pg_stat_activity_attribute_rows());
+    }
     for collection in catalog_table_names(db) {
         let columns = columns_for_relation(&schemas, &collection);
         let attrelid = *table_oids.get(&collection).unwrap_or(&0);
@@ -1882,6 +2016,13 @@ pub(crate) fn pg_attribute_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlVa
         rows.extend(pg_attribute_rows_for_columns(
             relation_oid,
             composite_attribute_columns(attributes),
+        ));
+    }
+    let foreign = crate::foreign_data::load_foreign_catalog(db, transaction)?;
+    for table in &foreign.tables {
+        rows.extend(pg_attribute_rows_for_columns(
+            table.oid,
+            table.catalog_columns(),
         ));
     }
     Ok(rows)
@@ -1951,36 +2092,49 @@ pub(crate) fn pg_type_rows() -> Vec<BTreeMap<String, SqlValue>> {
             ));
         }
     }
-    let mut pg_type = pg_type_row(
-        "record",
+    rows.extend(pg_builtin_composite_type_rows(
+        "pg_type",
+        PG_TYPE_CATALOG_OID,
         PG_TYPE_ROW_TYPE_OID,
-        0,
         PG_TYPE_ROW_ARRAY_TYPE_OID,
-        false,
-    );
-    pg_type.insert(
-        "typname".to_string(),
-        SqlValue::String("pg_type".to_string()),
-    );
-    pg_type.insert("typtype".to_string(), SqlValue::String("c".to_string()));
-    pg_type.insert("typcategory".to_string(), SqlValue::String("C".to_string()));
-    pg_type.insert("typrelid".to_string(), SqlValue::Int(PG_TYPE_CATALOG_OID));
-    rows.push(pg_type);
-
-    let mut pg_type_array = pg_type_row(
-        "_pg_type",
-        PG_TYPE_ROW_ARRAY_TYPE_OID,
-        PG_TYPE_ROW_TYPE_OID,
-        0,
-        true,
-    );
-    pg_type_array.insert("typalign".to_string(), SqlValue::String("d".to_string()));
-    rows.push(pg_type_array);
+    ));
     rows
 }
 
+fn pg_builtin_composite_type_rows(
+    name: &str,
+    relation_oid: i64,
+    row_oid: i64,
+    array_oid: i64,
+) -> [BTreeMap<String, SqlValue>; 2] {
+    let mut row_type = pg_type_row("record", row_oid, 0, array_oid, false);
+    row_type.insert("typname".to_string(), SqlValue::String(name.to_string()));
+    row_type.insert("typtype".to_string(), SqlValue::String("c".to_string()));
+    row_type.insert("typcategory".to_string(), SqlValue::String("C".to_string()));
+    row_type.insert("typrelid".to_string(), SqlValue::Int(relation_oid));
+
+    let mut array_type = pg_type_row(&format!("_{name}"), array_oid, row_oid, 0, true);
+    array_type.insert("typalign".to_string(), SqlValue::String("d".to_string()));
+    [row_type, array_type]
+}
+
 pub(crate) fn pg_type_rows_for_db(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    pg_type_rows_for_db_in_tx(db, None)
+}
+
+pub(crate) fn pg_type_rows_for_db_in_tx(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+) -> Result<Vec<BTreeMap<String, SqlValue>>> {
     let mut rows = pg_type_rows();
+    if crate::stat_activity::catalog_identity_available(db)? {
+        rows.extend(pg_builtin_composite_type_rows(
+            crate::stat_activity::NAME,
+            crate::stat_activity::RELATION_OID,
+            crate::stat_activity::ROW_TYPE_OID,
+            crate::stat_activity::ARRAY_TYPE_OID,
+        ));
+    }
     let privileges = list_privileges(db)?;
     if let Some(vector_extension) = list_extensions(db)?
         .into_iter()
@@ -2366,6 +2520,25 @@ pub(crate) fn pg_type_rows_for_db(db: &BicDb) -> Result<Vec<BTreeMap<String, Sql
         array_row.insert("typalign".to_string(), SqlValue::String("d".to_string()));
         rows.push(array_row);
     }
+    let foreign = crate::foreign_data::load_foreign_catalog(db, transaction)?;
+    for table in &foreign.tables {
+        let types = &table.row_types;
+        let [mut row, mut array] = pg_builtin_composite_type_rows(
+            &catalog_display_name(&table.name),
+            table.oid,
+            types.row_oid,
+            types.array_oid,
+        );
+        array.insert("typname".into(), SqlValue::String(types.array_name.clone()));
+        for ty in [&mut row, &mut array] {
+            ty.insert(
+                "typnamespace".into(),
+                SqlValue::Int(namespace_oid(&table.schema)),
+            );
+            ty.insert("typowner".into(), SqlValue::Int(role_oid(&table.owner)));
+        }
+        rows.extend([row, array]);
+    }
     Ok(rows)
 }
 
@@ -2687,6 +2860,11 @@ pub(crate) fn pg_array_type_element(array_type: &str) -> Option<&'static str> {
 // These extensions have native implementations in the PostgreSQL frontend.
 const AVAILABLE_POSTGRES_EXTENSIONS: &[(&str, &str, &str)] = &[
     (
+        crate::citext::NAME,
+        crate::citext::VERSION,
+        crate::citext::DESCRIPTION,
+    ),
+    (
         "hstore",
         "1.8",
         "data type for storing sets of (key, value) pairs",
@@ -2698,6 +2876,11 @@ const AVAILABLE_POSTGRES_EXTENSIONS: &[(&str, &str, &str)] = &[
     ),
     ("pgcrypto", "1.4", "cryptographic functions"),
     ("plpgsql", "1.0", "PL/pgSQL procedural language"),
+    (
+        crate::foreign_data::POSTGRES_FDW,
+        crate::foreign_data::POSTGRES_FDW_VERSION,
+        "foreign-data wrapper for remote PostgreSQL servers",
+    ),
     (
         "uuid-ossp",
         "1.1",
@@ -2720,17 +2903,39 @@ fn default_postgres_extension_version(name: &str) -> Option<&'static str> {
         })
 }
 
-pub(crate) fn pg_available_extension_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+pub(crate) fn pg_available_extension_rows(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    use crate::foreign_data::{
+        load_foreign_catalog, load_legacy_postgres_fdw, POSTGRES_FDW, POSTGRES_FDW_VERSION,
+    };
+
     let installed = list_extensions(db)?;
+    let foreign = load_foreign_catalog(db, transaction)?;
+    let postgres_fdw_version = if foreign.postgres_fdw().is_some() {
+        Some(POSTGRES_FDW_VERSION.to_owned())
+    } else {
+        load_legacy_postgres_fdw(db, transaction)?.map(|extension| {
+            extension
+                .version
+                .unwrap_or_else(|| POSTGRES_FDW_VERSION.to_owned())
+        })
+    };
     Ok(AVAILABLE_POSTGRES_EXTENSIONS
         .iter()
         .map(|&(name, version, comment)| {
             let installed_version = if name == "plpgsql" {
                 Some(version)
+            } else if name == POSTGRES_FDW {
+                postgres_fdw_version.as_deref()
             } else {
                 installed
                     .iter()
-                    .find(|entry| entry.name == name)
+                    .find(|entry| {
+                        entry.name == name
+                            && (name != crate::citext::NAME || entry.citext_type.is_some())
+                    })
                     .map(|entry| entry.version.as_deref().unwrap_or(version))
             };
             virtual_row([
@@ -2747,7 +2952,13 @@ pub(crate) fn pg_available_extension_rows(db: &BicDb) -> Result<Vec<BTreeMap<Str
         .collect())
 }
 
-pub(crate) fn pg_extension_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+pub(crate) fn pg_extension_rows(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    use crate::foreign_data::{
+        load_foreign_catalog, load_legacy_postgres_fdw, POSTGRES_FDW, POSTGRES_FDW_VERSION,
+    };
     let mut rows = vec![virtual_row([
         ("oid", SqlValue::Int(PLPGSQL_EXTENSION_OID)),
         ("extname", SqlValue::String("plpgsql".to_string())),
@@ -2758,10 +2969,20 @@ pub(crate) fn pg_extension_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlVa
         ("extconfig", SqlValue::Null),
         ("extcondition", SqlValue::Null),
     ])];
+    let foreign = load_foreign_catalog(db, transaction)?;
+    let installed = foreign.postgres_fdw();
+    let legacy = if installed.is_none() {
+        load_legacy_postgres_fdw(db, transaction)?
+    } else {
+        None
+    };
     rows.extend(
         list_extensions(db)?
             .into_iter()
-            .filter(|extension| !extension.name.eq_ignore_ascii_case("plpgsql"))
+            .filter(|extension| {
+                !extension.name.eq_ignore_ascii_case("plpgsql") && extension.name != POSTGRES_FDW
+            })
+            .chain(legacy)
             .map(|extension| {
                 virtual_row([
                     (
@@ -2769,7 +2990,15 @@ pub(crate) fn pg_extension_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlVa
                         SqlValue::Int(stable_name_hash(90_000, &extension.name)),
                     ),
                     ("extname", SqlValue::String(extension.name.clone())),
-                    ("extowner", SqlValue::Int(10)),
+                    (
+                        "extowner",
+                        SqlValue::Int(
+                            extension
+                                .citext_type
+                                .as_ref()
+                                .map_or(10, |ty| role_oid(&ty.owner)),
+                        ),
+                    ),
                     (
                         "extnamespace",
                         SqlValue::Int(namespace_oid(&extension.schema)),
@@ -2790,7 +3019,95 @@ pub(crate) fn pg_extension_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlVa
                 ])
             }),
     );
+    if let Some((_, extension)) = installed {
+        rows.push(virtual_row([
+            ("oid", SqlValue::Int(stable_name_hash(90_000, POSTGRES_FDW))),
+            ("extname", SqlValue::String(POSTGRES_FDW.into())),
+            ("extowner", SqlValue::Int(role_oid(&extension.owner))),
+            (
+                "extnamespace",
+                SqlValue::Int(namespace_oid(&extension.schema)),
+            ),
+            ("extrelocatable", SqlValue::Bool(false)),
+            ("extversion", SqlValue::String(POSTGRES_FDW_VERSION.into())),
+            ("extconfig", SqlValue::Null),
+            ("extcondition", SqlValue::Null),
+        ]));
+    }
     Ok(rows)
+}
+
+pub(crate) fn append_postgres_fdw_dependencies(
+    db: &BicDb,
+    transaction: Option<&Transaction>,
+    rows: &mut Vec<BTreeMap<String, SqlValue>>,
+) -> Result<()> {
+    use crate::foreign_data::{
+        load_foreign_catalog, POSTGRES_FDW, SERVER_CATALOG_OID, WRAPPER_CATALOG_OID,
+    };
+    let catalog = load_foreign_catalog(db, transaction)?;
+    let Some((wrapper, _)) = catalog.postgres_fdw() else {
+        return Ok(());
+    };
+    let dependency = |classid, oid, refclassid, refobjid, kind: &str| {
+        virtual_row([
+            ("classid", SqlValue::Int(classid)),
+            ("objid", SqlValue::Int(oid)),
+            ("objsubid", SqlValue::Int(0)),
+            ("refclassid", SqlValue::Int(refclassid)),
+            ("refobjid", SqlValue::Int(refobjid)),
+            ("refobjsubid", SqlValue::Int(0)),
+            ("deptype", SqlValue::String(kind.into())),
+        ])
+    };
+    rows.push(dependency(
+        WRAPPER_CATALOG_OID,
+        wrapper.oid,
+        PG_EXTENSION_CATALOG_OID,
+        stable_name_hash(90_000, POSTGRES_FDW),
+        "e",
+    ));
+    rows.extend(
+        catalog
+            .servers
+            .iter()
+            .filter(|server| server.wrapper == POSTGRES_FDW)
+            .map(|server| {
+                dependency(
+                    SERVER_CATALOG_OID,
+                    server.oid,
+                    WRAPPER_CATALOG_OID,
+                    wrapper.oid,
+                    "n",
+                )
+            }),
+    );
+    for table in &catalog.tables {
+        rows.extend([
+            dependency(
+                PG_CLASS_CATALOG_OID,
+                table.oid,
+                SERVER_CATALOG_OID,
+                table.server_oid,
+                "n",
+            ),
+            dependency(
+                PG_TYPE_CATALOG_OID,
+                table.row_types.row_oid,
+                PG_CLASS_CATALOG_OID,
+                table.oid,
+                "i",
+            ),
+            dependency(
+                PG_TYPE_CATALOG_OID,
+                table.row_types.array_oid,
+                PG_TYPE_CATALOG_OID,
+                table.row_types.row_oid,
+                "i",
+            ),
+        ]);
+    }
+    Ok(())
 }
 
 type PgDependRows = std::sync::Arc<Vec<BTreeMap<String, SqlValue>>>;
@@ -2800,7 +3117,7 @@ thread_local! {
     // table's constraint rows (tens of thousands on an ERP schema) and sorts
     // them by text keys; driver foreign-key metadata joins pg_depend in every
     // call.
-    static PG_DEPEND_ROWS_MEMO: std::cell::RefCell<rustc_hash::FxHashMap<u64, ((u64, u64, u64, u64, u64, u64, usize), PgDependRows)>> =
+    static PG_DEPEND_ROWS_MEMO: std::cell::RefCell<rustc_hash::FxHashMap<u64, ((u64, u64, u64, u64, u64, u64, u64, usize), PgDependRows)>> =
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
 }
 
@@ -2816,6 +3133,7 @@ pub(crate) fn pg_depend_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue
         db.collection_generation(USER_TYPE_COLLECTION),
         db.collection_generation(USER_TYPE_OID_COLLECTION),
         db.collection_generation(ROUTINE_COLLECTION),
+        db.collection_generation(EXTENSION_COLLECTION),
         db.index_generation(),
         db.collection_count(),
     );
@@ -2859,6 +3177,22 @@ fn pg_depend_rows_uncached(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>
         ])
     })
     .collect::<Vec<_>>();
+    if let Some(member) =
+        load_extension_schema(db, crate::citext::NAME)?.and_then(|extension| extension.citext_type)
+    {
+        rows.push(virtual_row([
+            ("classid", SqlValue::Int(PG_TYPE_CATALOG_OID)),
+            ("objid", SqlValue::Int(member.oid)),
+            ("objsubid", SqlValue::Int(0)),
+            ("refclassid", SqlValue::Int(PG_EXTENSION_CATALOG_OID)),
+            (
+                "refobjid",
+                SqlValue::Int(stable_name_hash(90_000, crate::citext::NAME)),
+            ),
+            ("refobjsubid", SqlValue::Int(0)),
+            ("deptype", SqlValue::String("e".into())),
+        ]));
+    }
     let dependency_row =
         |classid: i64, objid: i64, objsubid: i64, refclassid: i64, refobjid: i64, deptype: &str| {
             virtual_row([
@@ -3699,6 +4033,9 @@ pub(crate) fn pg_language_oid(language: &str) -> i64 {
 }
 
 pub(crate) const PG_BUILTIN_PROC_ROWS: &[(i64, &str, i64, i64)] = &[
+    (crate::pg_operators::DCBRT_OID, "dcbrt", 701, 1),
+    (1908, "int8shl", 20, 2),
+    (1909, "int8shr", 20, 2),
     // Range subtype difference functions (pg_range.rngsubdiff).
     (205, "float4mi", 700, 2),
     (219, "float8mi", 701, 2),
@@ -3724,6 +4061,10 @@ pub(crate) const PG_BUILTIN_PROC_ROWS: &[(i64, &str, i64, i64)] = &[
     (3721, "prsd_lextype", 2281, 1),
     (3725, "dsimple_init", 2281, 1),
     (3726, "dsimple_lexize", 2281, 4),
+    (3728, "dsynonym_init", 2281, 1),
+    (3729, "dsynonym_lexize", 2281, 4),
+    (3731, "dispell_init", 2281, 1),
+    (3732, "dispell_lexize", 2281, 4),
     (13232, "dsnowball_init", 2281, 1),
     (13233, "dsnowball_lexize", 2281, 4),
     (1000, "current_database", 25, 0),
@@ -3731,6 +4072,15 @@ pub(crate) const PG_BUILTIN_PROC_ROWS: &[(i64, &str, i64, i64)] = &[
     (1002, "version", 25, 0),
     (1023, "bicdb_version", 25, 0),
     (1003, "now", 1184, 0),
+    (3035, crate::runtime::LISTENING_CHANNELS, 25, 0),
+    (1686, crate::pg_keywords::NAME, 2249, 0),
+    (6221, "date_add", 1184, 2),
+    (6222, "date_add", 1184, 3),
+    (6223, "date_subtract", 1184, 2),
+    (6273, "date_subtract", 1184, 3),
+    (939, "generate_series", 1184, 3),
+    (6274, "generate_series", 1184, 4),
+    (6354, "generate_series_timestamp_support", 2281, 1),
     (1598, "random", 701, 0),
     (1599, "setseed", 2278, 1),
     (6212, "random_normal", 701, 2),
@@ -3741,6 +4091,8 @@ pub(crate) const PG_BUILTIN_PROC_ROWS: &[(i64, &str, i64, i64)] = &[
     (1005, "has_table_privilege", 16, 0),
     (1006, "pg_get_constraintdef", 25, 0),
     (1007, "pg_get_indexdef", 25, 0),
+    (3415, "pg_get_statisticsobjdef", 25, 1),
+    (6174, "pg_get_statisticsobjdef_columns", 25, 1),
     (1008, "obj_description", 25, 0),
     (1009, "col_description", 25, 0),
     (1010, "nextval", 20, 0),
@@ -3752,7 +4104,8 @@ pub(crate) const PG_BUILTIN_PROC_ROWS: &[(i64, &str, i64, i64)] = &[
     (1016, "pg_table_is_visible", 16, 0),
     (1017, "pg_type_is_visible", 16, 0),
     (1018, "pg_function_is_visible", 16, 0),
-    (1019, "pg_is_other_temp_schema", 16, 0),
+    (2854, "pg_my_temp_schema", 26, 0),
+    (2855, "pg_is_other_temp_schema", 16, 1),
     (1020, "has_column_privilege", 16, 0),
     (1021, "pg_get_userbyid", 25, 0),
     (1022, "has_type_privilege", 16, 0),
@@ -3901,6 +4254,30 @@ fn pg_proc_rows_uncached(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> 
                 BOOTSTRAP_ROLE_NAME,
                 false,
             );
+            if matches!(oid, 3728 | 3729) {
+                let arguments = if oid == 3728 {
+                    "2281"
+                } else {
+                    "2281 2281 2281 2281"
+                };
+                row.insert("proargtypes".into(), SqlValue::String(arguments.into()));
+                row.insert("prolang".into(), SqlValue::Int(12));
+                row.insert("proisstrict".into(), SqlValue::Bool(true));
+                row.insert("provolatile".into(), SqlValue::String("i".into()));
+            }
+            if matches!(oid, crate::pg_operators::DCBRT_OID | 1908 | 1909) {
+                let arguments = if oid == crate::pg_operators::DCBRT_OID {
+                    "701"
+                } else {
+                    "20 23"
+                };
+                row.insert("proargtypes".into(), SqlValue::String(arguments.into()));
+                row.insert("prolang".into(), SqlValue::Int(12));
+                row.insert("proisstrict".into(), SqlValue::Bool(true));
+                row.insert("provolatile".into(), SqlValue::String("i".into()));
+                row.insert("proparallel".into(), SqlValue::String("s".into()));
+                row.insert("procost".into(), SqlValue::Float(1.0));
+            }
             if let Some(args) = crate::pg_large_objects::functions::argument_oids(oid) {
                 row.insert("proargtypes".into(), SqlValue::String(args.into()));
                 row.insert("prolang".into(), SqlValue::Int(12));
@@ -3915,6 +4292,93 @@ fn pg_proc_rows_uncached(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> 
                 row.insert("proisstrict".into(), SqlValue::Bool(true));
                 row.insert("provolatile".into(), SqlValue::String("v".into()));
                 row.insert("proparallel".into(), SqlValue::String("u".into()));
+            }
+            if oid == 1686 {
+                row.insert("prolang".into(), SqlValue::Int(12));
+                row.insert("procost".into(), SqlValue::Float(10.0));
+                row.insert("prorows".into(), SqlValue::Float(500.0));
+                row.insert("proisstrict".into(), SqlValue::Bool(true));
+                row.insert("proretset".into(), SqlValue::Bool(true));
+                let names = crate::pg_keywords::COLUMNS
+                    .iter()
+                    .map(|(column, _)| *column)
+                    .collect::<Vec<_>>();
+                let types = crate::pg_keywords::COLUMNS
+                    .iter()
+                    .map(|(_, kind)| pg_type_oid_by_name(kind).expect("registered keyword column"))
+                    .collect::<Vec<_>>();
+                row.insert(
+                    "proargnames".into(),
+                    SqlValue::json(serde_json::json!(names)),
+                );
+                row.insert(
+                    "proallargtypes".into(),
+                    SqlValue::json(serde_json::json!(types)),
+                );
+                row.insert(
+                    "proargmodes".into(),
+                    SqlValue::json(serde_json::json!(vec!["o"; names.len()])),
+                );
+            }
+            if matches!(oid, 6221 | 6222 | 6223 | 6273) {
+                row.insert("prolang".into(), SqlValue::Int(12));
+                row.insert("proisstrict".into(), SqlValue::Bool(true));
+                let source = match oid {
+                    6221 => "timestamptz_pl_interval",
+                    6222 => "timestamptz_pl_interval_at_zone",
+                    6223 => "timestamptz_mi_interval",
+                    6273 => "timestamptz_mi_interval_at_zone",
+                    _ => unreachable!("timestamp calendar procedure"),
+                };
+                row.insert("prosrc".into(), SqlValue::String(source.into()));
+                if nargs == 3 {
+                    row.insert(
+                        "proargtypes".into(),
+                        SqlValue::String("1184 1186 25".into()),
+                    );
+                    row.insert("provolatile".into(), SqlValue::String("i".into()));
+                } else {
+                    row.insert("proargtypes".into(), SqlValue::String("1184 1186".into()));
+                }
+            }
+            if matches!(oid, 939 | 6274 | 6354) {
+                row.insert("prolang".into(), SqlValue::Int(12));
+                row.insert("proisstrict".into(), SqlValue::Bool(true));
+                if oid != 939 {
+                    row.insert("provolatile".into(), SqlValue::String("i".into()));
+                }
+                if oid == 6354 {
+                    row.insert("proargtypes".into(), SqlValue::String("2281".into()));
+                } else {
+                    let (arguments, source) = if oid == 6274 {
+                        ("1184 1184 1186 25", "generate_series_timestamptz_at_zone")
+                    } else {
+                        ("1184 1184 1186", "generate_series_timestamptz")
+                    };
+                    row.insert("proargtypes".into(), SqlValue::String(arguments.into()));
+                    row.insert("proretset".into(), SqlValue::Bool(true));
+                    row.insert("prorows".into(), SqlValue::Float(1000.0));
+                    row.insert("prosupport".into(), SqlValue::Int(6354));
+                    row.insert("prosrc".into(), SqlValue::String(source.into()));
+                }
+            }
+            if oid == 3035 {
+                row.insert("prolang".into(), SqlValue::Int(12));
+                row.insert("prorows".into(), SqlValue::Float(10.0));
+                row.insert("proisstrict".into(), SqlValue::Bool(true));
+                row.insert("proretset".into(), SqlValue::Bool(true));
+                row.insert("proparallel".into(), SqlValue::String("r".into()));
+            }
+            if matches!(oid, 2854 | 2855) {
+                row.insert("prolang".into(), SqlValue::Int(12));
+                row.insert("proisstrict".into(), SqlValue::Bool(true));
+                row.insert("provolatile".into(), SqlValue::String("s".into()));
+                if oid == 2854 {
+                    row.insert("proparallel".into(), SqlValue::String("r".into()));
+                } else {
+                    row.insert("proargtypes".into(), SqlValue::String("26".into()));
+                    row.insert("proparallel".into(), SqlValue::String("s".into()));
+                }
             }
             if oid == 2272 {
                 row.insert("proargtypes".into(), SqlValue::String("25 25".into()));
@@ -4206,17 +4670,8 @@ fn pg_proc_rows_uncached(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> 
 }
 
 fn routine_catalog_type_oid(db: &BicDb, pg_type: &str) -> Result<i64> {
-    let (name, array) = pg_type
-        .strip_suffix("[]")
-        .map(|name| (name, true))
-        .unwrap_or((pg_type, false));
-    let (schema_name, name) = name.rsplit_once('.').unwrap_or(("public", name));
-    if let Some(user_type) = load_user_type(db, schema_name, name)? {
-        return Ok(if array {
-            user_type.array_oid
-        } else {
-            user_type.oid
-        });
+    if let Some(user_type) = crate::schema_meta::load_user_type_column_by_name(db, pg_type)? {
+        return Ok(user_type.type_oid());
     }
     // Built-ins retain their registered identity even when a relation uses
     // the same spelling. Other registered types include table composites.
@@ -4823,10 +5278,35 @@ pub(crate) fn column_attrdef_expression(column: &ColumnSchema) -> Result<Option<
             } else {
                 value.to_cell()
             };
-            format!("'{}'::{}", text.replace('\'', "''"), column.pg_type)
+            format!(
+                "'{}'::{}",
+                text.replace('\'', "''"),
+                catalog_default_cast_type(column)
+            )
         }
     };
     Ok(Some(SqlValue::String(expression)))
+}
+
+fn catalog_default_cast_type(column: &ColumnSchema) -> &str {
+    if !matches!(column.pg_type.as_str(), "bit" | "varbit") {
+        return &column.pg_type;
+    }
+    let expression = column
+        .default_expr
+        .as_deref()
+        .and_then(|sql| parse_check_expression(sql).ok());
+    match expression.as_ref().map(unwrap_nested_expr) {
+        Some(Expr::Value(value)) => match &value.value {
+            // A PostgreSQL bit or hex literal starts out as bit even when
+            // the column accepts it as bit varying.
+            Value::SingleQuotedByteStringLiteral(_) | Value::HexStringLiteral(_) => "\"bit\"",
+            Value::SingleQuotedString(_) if column.pg_type == "bit" => "\"bit\"",
+            Value::SingleQuotedString(_) => "bit varying",
+            _ => &column.pg_type,
+        },
+        _ => &column.pg_type,
+    }
 }
 
 pub(crate) fn pg_attrdef_expr(sequence: &str) -> SqlValue {
@@ -4978,7 +5458,15 @@ pub(crate) fn pg_settings_rows() -> Vec<BTreeMap<String, SqlValue>> {
         ("transaction_timeout", "0", "integer"),
     ]
     .into_iter()
-    .map(|(name, setting, vartype)| pg_settings_row(name, setting, vartype))
+    .map(|(name, setting, vartype)| {
+        let mut row = pg_settings_row(name, setting, vartype);
+        if crate::timeout_guc::is_timeout(name) {
+            row.insert("unit".into(), SqlValue::String("ms".into()));
+            row.insert("min_val".into(), SqlValue::String("0".into()));
+            row.insert("max_val".into(), SqlValue::String(i32::MAX.to_string()));
+        }
+        row
+    })
     .chain(
         // Read-only presets describing the server build; drivers read some
         // (max_index_keys) for database metadata.
@@ -5039,8 +5527,61 @@ pub(crate) fn pg_settings_row(
     ])
 }
 
-pub(crate) fn pg_roles_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
-    Ok(list_roles(db)?
+fn pg_setting_array(settings: &BTreeMap<String, String>) -> SqlValue {
+    if settings.is_empty() {
+        return SqlValue::Null;
+    }
+    let entries = settings
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>();
+    sql_string_array_value(&entries)
+}
+
+pub(crate) fn pg_db_role_setting_rows(
+    db: &BicDb,
+    tx: Option<&Transaction>,
+) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    let databases = list_catalog_databases(db, tx)?;
+    let roles = list_catalog_roles(db, tx)?;
+    let row = |database, role, settings: &BTreeMap<String, String>| {
+        virtual_row([
+            ("setdatabase", SqlValue::Int(database)),
+            ("setrole", SqlValue::Int(role)),
+            ("setconfig", pg_setting_array(settings)),
+        ])
+    };
+    let mut rows = Vec::new();
+    for role in &roles {
+        if role.name == BOOTSTRAP_ROLE_NAME && !role.global_settings.is_empty() {
+            rows.push(row(0, 0, &role.global_settings));
+        }
+        if !role.settings.is_empty() {
+            rows.push(row(0, role_oid(&role.name), &role.settings));
+        }
+    }
+    // Use the same database identities as pg_database for catalog joins.
+    for (index, database) in databases.into_iter().enumerate() {
+        let oid = 1 + index as i64;
+        if !database.settings.is_empty() {
+            rows.push(row(oid, 0, &database.settings));
+        }
+        for role in &roles {
+            if let Some(settings) = role.database_settings.get(&database.name) {
+                if !settings.is_empty() {
+                    rows.push(row(oid, role_oid(&role.name), settings));
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
+
+pub(crate) fn pg_roles_rows(
+    db: &BicDb,
+    tx: Option<&Transaction>,
+) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    Ok(list_catalog_roles(db, tx)?
         .into_iter()
         .map(|role| {
             // Authorization treats the bootstrap administrator as superuser
@@ -5065,7 +5606,7 @@ pub(crate) fn pg_roles_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>
                         .map(SqlValue::String)
                         .unwrap_or(SqlValue::Null),
                 ),
-                ("rolconfig", SqlValue::Null),
+                ("rolconfig", pg_setting_array(&role.settings)),
             ])
         })
         .chain(std::iter::once(pg_database_owner_role_row()))
@@ -5092,8 +5633,11 @@ fn pg_database_owner_role_row() -> BTreeMap<String, SqlValue> {
     ])
 }
 
-pub(crate) fn pg_user_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
-    Ok(list_roles(db)?
+pub(crate) fn pg_user_rows(
+    db: &BicDb,
+    tx: Option<&Transaction>,
+) -> Result<Vec<BTreeMap<String, SqlValue>>> {
+    Ok(list_catalog_roles(db, tx)?
         .into_iter()
         .filter(|role| role.can_login)
         .map(|role| {
@@ -5112,7 +5656,7 @@ pub(crate) fn pg_user_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>
                         .map(SqlValue::String)
                         .unwrap_or(SqlValue::Null),
                 ),
-                ("useconfig", SqlValue::Null),
+                ("useconfig", pg_setting_array(&role.settings)),
             ])
         })
         .collect())
@@ -5485,7 +6029,7 @@ pub(crate) fn pg_index_rows_filtered(
         }
     }
 
-    for index in catalog_indexes(&schemas, db) {
+    for index in postgres_catalog_indexes(&schemas, db)? {
         let table_oid = *table_oids.get(&index.collection).unwrap_or(&0);
         let index_oid = secondary_index_oid(&index.schema_name, &index.name);
         if pg_index_filter_matches(
@@ -5496,36 +6040,81 @@ pub(crate) fn pg_index_rows_filtered(
             relation_oids,
             index_oids,
         ) {
-            let definition = catalog_indexdef_string(&index);
-            let executable = catalog_index_is_executable(&schemas, &index);
-            let deferrable = catalog_index_is_deferrable(&schemas, &index);
-            let mut row = pg_index_row(
-                index_oid,
-                table_oid,
-                false,
-                index.unique,
-                index.indkey,
-                index.collations,
-                index_operator_class_oids(&index.access_method, &index.operator_classes),
-                index.indexprs,
-                index.exclusion,
-                index.predicate,
-                definition,
-            );
-            row.insert(
-                "indnullsnotdistinct".into(),
-                SqlValue::Bool(index.nulls_not_distinct),
-            );
-            row.insert("indisvalid".into(), SqlValue::Bool(executable));
-            row.insert("indisready".into(), SqlValue::Bool(executable));
-            if deferrable {
-                row.insert("indimmediate".into(), SqlValue::Bool(false));
-            }
-            rows.push(row);
+            rows.push(pg_secondary_index_row(
+                db, &schemas, index_oid, table_oid, &index,
+            )?);
         }
     }
 
     Ok(rows)
+}
+
+pub(crate) fn pg_secondary_index_row(
+    db: &BicDb,
+    schemas: &[TableSchema],
+    index_oid: i64,
+    table_oid: i64,
+    index: &CatalogIndex,
+) -> Result<BTreeMap<String, SqlValue>> {
+    let mut row = pg_index_row(
+        index_oid,
+        table_oid,
+        false,
+        index.unique,
+        index.indkey.clone(),
+        index.collations.clone(),
+        index_operator_class_oids(&index.access_method, &index.operator_classes),
+        index.indexprs.clone(),
+        index.exclusion,
+        index.predicate.clone(),
+        catalog_indexdef_string(index),
+    );
+    let (valid, ready) = catalog_index_state(db, schemas, index)?;
+    row.insert(
+        "indnullsnotdistinct".into(),
+        SqlValue::Bool(index.nulls_not_distinct),
+    );
+    row.insert("indisvalid".into(), SqlValue::Bool(valid));
+    row.insert("indisready".into(), SqlValue::Bool(ready));
+    if let Some(state) = index.concurrent_state {
+        row.insert("indislive".into(), SqlValue::Bool(state.live));
+    }
+    if catalog_index_is_deferrable(schemas, index) {
+        row.insert("indimmediate".into(), SqlValue::Bool(false));
+    }
+    Ok(row)
+}
+
+fn catalog_index_state(
+    db: &BicDb,
+    schemas: &[TableSchema],
+    index: &CatalogIndex,
+) -> Result<(bool, bool)> {
+    if let Some(state) = index.concurrent_state {
+        return Ok((state.valid, state.ready));
+    }
+    if index.partition_only {
+        if let Some(schema) = schemas
+            .iter()
+            .find(|schema| schema.name == index.collection)
+        {
+            if let Some(definition) = schema
+                .indexes
+                .iter()
+                .find(|definition| definition.name == index.name)
+            {
+                return Ok((
+                    crate::session::partition_indexes::partition_index_tree_is_valid(
+                        db, schema, definition,
+                    )?,
+                    true,
+                ));
+            }
+        }
+        return Ok((false, false));
+    }
+    let executable = catalog_index_is_executable(schemas, index);
+    Ok((executable, executable))
 }
 
 /// A DEFERRABLE unique constraint's index (`pg_index.indimmediate` false).
@@ -5620,7 +6209,7 @@ pub(crate) fn pg_views_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>
 
 pub(crate) fn pg_tables_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
     let schemas = relation_schemas(db)?;
-    let catalog_indexes = catalog_indexes(&schemas, db);
+    let catalog_indexes = postgres_catalog_indexes(&schemas, db)?;
     let triggers = list_triggers(db)?;
     let mut rows = Vec::new();
 
@@ -5717,7 +6306,7 @@ pub(crate) fn pg_indexes_rows_filtered(
         ));
     }
 
-    for index in catalog_indexes(&schemas, db) {
+    for index in postgres_catalog_indexes(&schemas, db)? {
         if !catalog_name_matches(schema_names, &index.schema_name)
             || !catalog_name_matches(table_names, &index.collection)
             || !catalog_name_matches(index_names, &index.name)
@@ -5751,7 +6340,12 @@ pub(crate) fn pg_indexes_rows_filtered(
 /// catalogs must show what the user wrote. Identity (OIDs, lookups) keeps
 /// using the physical name.
 pub(crate) fn catalog_display_name(name: &str) -> String {
-    crate::eval::rewrite_helpers::logical_relation_name(name).unwrap_or_else(|| name.to_string())
+    if name == crate::stat_activity::QUALIFIED_NAME {
+        crate::stat_activity::NAME.into()
+    } else {
+        crate::eval::rewrite_helpers::logical_relation_name(name)
+            .unwrap_or_else(|| name.to_string())
+    }
 }
 
 pub(crate) fn pg_indexes_row(
@@ -5789,7 +6383,7 @@ pub(crate) fn pg_indexdef_for_oid(db: &BicDb, indexrelid: i64) -> Result<Option<
         }
     }
 
-    for index in catalog_indexes(&schemas, db) {
+    for index in postgres_catalog_indexes(&schemas, db)? {
         if secondary_index_oid(&index.schema_name, &index.name) == indexrelid {
             return Ok(Some(catalog_indexdef_string(&index)));
         }
@@ -5817,14 +6411,30 @@ pub(crate) fn pg_indexdef_string(
 }
 
 pub(crate) fn catalog_indexdef_string(index: &CatalogIndex) -> String {
-    let mut definition = pg_indexdef_string(
-        &index.schema_name,
-        &index.name,
-        &index.collection,
-        index.unique,
-        &index.access_method,
-        &index.expression,
-    );
+    let mut definition = if index.partition_only || index.concurrent_state.is_some() {
+        format!(
+            "CREATE {}INDEX {} ON {}{}.{} USING {} ({})",
+            if index.unique { "UNIQUE " } else { "" },
+            pg_partition_key_identifier(&catalog_display_name(&index.name)),
+            if index.partition_only { "ONLY " } else { "" },
+            pg_partition_key_identifier(&index.schema_name),
+            pg_partition_key_identifier(&catalog_display_name(&index.collection)),
+            index.access_method,
+            normalize_index_expression_for_display(&index.expression),
+        )
+    } else {
+        pg_indexdef_string(
+            &index.schema_name,
+            &index.name,
+            &index.collection,
+            index.unique,
+            &index.access_method,
+            &index.expression,
+        )
+    };
+    definition.push_str(&crate::session::partition_indexes::index_include_clause(
+        &index.included_columns,
+    ));
     if index.nulls_not_distinct {
         definition.push_str(" NULLS NOT DISTINCT");
     }
@@ -7182,8 +7792,13 @@ pub(crate) fn postgres_constraints_view_rows_filtered(
             SqlValue::Int(0) | SqlValue::Null => SqlValue::Null,
             value => value,
         };
-        let definition =
-            constraint_definition_value(&constraint, &column_names, &schema_by_oid, &schemas);
+        let definition = constraint_definition_value(
+            &constraint,
+            &column_names,
+            &schema_by_oid,
+            &schemas,
+            false,
+        );
 
         rows.push(virtual_row([
             ("oid", virtual_cell(&constraint, "oid")),
@@ -7448,15 +8063,16 @@ fn constraint_timing_suffix(constraint: &BTreeMap<String, SqlValue>) -> &'static
     }
 }
 
-pub(crate) fn constraint_definition_value(
+fn constraint_definition_value(
     constraint: &BTreeMap<String, SqlValue>,
     column_names: &[String],
     schema_by_oid: &BTreeMap<i64, &TableSchema>,
     schemas: &[TableSchema],
+    postgres_foreign_key: bool,
 ) -> SqlValue {
-    let columns = column_names.join(", ");
+    let columns = || column_names.join(", ");
     match virtual_cell(constraint, "contype").to_cell().as_str() {
-        "p" => SqlValue::String(format!("PRIMARY KEY ({columns})")),
+        "p" => SqlValue::String(format!("PRIMARY KEY ({})", columns())),
         "u" => {
             let nulls_not_distinct = sql_value_i64(&virtual_cell(constraint, "conrelid"))
                 .and_then(|oid| schema_by_oid.get(&oid))
@@ -7477,12 +8093,13 @@ pub(crate) fn constraint_definition_value(
                         == (true, None)
                 });
             SqlValue::String(format!(
-                "UNIQUE{} ({columns}){}",
+                "UNIQUE{} ({}){}",
                 if nulls_not_distinct {
                     " NULLS NOT DISTINCT"
                 } else {
                     ""
                 },
+                columns(),
                 constraint_timing_suffix(constraint)
             ))
         }
@@ -7505,41 +8122,82 @@ pub(crate) fn constraint_definition_value(
             let Some(foreign_schema) = schema_by_oid.get(&foreign_oid) else {
                 return SqlValue::Null;
             };
-            let mut referred_columns = constraint_column_names(
+            let referred_columns = constraint_column_names(
                 schemas,
                 &foreign_schema.name,
                 &virtual_cell(constraint, "confkey"),
             );
+            let (mut names, mut referred_columns) = if postgres_foreign_key {
+                (
+                    column_names
+                        .iter()
+                        .map(|name| pg_quote_ident(name))
+                        .collect(),
+                    referred_columns
+                        .iter()
+                        .map(|name| pg_quote_ident(name))
+                        .collect(),
+                )
+            } else {
+                (column_names.to_vec(), referred_columns)
+            };
             // A temporal key's last columns are its periods.
-            let mut columns = columns;
             if virtual_cell(constraint, "conperiod") == SqlValue::Bool(true) {
-                let mut names = column_names.to_vec();
                 if let Some(period) = names.last_mut() {
                     *period = format!("PERIOD {period}");
                 }
-                columns = names.join(", ");
                 if let Some(period) = referred_columns.last_mut() {
                     *period = format!("PERIOD {period}");
                 }
             }
-            let foreign_name = if foreign_schema.schema_name.eq_ignore_ascii_case("public") {
+            let foreign_name = if postgres_foreign_key {
+                let name = pg_quote_ident(&catalog_display_name(&foreign_schema.name));
+                if foreign_schema.schema_name == "public" {
+                    name
+                } else {
+                    format!("{}.{name}", pg_quote_ident(&foreign_schema.schema_name))
+                }
+            } else if foreign_schema.schema_name.eq_ignore_ascii_case("public") {
                 foreign_schema.name.clone()
             } else {
                 format!("{}.{}", foreign_schema.schema_name, foreign_schema.name)
             };
-            SqlValue::String(format!(
-                "FOREIGN KEY ({columns}) REFERENCES {}({}){}",
+            let mut definition = format!(
+                "FOREIGN KEY ({}) REFERENCES {}({})",
+                names.join(", "),
                 foreign_name,
                 referred_columns.join(", "),
-                constraint_timing_suffix(constraint)
-            ))
+            );
+            if postgres_foreign_key {
+                append_foreign_key_actions(&mut definition, constraint);
+            }
+            definition.push_str(constraint_timing_suffix(constraint));
+            if postgres_foreign_key
+                && virtual_cell(constraint, "convalidated") == SqlValue::Bool(false)
+            {
+                definition.push_str(" NOT VALID");
+            }
+            SqlValue::String(definition)
         }
         "n" => column_names
             .first()
             .map(|column| SqlValue::String(format!("NOT NULL {column}")))
             .unwrap_or(SqlValue::Null),
-        "x" => SqlValue::String(format!("EXCLUDE ({columns})")),
+        "x" => SqlValue::String(format!("EXCLUDE ({})", columns())),
         _ => SqlValue::Null,
+    }
+}
+
+fn append_foreign_key_actions(definition: &mut String, constraint: &BTreeMap<String, SqlValue>) {
+    for (label, field) in [("ON UPDATE", "confupdtype"), ("ON DELETE", "confdeltype")] {
+        let action = match virtual_cell(constraint, field).to_cell().as_str() {
+            "r" => "RESTRICT",
+            "c" => "CASCADE",
+            "n" => "SET NULL",
+            "d" => "SET DEFAULT",
+            _ => continue,
+        };
+        definition.push_str(&format!(" {label} {action}"));
     }
 }
 
@@ -7593,10 +8251,8 @@ pub(crate) fn pg_constraint_definition_for_oid(
     let Some(schema) = schema_by_oid.get(&table_oid) else {
         return Ok(None);
     };
-    if matches!(
-        virtual_cell(&constraint, "contype").to_cell().as_str(),
-        "x" | "p" | "u"
-    ) {
+    let kind = virtual_cell(&constraint, "contype").to_cell();
+    if matches!(kind.as_str(), "x" | "p" | "u") {
         let name = virtual_cell(&constraint, "conname").to_cell();
         if let Some(ConstraintSchema::Exclusion {
             access_method,
@@ -7628,28 +8284,21 @@ pub(crate) fn pg_constraint_definition_for_oid(
     }
     let columns =
         constraint_column_names(&schemas, &schema.name, &virtual_cell(&constraint, "conkey"));
-    let SqlValue::String(mut definition) =
-        constraint_definition_value(&constraint, &columns, &schema_by_oid, &schemas)
-    else {
+    let postgres = matches!(kind.as_str(), "c" | "f") && !oracle::is_oracle_database(db)?;
+    let SqlValue::String(mut definition) = constraint_definition_value(
+        &constraint,
+        &columns,
+        &schema_by_oid,
+        &schemas,
+        kind == "f" && postgres,
+    ) else {
         return Ok(None);
     };
-    let kind = virtual_cell(&constraint, "contype").to_cell();
-    if kind == "c" && !oracle::is_oracle_database(db)? {
+    if kind == "c" && postgres {
         definition = pg_format_catalog_check_definition(definition, &constraint, pretty);
     }
-    if kind == "f" {
-        for (label, field) in [("ON UPDATE", "confupdtype"), ("ON DELETE", "confdeltype")] {
-            let action = match virtual_cell(&constraint, field).to_cell().as_str() {
-                "r" => Some("RESTRICT"),
-                "c" => Some("CASCADE"),
-                "n" => Some("SET NULL"),
-                "d" => Some("SET DEFAULT"),
-                _ => None,
-            };
-            if let Some(action) = action {
-                definition.push_str(&format!(" {label} {action}"));
-            }
-        }
+    if kind == "f" && !postgres {
+        append_foreign_key_actions(&mut definition, &constraint);
     }
     Ok(Some(definition))
 }
@@ -8348,9 +8997,9 @@ pub(crate) fn postgres_indexes_view_rows_filtered(
         }));
     }
 
-    for index in catalog_indexes(&schemas, db) {
+    for index in postgres_catalog_indexes(&schemas, db)? {
         let identifier = format!("{}.{}", index.schema_name, index.name);
-        let valid = catalog_index_is_executable(&schemas, &index);
+        let (valid, _) = catalog_index_state(db, &schemas, &index)?;
         let exclusion = index.exclusion;
         let expression = index.indexprs.is_some();
         let partial = index.predicate.is_some();
@@ -8378,7 +9027,9 @@ pub(crate) fn postgres_indexes_view_rows_filtered(
             access_method: index.access_method.clone(),
             unique: index.unique,
             valid,
-            partitioned: false,
+            partitioned: schemas
+                .iter()
+                .any(|schema| schema.name == index.collection && schema.partitioning.is_some()),
             exclusion,
             expression,
             partial,
@@ -8554,8 +9205,9 @@ pub(crate) fn graph_edge_rows(db: &BicDb) -> Vec<BTreeMap<String, SqlValue>> {
 
 pub(crate) fn pg_inherits_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlValue>>> {
     let table_oids = table_oids(db);
+    let schemas = list_schemas(db)?;
     let mut rows = Vec::new();
-    for schema in list_schemas(db)? {
+    for schema in &schemas {
         let Some(child_oid) = table_oids.get(&schema.name) else {
             continue;
         };
@@ -8598,6 +9250,22 @@ pub(crate) fn pg_inherits_rows(db: &BicDb) -> Result<Vec<BTreeMap<String, SqlVal
         let Some(parent_oid) = table_oids.get(&partition_of.parent_table) else {
             continue;
         };
+        if partition_of.primary_index_attached
+            && schemas
+                .iter()
+                .find(|parent| parent.name == partition_of.parent_table)
+                .is_some_and(|parent| {
+                    let columns = primary_key_columns_for_schema(parent);
+                    !columns.is_empty() && primary_key_columns_for_schema(schema) == columns
+                })
+        {
+            rows.push(virtual_row([
+                ("inhrelid", SqlValue::Int(primary_index_oid(*child_oid))),
+                ("inhparent", SqlValue::Int(primary_index_oid(*parent_oid))),
+                ("inhseqno", SqlValue::Int(1)),
+                ("inhdetachpending", SqlValue::Bool(false)),
+            ]));
+        }
         rows.push(virtual_row([
             ("inhrelid", SqlValue::Int(*child_oid)),
             ("inhparent", SqlValue::Int(*parent_oid)),
@@ -8692,8 +9360,7 @@ pub(crate) fn pg_class_row(
     // `relname` is what a user reads and what tools filter on, so it carries
     // the logical name. Everything below keeps using the physical `name`: OIDs
     // are derived from it, and changing that would change object identity.
-    let display_name = crate::eval::rewrite_helpers::logical_relation_name(name)
-        .unwrap_or_else(|| name.to_string());
+    let display_name = catalog_display_name(name);
     virtual_row([
         ("oid", SqlValue::Int(oid)),
         ("relname", SqlValue::String(display_name)),
@@ -8711,7 +9378,10 @@ pub(crate) fn pg_class_row(
         ("reloftype", SqlValue::Int(0)),
         ("relowner", SqlValue::Int(10)),
         ("relam", SqlValue::Int(relam)),
-        ("relfilenode", SqlValue::Int(oid)),
+        (
+            "relfilenode",
+            SqlValue::Int(if relkind == "I" { 0 } else { oid }),
+        ),
         ("reltablespace", SqlValue::Int(0)),
         ("relpages", SqlValue::Int(0)),
         ("reltuples", SqlValue::Float(reltuples)),
@@ -8754,25 +9424,35 @@ pub(crate) fn pg_index_row(
     indpred: Option<String>,
     indexdef: String,
 ) -> BTreeMap<String, SqlValue> {
-    let indoption = parse_statements(&indexdef)
+    let parsed = create_index_without_only(&indexdef);
+    let index = parse_statements(parsed.as_deref().unwrap_or(&indexdef))
         .ok()
         .and_then(|statements| statements.into_iter().next())
         .and_then(|statement| match statement {
-            Statement::CreateIndex(index) => Some(
-                index
-                    .columns
-                    .into_iter()
-                    .map(|column| {
-                        let descending = column.column.options.asc == Some(false);
-                        let nulls_first = column.column.options.nulls_first.unwrap_or(descending);
-                        i64::from(descending) | (i64::from(nulls_first) << 1)
-                    })
-                    .collect::<Vec<_>>(),
-            ),
+            Statement::CreateIndex(index) => Some(index),
             _ => None,
+        });
+    let key_count = index.as_ref().map_or(indkey.len(), |index| {
+        if index.columns.len() + index.include.len() == indkey.len() {
+            index.columns.len()
+        } else {
+            indkey.len()
+        }
+    });
+    let indoption = index
+        .map(|index| {
+            index
+                .columns
+                .into_iter()
+                .map(|column| {
+                    let descending = column.column.options.asc == Some(false);
+                    let nulls_first = column.column.options.nulls_first.unwrap_or(descending);
+                    i64::from(descending) | (i64::from(nulls_first) << 1)
+                })
+                .collect::<Vec<_>>()
         })
-        .filter(|options| options.len() == indkey.len())
-        .unwrap_or_else(|| vec![0; indkey.len()])
+        .filter(|options| options.len() == key_count)
+        .unwrap_or_else(|| vec![0; key_count])
         .iter()
         .map(i64::to_string)
         .collect::<Vec<_>>()
@@ -8799,10 +9479,7 @@ pub(crate) fn pg_index_row(
             "indnatts",
             SqlValue::Int(indkey.split_whitespace().count() as i64),
         ),
-        (
-            "indnkeyatts",
-            SqlValue::Int(indkey.split_whitespace().count() as i64),
-        ),
+        ("indnkeyatts", SqlValue::Int(key_count as i64)),
         ("indisunique", SqlValue::Bool(indisunique)),
         ("indnullsnotdistinct", SqlValue::Bool(false)),
         ("indisprimary", SqlValue::Bool(indisprimary)),
@@ -9164,6 +9841,7 @@ pub(crate) fn index_expression_for_columns(columns: &[String]) -> String {
 }
 
 pub(crate) struct CatalogIndex {
+    concurrent_state: Option<bicdb_core::PagedConcurrentIndexCatalogState>,
     pub(crate) nulls_not_distinct: bool,
     pub(crate) name: String,
     pub(crate) collection: String,
@@ -9176,6 +9854,8 @@ pub(crate) struct CatalogIndex {
     pub(crate) collations: Vec<i64>,
     pub(crate) operator_classes: Vec<String>,
     pub(crate) indexprs: Option<String>,
+    pub(crate) partition_only: bool,
+    pub(crate) included_columns: Vec<String>,
     pub(crate) exclusion: bool,
     pub(crate) predicate: Option<String>,
 }
@@ -9224,6 +9904,100 @@ pub(crate) fn default_index_opclass_oids(
         .collect()
 }
 
+pub(crate) fn postgres_catalog_indexes(
+    schemas: &[TableSchema],
+    db: &BicDb,
+) -> Result<Vec<CatalogIndex>> {
+    let mut indexes = catalog_indexes(schemas, db);
+    let managed =
+        db.paged_concurrent_sql_indexes(schemas.iter().map(|schema| schema.name.as_str()))?;
+    if managed.is_empty() {
+        return Ok(indexes);
+    }
+    let schemas_by_name = schemas
+        .iter()
+        .map(|schema| (schema.name.as_str(), schema))
+        .collect::<BTreeMap<_, _>>();
+    for index in managed {
+        let schema = schemas_by_name
+            .get(index.definition.collection.as_str())
+            .copied();
+        validate_concurrent_sql_index_identity(&index, schema)?;
+        let schema = schema.expect("checked bound relation identity");
+        if index.definition.kind != IndexKind::BTree
+            || index.definition.fields.is_empty()
+            || index.definition.exclusion.is_some()
+            || index.definition.predicate.is_some()
+        {
+            return Err(SqlError::InvalidSql(
+                "concurrent SQL index has an unsupported catalog definition".into(),
+            ));
+        }
+        let mut columns = Vec::with_capacity(index.definition.fields.len());
+        let mut operator_classes = Vec::with_capacity(index.definition.fields.len());
+        for field in &index.definition.fields {
+            let IndexField::MetadataPath(path) = field else {
+                return Err(SqlError::InvalidSql(
+                    "concurrent SQL index key is not a column".into(),
+                ));
+            };
+            let [key] = path.as_slice() else {
+                return Err(SqlError::InvalidSql(
+                    "concurrent SQL index key is not a column".into(),
+                ));
+            };
+            let column = schema
+                .column(key)
+                .filter(|column| column.name == *key)
+                .ok_or_else(|| {
+                    SqlError::InvalidSql("concurrent SQL index lost its bound key column".into())
+                })?;
+            let opclass =
+                pg_default_opclass_for_type(db, "btree", &column.pg_type)?.ok_or_else(|| {
+                    SqlError::InvalidSql(
+                        "concurrent SQL index key has no default B-tree class".into(),
+                    )
+                })?;
+            columns.push(column.name.clone());
+            operator_classes.push(opclass.name.to_string());
+        }
+        let same_name = |candidate: &CatalogIndex| {
+            candidate.schema_name == index.identity.schema_name
+                && candidate.name == index.identity.index_name
+        };
+        if indexes.iter().any(same_name) {
+            return Err(SqlError::InvalidSql(
+                "concurrent SQL index has a duplicate catalog name".into(),
+            ));
+        }
+        indexes.push(CatalogIndex {
+            concurrent_state: Some(index.state),
+            nulls_not_distinct: index.definition.nulls_not_distinct,
+            name: index.identity.index_name,
+            collection: schema.name.clone(),
+            schema_name: index.identity.schema_name,
+            unique: index.definition.unique,
+            access_method: "btree".into(),
+            expression: columns
+                .iter()
+                .map(|name| pg_partition_key_identifier(name))
+                .collect::<Vec<_>>()
+                .join(", "),
+            relnatts: columns.len() as i64,
+            indkey: constraint_attnums(schemas, &schema.name, &columns),
+            collations: constraint_collation_oids(schemas, &schema.name, &columns),
+            operator_classes,
+            indexprs: None,
+            partition_only: false,
+            included_columns: Vec::new(),
+            exclusion: false,
+            predicate: None,
+        });
+    }
+    indexes.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(indexes)
+}
+
 pub(crate) fn catalog_indexes(schemas: &[TableSchema], db: &BicDb) -> Vec<CatalogIndex> {
     let executable = db
         .index_definitions()
@@ -9252,6 +10026,7 @@ pub(crate) fn catalog_indexes(schemas: &[TableSchema], db: &BicDb) -> Vec<Catalo
                 continue;
             };
             indexes.push(CatalogIndex {
+                concurrent_state: None,
                 nulls_not_distinct: definition.nulls_not_distinct,
                 name: name.clone(),
                 collection: schema.name.clone(),
@@ -9264,6 +10039,8 @@ pub(crate) fn catalog_indexes(schemas: &[TableSchema], db: &BicDb) -> Vec<Catalo
                 collations: constraint_collation_oids(schemas, &schema.name, columns),
                 operator_classes: Vec::new(),
                 indexprs: None,
+                partition_only: false,
+                included_columns: Vec::new(),
                 exclusion: false,
                 predicate: constraint
                     .unique_null_policy()
@@ -9292,6 +10069,7 @@ pub(crate) fn catalog_indexes(schemas: &[TableSchema], db: &BicDb) -> Vec<Catalo
                     })
                     .collect::<Vec<_>>();
                 indexes.push(CatalogIndex {
+                    concurrent_state: None,
                     nulls_not_distinct: false,
                     name: index.name.clone(),
                     collection: schema.name.clone(),
@@ -9304,6 +10082,8 @@ pub(crate) fn catalog_indexes(schemas: &[TableSchema], db: &BicDb) -> Vec<Catalo
                     indkey,
                     collations: index.collations.clone(),
                     operator_classes: index.operator_classes.clone(),
+                    partition_only: false,
+                    included_columns: Vec::new(),
                     exclusion: false,
                     // A partial index keeps its predicate however its keys
                     // are stored (`pg_index.indpred`, the driver's
@@ -9312,8 +10092,60 @@ pub(crate) fn catalog_indexes(schemas: &[TableSchema], db: &BicDb) -> Vec<Catalo
                 });
                 continue;
             }
+            if index.partition_only {
+                let key_columns = index
+                    .source_expressions
+                    .iter()
+                    .map(|source| {
+                        let ident = Parser::new(&PostgreSqlDialect {})
+                            .try_with_sql(source)
+                            .ok()
+                            .and_then(|mut parser| parser.parse_expr().ok());
+                        match ident.as_ref().map(unwrap_nested_expr) {
+                            Some(Expr::Identifier(ident)) => {
+                                attnum_for_column(schemas, &schema.name, &ident_value(ident))
+                                    .unwrap_or(0)
+                            }
+                            _ => 0,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let indexprs = key_columns
+                    .iter()
+                    .zip(&index.source_expressions)
+                    .filter_map(|(attnum, expr)| (*attnum == 0).then_some(expr.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut indkey = key_columns;
+                indkey.extend(constraint_attnums(
+                    schemas,
+                    &schema.name,
+                    &index.included_columns,
+                ));
+                indexes.push(CatalogIndex {
+                    concurrent_state: None,
+                    nulls_not_distinct: false,
+                    name: index.name.clone(),
+                    collection: schema.name.clone(),
+                    schema_name: schema.schema_name.clone(),
+                    unique: index.unique,
+                    access_method: index.access_method.clone(),
+                    expression: index.expression.clone(),
+                    relnatts: indkey.len() as i64,
+                    indkey,
+                    collations: index.collations.clone(),
+                    operator_classes: index.operator_classes.clone(),
+                    indexprs: (!indexprs.is_empty()).then_some(indexprs),
+                    partition_only: true,
+                    included_columns: index.included_columns.clone(),
+                    exclusion: false,
+                    predicate: index.predicate.clone(),
+                });
+                continue;
+            }
             if index.metadata_only {
                 indexes.push(CatalogIndex {
+                    concurrent_state: None,
                     nulls_not_distinct: false,
                     name: index.name.clone(),
                     collection: schema.name.clone(),
@@ -9326,6 +10158,8 @@ pub(crate) fn catalog_indexes(schemas: &[TableSchema], db: &BicDb) -> Vec<Catalo
                     collations: index.collations.clone(),
                     operator_classes: index.operator_classes.clone(),
                     indexprs: Some(index.expression.clone()),
+                    partition_only: false,
+                    included_columns: Vec::new(),
                     exclusion: false,
                     predicate: None,
                 });
@@ -9337,7 +10171,24 @@ pub(crate) fn catalog_indexes(schemas: &[TableSchema], db: &BicDb) -> Vec<Catalo
                 continue;
             };
             let full_text = definition.kind == IndexKind::FullText;
+            let mut indkey = if full_text {
+                vec![0]
+            } else {
+                definition
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        index_field_attnum(schemas, &definition.collection, field).unwrap_or(0)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            indkey.extend(constraint_attnums(
+                schemas,
+                &schema.name,
+                &index.included_columns,
+            ));
             indexes.push(CatalogIndex {
+                concurrent_state: None,
                 nulls_not_distinct: definition.nulls_not_distinct,
                 name: index.name.clone(),
                 collection: definition.collection.clone(),
@@ -9345,26 +10196,14 @@ pub(crate) fn catalog_indexes(schemas: &[TableSchema], db: &BicDb) -> Vec<Catalo
                 unique: definition.unique,
                 access_method: index.access_method.clone(),
                 expression: index.expression.clone(),
-                relnatts: if full_text {
-                    1
-                } else {
-                    definition.fields.len() as i64
-                },
-                indkey: if full_text {
-                    vec![0]
-                } else {
-                    definition
-                        .fields
-                        .iter()
-                        .map(|field| {
-                            index_field_attnum(schemas, &definition.collection, field).unwrap_or(0)
-                        })
-                        .collect()
-                },
+                relnatts: indkey.len() as i64,
+                indkey,
                 collations: index.collations.clone(),
                 operator_classes: index.operator_classes.clone(),
                 indexprs: (full_text || definition.fields.iter().any(index_field_is_expression))
                     .then(|| index.expression.clone()),
+                partition_only: false,
+                included_columns: index.included_columns.clone(),
                 exclusion: false,
                 predicate: index.predicate.clone(),
             });
@@ -9383,6 +10222,7 @@ pub(crate) fn catalog_indexes(schemas: &[TableSchema], db: &BicDb) -> Vec<Catalo
             };
             let columns = exclusion_constraint_columns(equal_columns, range);
             indexes.push(CatalogIndex {
+                concurrent_state: None,
                 nulls_not_distinct: false,
                 name: name.clone(),
                 collection: schema.name.clone(),
@@ -9400,6 +10240,8 @@ pub(crate) fn catalog_indexes(schemas: &[TableSchema], db: &BicDb) -> Vec<Catalo
                         .is_none()
                         .then(|| exclusion_range_expression(range))
                 }),
+                partition_only: false,
+                included_columns: Vec::new(),
                 exclusion: true,
                 predicate: predicate.clone(),
             });

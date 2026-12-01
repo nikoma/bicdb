@@ -6,6 +6,7 @@ use crate::*;
 
 pub(crate) fn eval_privilege_function_value(
     db: &BicDb,
+    transaction: Option<&Transaction>,
     name: &str,
     args: &[SqlValue],
     session_gucs: &HashMap<String, String>,
@@ -68,6 +69,7 @@ pub(crate) fn eval_privilege_function_value(
         | "has_server_privilege"
         | "pg_catalog.has_server_privilege" => Ok(Some(crate::foreign_data::has_privilege_value(
             db,
+            transaction,
             name,
             args,
             &current_user_from_gucs(session_gucs),
@@ -218,6 +220,15 @@ fn partition_ancestor_oid_argument(db: &BicDb, value: &SqlValue) -> Result<Optio
         return Ok(Some(oid));
     }
     resolve_regclass_oid(db, value.to_cell().trim())
+}
+
+/// Result types shared by PostgreSQL projection typing and Describe.
+pub(crate) fn temp_schema_function_pg_type(name: &str, arity: usize) -> Option<&'static str> {
+    match (name.strip_prefix("pg_catalog.").unwrap_or(name), arity) {
+        ("pg_my_temp_schema", 0) => Some("oid"),
+        ("pg_is_other_temp_schema", 1) => Some("bool"),
+        _ => None,
+    }
 }
 
 pub(crate) fn eval_db_catalog_function_value_with_engine(
@@ -416,17 +427,20 @@ pub(crate) fn eval_db_catalog_function_value_with_engine(
                 bicdb_core::unix_micros_to_scn(micros) as i64
             )));
         }
+        "pg_relation_size" | "pg_table_size" | "pg_total_relation_size" | "pg_indexes_size" => {
+            return pg_relation_storage_size(db, bare_name, args, session_gucs).map(Some);
+        }
         // Disk space of the connected database (its data directory). Each
         // database is its own store, so another database's size is not
         // visible from here.
         "pg_database_size" => {
             require_arg_count(bare_name, args, 1)?;
+            let current = session_gucs
+                .map(current_database_from_gucs)
+                .unwrap_or_else(|| "bicdb".to_string());
             match &args[0] {
                 SqlValue::Null => return Ok(Some(SqlValue::Null)),
                 SqlValue::String(requested) => {
-                    let current = session_gucs
-                        .map(current_database_from_gucs)
-                        .unwrap_or_else(|| "bicdb".to_string());
                     if *requested != current {
                         return Err(SqlError::data_exception(
                             "3D000",
@@ -435,7 +449,29 @@ pub(crate) fn eval_db_catalog_function_value_with_engine(
                         ));
                     }
                 }
-                _ => {}
+                value @ SqlValue::Int(_) => {
+                    let oid = i64::from(oid_value(value)?);
+                    let database = pg_database_rows(db)?.into_iter().find(|row| {
+                        matches!(row.get("oid"), Some(SqlValue::Int(candidate)) if *candidate == oid)
+                    });
+                    let Some(database) = database else {
+                        return Err(SqlError::undefined_object(format!(
+                            "database with OID {oid} does not exist"
+                        )));
+                    };
+                    if !matches!(database.get("datname"), Some(SqlValue::String(name)) if *name == current)
+                    {
+                        return Err(SqlError::Unsupported(
+                            "pg_database_size requires access to the connected database's storage"
+                                .to_string(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(SqlError::undefined_function(
+                        "pg_database_size expects a database name or OID",
+                    ));
+                }
             }
             return Ok(Some(SqlValue::Int(
                 i64::try_from(directory_size_bytes(db.data_path())).unwrap_or(i64::MAX),
@@ -1297,6 +1333,29 @@ pub(crate) fn eval_db_catalog_function_value_with_engine(
             };
             Ok(Some(SqlValue::String(formatted)))
         }
+        "pg_my_temp_schema" | "pg_catalog.pg_my_temp_schema" if args.is_empty() => {
+            let Some(name) = crate::search_path::active_temp_schema() else {
+                return Ok(Some(SqlValue::Int(0)));
+            };
+            let oid =
+                load_namespace(db, &name)?.map_or(0, |namespace| namespace_oid(&namespace.name));
+            Ok(Some(SqlValue::Int(oid)))
+        }
+        "pg_is_other_temp_schema" | "pg_catalog.pg_is_other_temp_schema" if args.len() == 1 => {
+            if matches!(args[0], SqlValue::Null) {
+                return Ok(Some(SqlValue::Null));
+            }
+            let Some(oid) = sql_value_i64(&args[0]) else {
+                return Ok(None);
+            };
+            let own = crate::search_path::active_temp_schema();
+            let other = list_namespaces(db)?.iter().any(|namespace| {
+                crate::search_path::is_temp_schema(&namespace.name)
+                    && own.as_deref() != Some(namespace.name.as_str())
+                    && namespace_oid(&namespace.name) == oid
+            });
+            Ok(Some(SqlValue::Bool(other)))
+        }
         "to_regnamespace" | "pg_catalog.to_regnamespace" => {
             require_arg_count("to_regnamespace", args, 1)?;
             if matches!(args.first(), Some(SqlValue::Null) | None) {
@@ -1339,6 +1398,26 @@ pub(crate) fn eval_db_catalog_function_value_with_engine(
             )?
             .unwrap_or(SqlValue::Null);
             Ok(Some(formatted))
+        }
+        "pg_get_statisticsobjdef"
+        | "pg_catalog.pg_get_statisticsobjdef"
+        | "pg_get_statisticsobjdef_columns"
+        | "pg_catalog.pg_get_statisticsobjdef_columns" => {
+            require_arg_count(bare_name, args, 1)?;
+            if matches!(args[0], SqlValue::Null) {
+                return Ok(Some(SqlValue::Null));
+            }
+            let value = cast_value_to_pg_type(args[0].clone(), "oid")?;
+            let oid = sql_value_i64(&value)
+                .ok_or_else(|| SqlError::cannot_coerce("statistics definition requires an oid"))?;
+            let definition = crate::stats_ext::statistics_definition_for_oid(
+                db,
+                oid,
+                bare_name == "pg_get_statisticsobjdef_columns",
+            )?;
+            Ok(Some(
+                definition.map(SqlValue::String).unwrap_or(SqlValue::Null),
+            ))
         }
         "pg_get_constraintdef" | "pg_catalog.pg_get_constraintdef" => {
             if !(1..=2).contains(&args.len()) {
@@ -1482,7 +1561,9 @@ pub(crate) fn eval_db_catalog_function_value_with_engine(
         "pg_get_partkeydef" | "pg_catalog.pg_get_partkeydef" => {
             Ok(Some(pg_get_partkeydef(db, args)?))
         }
-        "pg_get_viewdef" | "pg_catalog.pg_get_viewdef" => Ok(Some(pg_get_viewdef(db, args)?)),
+        "pg_get_viewdef" | "pg_catalog.pg_get_viewdef" => {
+            Ok(Some(pg_get_viewdef(db, args, session_gucs)?))
+        }
         "pg_get_function_arguments" | "pg_catalog.pg_get_function_arguments" => {
             Ok(Some(pg_get_function_arguments(db, args, true)?))
         }
@@ -1498,6 +1579,201 @@ pub(crate) fn eval_db_catalog_function_value_with_engine(
         }
         _ => Ok(None),
     }
+}
+
+fn pg_relation_storage_size(
+    db: &BicDb,
+    function: &str,
+    args: &[SqlValue],
+    session_gucs: Option<&HashMap<String, String>>,
+) -> Result<SqlValue> {
+    let relation_size = function == "pg_relation_size";
+    if args.len() != 1 && !(relation_size && args.len() == 2) {
+        return Err(SqlError::undefined_function(if relation_size {
+            "pg_relation_size expects one or two arguments".to_string()
+        } else {
+            format!("{function} expects one argument")
+        }));
+    }
+    if args.iter().any(|value| matches!(value, SqlValue::Null)) {
+        return Ok(SqlValue::Null);
+    }
+    let oid = i64::from(oid_value(&resolve_oid_alias_value(
+        db,
+        "regclass",
+        args[0].clone(),
+    )?)?);
+    let unsupported = || {
+        SqlError::Unsupported(format!(
+            "{function} requires a relation with individually measured storage"
+        ))
+    };
+    let postgres_profile = session_gucs
+        .and_then(|gucs| gucs.get("bicdb.sql_profile"))
+        .is_none_or(|profile| profile == oracle::POSTGRES_PROFILE)
+        && !oracle::is_oracle_database(db)?;
+    let (relation, partitioned_index) = match catalog_relation_target_for_oid(db, oid)? {
+        Some(CatalogRelationTarget::Relation(relation)) => (relation, false),
+        Some(_) => return Err(unsupported()),
+        None => {
+            if virtual_catalog_name_for_oid(oid).is_some() {
+                return Err(unsupported());
+            }
+            let oids = BTreeSet::from([oid]);
+            let rows = pg_class_rows_filtered(db, None, None, Some(&oids))?;
+            let [row] = rows.as_slice() else {
+                return if rows.is_empty() {
+                    Ok(SqlValue::Null)
+                } else {
+                    Err(unsupported())
+                };
+            };
+            if !postgres_profile
+                || !matches!(row.get("relkind"), Some(SqlValue::String(kind)) if kind == "I")
+            {
+                return Err(unsupported());
+            }
+            let indexes = pg_index_rows_filtered(db, None, None, Some(&oids))?;
+            let [index] = indexes.as_slice() else {
+                return Err(unsupported());
+            };
+            let Some(SqlValue::Int(parent_oid)) = index.get("indrelid") else {
+                return Err(unsupported());
+            };
+            let Some(CatalogRelationTarget::Relation(parent)) =
+                catalog_relation_target_for_oid(db, *parent_oid)?
+            else {
+                return Err(unsupported());
+            };
+            (parent, true)
+        }
+    };
+    let role = session_gucs
+        .map(rls_check_user_from_gucs)
+        .unwrap_or_else(current_role_name);
+    // As with pg_class relation statistics, keep another tenant's storage
+    // footprint private when the current role cannot read that relation.
+    if !role_has_table_privilege(db, &role, &relation, "SELECT")? {
+        return Ok(SqlValue::Null);
+    }
+    if relation_size {
+        if let Some(fork) = args.get(1) {
+            match fork.to_cell().as_str() {
+                // The shared allocator and visibility state are not per-relation forks.
+                "fsm" | "vm" | "init" => return Ok(SqlValue::Int(0)),
+                "main" => {}
+                _ => {
+                    return Err(SqlError::coded(
+                        "22023",
+                        "invalid fork name",
+                        None,
+                        Some(r#"Valid fork names are "main", "fsm", "vm", and "init"."#.into()),
+                    ));
+                }
+            }
+        }
+    }
+    let ordinary_view = (relation_size || postgres_profile)
+        && load_view(db, &relation)?.is_some_and(|view| !view.materialized);
+    let partitioned_relation = postgres_profile
+        && load_schema_raw_shared(db, &relation)?
+            .is_some_and(|schema| schema.partitioning.is_some());
+    if partitioned_index || ordinary_view || partitioned_relation {
+        // These catalog objects have no SQL heap or index files of their own.
+        // In particular, the partition tree's storage belongs to its leaves.
+        return Ok(SqlValue::Int(0));
+    }
+    if !relation_size {
+        if function == "pg_table_size" {
+            // The embedded heap segment does not include its indexes. The
+            // attachment store still has to be absent before these are all
+            // of a table's bytes.
+            if !postgres_profile || is_internal_sql_collection(&relation) {
+                return Err(unsupported());
+            }
+        } else if !pg_relation_without_indexes(db, &relation, session_gucs)? {
+            return Err(unsupported());
+        }
+        if function == "pg_indexes_size" {
+            return Ok(SqlValue::Int(0));
+        }
+        if db.is_server_paged()
+            && (function == "pg_table_size"
+                || db.paged_collection_has_concurrent_index_reservation(&relation))
+        {
+            return Err(unsupported());
+        }
+        // Attachments share a content-addressed store across collections.
+        // Directory absence proves there are no blob files to attribute.
+        match std::fs::symlink_metadata(db.data_path().join(bicdb_core::DEFAULT_LARGE_VALUES_DIR)) {
+            Ok(_) => return Err(unsupported()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(BicDbError::from(error).into()),
+        }
+    }
+    if db.is_server_paged() {
+        if postgres_profile
+            && !is_internal_sql_collection(&relation)
+            && db.paged_collection_has_no_row_heads(&relation)?
+        {
+            // The relation owns no row storage. The shared page allocator and
+            // its WAL are not physical forks of the relation.
+            return Ok(SqlValue::Int(0));
+        }
+        return Err(unsupported());
+    }
+    let bytes = db
+        .embedded_collection_size_bytes(&relation)?
+        .ok_or_else(unsupported)?;
+    Ok(SqlValue::Int(i64::try_from(bytes).map_err(|_| {
+        SqlError::numeric_value_out_of_range("relation size exceeds bigint")
+    })?))
+}
+
+fn pg_relation_without_indexes(
+    db: &BicDb,
+    relation: &str,
+    session_gucs: Option<&HashMap<String, String>>,
+) -> Result<bool> {
+    if session_gucs
+        .and_then(|gucs| gucs.get("bicdb.sql_profile"))
+        .is_some_and(|profile| profile != oracle::POSTGRES_PROFILE)
+        || oracle::is_oracle_database(db)?
+        || is_internal_sql_collection(relation)
+        || !db.has_collection(relation)
+    {
+        return Ok(false);
+    }
+    let Some(schema) = load_schema_raw_shared(db, relation)? else {
+        return Ok(false);
+    };
+    if crate::search_path::is_temp_schema(&schema.schema_name)
+        || schema.partitioning.is_some()
+        || schema.partition_of.is_some()
+        || schema.oracle_partitioning.is_some()
+        || !schema.indexes.is_empty()
+        || !primary_key_columns_for_schema(&schema).is_empty()
+        || schema.constraints.iter().any(|constraint| {
+            matches!(
+                constraint,
+                ConstraintSchema::Unique { .. }
+                    | ConstraintSchema::UniqueWithNullPolicy { .. }
+                    | ConstraintSchema::Exclusion { .. }
+            )
+        })
+    {
+        return Ok(false);
+    }
+    // Native indexes can exist without a SQL schema descriptor.
+    Ok(!index_definitions_shared(db)
+        .iter()
+        .any(|index| index.collection == relation)
+        && !db
+            .memory_indexes()
+            .iter()
+            .any(|index| index.collection == relation)
+        && !db.has_vector_index(relation)
+        && db.vector_index_size_bytes(relation)? == 0)
 }
 
 pub(crate) fn pg_snapshot_argument(value: &SqlValue, function: &str) -> Result<Option<PgSnapshot>> {
@@ -1695,34 +1971,165 @@ pub(crate) fn pg_get_partkeydef(db: &BicDb, args: &[SqlValue]) -> Result<SqlValu
     )))
 }
 
-pub(crate) fn pg_get_viewdef(db: &BicDb, args: &[SqlValue]) -> Result<SqlValue> {
+pub(crate) fn pg_get_viewdef(
+    db: &BicDb,
+    args: &[SqlValue],
+    session_gucs: Option<&HashMap<String, String>>,
+) -> Result<SqlValue> {
     if args.is_empty() || args.len() > 2 {
         return Err(SqlError::InvalidSql(format!(
             "pg_get_viewdef expects 1 or 2 arguments, got {}",
             args.len()
         )));
     }
-    let Some(oid) = args.first().and_then(sql_value_i64) else {
+    if args.iter().any(|arg| matches!(arg, SqlValue::Null)) {
         return Ok(SqlValue::Null);
+    }
+    let oid = match &args[0] {
+        SqlValue::String(name) => view_definition_relation_oid(db, name, session_gucs)?,
+        value => {
+            let Some(oid) = sql_value_i64(value) else {
+                return Ok(SqlValue::Null);
+            };
+            oid
+        }
     };
     let Some(relation) = catalog_relation_name_for_table_oid(db, oid)? else {
         return Ok(SqlValue::Null);
     };
+    let (wrap_column, parenthesize) = match args.get(1) {
+        Some(SqlValue::Int(width)) => (usize::try_from(*width).ok(), false),
+        Some(SqlValue::Bool(true)) => (Some(0), false),
+        _ => (Some(0), true),
+    };
     if let Some(view) = load_view(db, &relation)? {
-        return Ok(SqlValue::String(postgres_view_definition(&view.query_sql)));
+        return Ok(SqlValue::String(render_postgres_view_definition(
+            &view.query_sql,
+            wrap_column,
+            parenthesize,
+        )));
     }
     for table in graph_virtual_table_names() {
         if table.eq_ignore_ascii_case(&relation) {
-            return Ok(SqlValue::String(postgres_view_definition(
+            return Ok(SqlValue::String(render_postgres_view_definition(
                 &graph_virtual_view_definition(table),
+                wrap_column,
+                parenthesize,
             )));
         }
     }
     Ok(SqlValue::Null)
 }
 
+fn view_definition_relation_oid(
+    db: &BicDb,
+    name: &str,
+    session_gucs: Option<&HashMap<String, String>>,
+) -> Result<i64> {
+    let invalid_name = || SqlError::data_exception_public("42602", "invalid name syntax", None);
+    let mut parts = Vec::new();
+    let mut rest = name.trim_ascii_start();
+    loop {
+        if rest.is_empty() {
+            return Err(invalid_name());
+        }
+        let (mut part, tail) = if rest.starts_with('"') {
+            parse_leading_sql_identifier(rest).map_err(|_| invalid_name())?
+        } else {
+            let end = rest
+                .find(|ch: char| ch == '.' || ch.is_ascii_whitespace())
+                .unwrap_or(rest.len());
+            if end == 0 {
+                return Err(invalid_name());
+            }
+            (rest[..end].to_ascii_lowercase(), &rest[end..])
+        };
+        let mut end = part.len().min(63);
+        while !part.is_char_boundary(end) {
+            end -= 1;
+        }
+        part.truncate(end);
+        parts.push(part);
+        let tail = tail.trim_ascii_start();
+        if tail.is_empty() {
+            break;
+        }
+        rest = tail
+            .strip_prefix('.')
+            .ok_or_else(invalid_name)?
+            .trim_ascii_start();
+    }
+    let target = match parts.as_slice() {
+        [database, _, _] => {
+            let current = crate::search_path::current_catalog_name();
+            if database != &current {
+                return Err(SqlError::data_exception_public(
+                    "0A000",
+                    format!(
+                        "cross-database references are not implemented: \"{}\"",
+                        parts.join(".")
+                    ),
+                    None,
+                ));
+            }
+            &parts[1..]
+        }
+        [_] | [_, _] => parts.as_slice(),
+        _ => {
+            return Err(SqlError::data_exception_public(
+                "42601",
+                format!("improper relation name (too many dotted names): {name}"),
+                None,
+            ))
+        }
+    };
+    if let [schema, _] = target {
+        let temp;
+        let namespace = if schema == "pg_temp" {
+            temp = crate::search_path::active_temp_schema();
+            temp.as_deref().unwrap_or(schema)
+        } else {
+            schema
+        };
+        if !matches!(namespace, "pg_catalog" | "information_schema" | "pg_toast")
+            && load_namespace(db, namespace)?.is_none()
+        {
+            return Err(SqlError::data_exception_public(
+                "3F000",
+                format!("schema \"{schema}\" does not exist"),
+                None,
+            ));
+        }
+        if let Some(gucs) = session_gucs {
+            let role = current_user_from_gucs(gucs);
+            if !role_can_use_schema(db, &role, namespace)? {
+                return Err(SqlError::data_exception_public(
+                    "42501",
+                    format!("permission denied for schema {schema}"),
+                    None,
+                ));
+            }
+        }
+    }
+    let qualified = target
+        .iter()
+        .map(|part| pg_quote_ident(part))
+        .collect::<Vec<_>>()
+        .join(".");
+    resolve_regclass_oid(db, &qualified)?
+        .ok_or_else(|| SqlError::InvalidCollection(target.join(".")))
+}
+
 pub(crate) fn postgres_view_definition(definition: &str) -> String {
-    if let Some(pretty) = pretty_simple_view_definition(definition) {
+    render_postgres_view_definition(definition, Some(0), true)
+}
+
+fn render_postgres_view_definition(
+    definition: &str,
+    wrap_column: Option<usize>,
+    parenthesize: bool,
+) -> String {
+    if let Some(pretty) = pretty_simple_view_definition(definition, wrap_column, parenthesize) {
         return pretty;
     }
     let definition = definition.trim_end();
@@ -1755,10 +2162,88 @@ fn balanced_parentheses(text: &str) -> bool {
     depth == 0 && quote.is_none()
 }
 
+// Apply the non-pretty operator layout to simple expression trees. Leave
+// expressions with unsupported nodes in their stored form.
+fn parenthesized_view_expression(expression: &Expr) -> Option<String> {
+    let render = parenthesized_view_expression;
+    match expression {
+        Expr::Identifier(ident) => Some(pg_partition_key_identifier(&ident_value(ident))),
+        Expr::Value(value) => match &value.value {
+            Value::Number(_, _) => Some(value.to_string()),
+            Value::Boolean(value) => Some(value.to_string()),
+            _ => None,
+        },
+        Expr::Nested(inner) => render(inner),
+        Expr::BinaryOp { left, op, right } => match op {
+            BinaryOperator::And | BinaryOperator::Or => {
+                let mut operands = vec![right.as_ref()];
+                let mut leading = unwrap_nested_expr(left);
+                while let Expr::BinaryOp {
+                    left,
+                    op: leading_op,
+                    right,
+                } = leading
+                {
+                    if leading_op != op {
+                        break;
+                    }
+                    operands.push(right.as_ref());
+                    leading = unwrap_nested_expr(left);
+                }
+                operands.push(leading);
+                let separator = format!(" {op} ");
+                let pretty = operands
+                    .into_iter()
+                    .rev()
+                    .map(render)
+                    .collect::<Option<Vec<_>>>()?;
+                Some(format!("({})", pretty.join(&separator)))
+            }
+            BinaryOperator::Plus
+            | BinaryOperator::Minus
+            | BinaryOperator::Multiply
+            | BinaryOperator::Divide
+            | BinaryOperator::Modulo
+            | BinaryOperator::Gt
+            | BinaryOperator::Lt
+            | BinaryOperator::GtEq
+            | BinaryOperator::LtEq
+            | BinaryOperator::Eq
+            | BinaryOperator::NotEq => Some(format!("({} {op} {})", render(left)?, render(right)?)),
+            _ => None,
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => Some(format!("(NOT {})", render(expr)?)),
+        Expr::IsNull(inner) => Some(format!("({} IS NULL)", render(inner)?)),
+        Expr::IsNotNull(inner) => Some(format!("({} IS NOT NULL)", render(inner)?)),
+        Expr::IsTrue(inner) => Some(format!("({} IS TRUE)", render(inner)?)),
+        Expr::IsFalse(inner) => Some(format!("({} IS FALSE)", render(inner)?)),
+        Expr::IsNotTrue(inner) => Some(format!("({} IS NOT TRUE)", render(inner)?)),
+        Expr::IsNotFalse(inner) => Some(format!("({} IS NOT FALSE)", render(inner)?)),
+        Expr::IsDistinctFrom(left, right) => Some(format!(
+            "({} IS DISTINCT FROM {})",
+            render(left)?,
+            render(right)?
+        )),
+        Expr::IsNotDistinctFrom(left, right) => Some(format!(
+            "({} IS NOT DISTINCT FROM {})",
+            render(left)?,
+            render(right)?
+        )),
+        _ => None,
+    }
+}
+
 /// PostgreSQL's layout of a view definition (`pg_get_viewdef`) for a plain
 /// single-table SELECT: ` SELECT a,\n    b\n   FROM t\n  WHERE ...;`. Other
 /// shapes keep their stored text.
-fn pretty_simple_view_definition(definition: &str) -> Option<String> {
+fn pretty_simple_view_definition(
+    definition: &str,
+    wrap_column: Option<usize>,
+    parenthesize: bool,
+) -> Option<String> {
     use sqlparser::ast::Spanned;
     let statements = Parser::parse_sql(&PostgreSqlDialect {}, definition).ok()?;
     // Each part keeps the text it was written with (`x::text`, not the
@@ -1807,21 +2292,60 @@ fn pretty_simple_view_definition(definition: &str) -> Option<String> {
         return None;
     }
     let mut text = String::from(" SELECT ");
-    text.push_str(
-        &select
-            .projection
-            .iter()
-            .map(|item| source(item.span()))
-            .collect::<Option<Vec<_>>>()?
-            .join(",\n    "),
-    );
+    let mut line_length = text.len();
+    let mut prior_target_multiline = false;
+    let projection = |item: &SelectItem| -> Option<String> {
+        if parenthesize {
+            let calculation = match item {
+                SelectItem::UnnamedExpr(expression) => parenthesized_view_expression(expression),
+                SelectItem::ExprWithAlias { expr, alias } => parenthesized_view_expression(expr)
+                    .map(|expression| {
+                        format!(
+                            "{expression} AS {}",
+                            pg_partition_key_identifier(&ident_value(alias))
+                        )
+                    }),
+                _ => None,
+            };
+            if calculation.is_some() {
+                return calculation;
+            }
+        }
+        source(item.span())
+    };
+    for (index, item) in select.projection.iter().enumerate() {
+        let target = projection(item)?;
+        if index > 0 {
+            if wrap_column.is_some_and(|width| {
+                prior_target_multiline || line_length + ", ".len() + target.len() > width
+            }) {
+                text.push_str(",\n    ");
+                line_length = 4;
+            } else {
+                text.push_str(", ");
+                line_length += ", ".len();
+            }
+        }
+        text.push_str(&target);
+        if let Some((_, last_line)) = target.rsplit_once('\n') {
+            line_length = last_line.len();
+            prior_target_multiline = true;
+        } else {
+            line_length += target.len();
+            prior_target_multiline = false;
+        }
+    }
     if let Some(from) = select.from.first() {
         text.push_str("\n   FROM ");
         text.push_str(&source(from.relation.span())?);
     }
     if let Some(selection) = &select.selection {
         text.push_str("\n  WHERE ");
-        text.push_str(&source(selection.span())?);
+        let condition = parenthesize
+            .then(|| parenthesized_view_expression(selection))
+            .flatten()
+            .or_else(|| source(selection.span()))?;
+        text.push_str(&condition);
     }
     match &select.group_by {
         GroupByExpr::Expressions(exprs, modifiers) if !exprs.is_empty() && modifiers.is_empty() => {
@@ -2404,17 +2928,21 @@ pub(crate) fn eval_catalog_function_value(name: &str, args: &[SqlValue]) -> Opti
         | "pg_catalog.pg_function_is_visible"
         | "has_column_privilege"
         | "pg_catalog.has_column_privilege" => Some(SqlValue::Bool(true)),
-        "pg_is_other_temp_schema" | "pg_catalog.pg_is_other_temp_schema" => {
-            Some(SqlValue::Bool(false))
-        }
-        // Projected by psql meta-commands over the catalog tables.
-        "pg_encoding_to_char" | "pg_catalog.pg_encoding_to_char" => {
-            Some(SqlValue::String(match args.first() {
-                Some(SqlValue::Int(0)) => "SQL_ASCII".to_string(),
-                _ => "UTF8".to_string(),
-            }))
-        }
-        "pg_char_to_encoding" | "pg_catalog.pg_char_to_encoding" => Some(SqlValue::Int(6)),
+        "pg_encoding_to_char" | "pg_catalog.pg_encoding_to_char" => match args {
+            [SqlValue::Null] => Some(SqlValue::Null),
+            [value] => sql_value_i64(value).map(|id| {
+                SqlValue::String(crate::pg_encoding::postgres_encoding_name(id).to_string())
+            }),
+            _ => None,
+        },
+        "pg_char_to_encoding" | "pg_catalog.pg_char_to_encoding" => match args {
+            [SqlValue::Null] => Some(SqlValue::Null),
+            [value] => {
+                let name = clip_postgres_name(value.to_cell());
+                Some(SqlValue::Int(crate::pg_encoding::postgres_encoding_id(&name)))
+            }
+            _ => None,
+        },
         "obj_description"
         | "pg_catalog.obj_description"
         | "shobj_description"
@@ -2423,23 +2951,6 @@ pub(crate) fn eval_catalog_function_value(name: &str, args: &[SqlValue]) -> Opti
         | "pg_catalog.col_description" => Some(SqlValue::Null),
         "pg_tablespace_location" | "pg_catalog.pg_tablespace_location" => {
             Some(SqlValue::String(String::new()))
-        }
-        "pg_size_pretty" | "pg_catalog.pg_size_pretty" => {
-            let bytes = match args.first() {
-                Some(SqlValue::Int(value)) => *value,
-                Some(SqlValue::Float(value)) => *value as i64,
-                _ => 0,
-            };
-            let scaled = bytes as f64;
-            Some(SqlValue::String(if scaled >= 1024.0 * 1024.0 * 1024.0 {
-                format!("{:.0} GB", scaled / (1024.0 * 1024.0 * 1024.0))
-            } else if scaled >= 1024.0 * 1024.0 {
-                format!("{:.0} MB", scaled / (1024.0 * 1024.0))
-            } else if scaled >= 1024.0 {
-                format!("{:.0} kB", scaled / 1024.0)
-            } else {
-                format!("{bytes} bytes")
-            }))
         }
         "num_nonnulls" | "pg_catalog.num_nonnulls" => Some(SqlValue::Int(
             args.iter()
@@ -2685,24 +3196,8 @@ pub(crate) fn eval_session_function_value(
                 ));
             };
             let key = setting.to_ascii_lowercase();
-            if let Some(value) = session_gucs.get(&key) {
-                return Ok(Some(SqlValue::String(value.clone())));
-            }
-            if key == "transaction_isolation" {
-                return Ok(Some(SqlValue::String(
-                    session_gucs
-                        .get("default_transaction_isolation")
-                        .cloned()
-                        .unwrap_or_else(|| "read committed".into()),
-                )));
-            }
-            if key == "max_prepared_transactions" {
-                return Ok(Some(SqlValue::String(
-                    bicdb_core::configured_max_prepared_transactions().to_string(),
-                )));
-            }
-            if let Some(value) = default_session_guc(&key) {
-                return Ok(Some(SqlValue::String(value.to_string())));
+            if let Some(value) = current_setting_value(&key, session_gucs) {
+                return Ok(Some(SqlValue::String(value)));
             }
             let missing_ok = args
                 .get(1)
@@ -3315,13 +3810,35 @@ pub(crate) fn relation_comment_by_oid(
     })
 }
 
+pub(crate) fn current_setting_value(key: &str, gucs: &HashMap<String, String>) -> Option<String> {
+    if crate::timeout_guc::is_timeout(key) {
+        return Some(crate::timeout_guc::display_setting(
+            gucs.get(key).map(String::as_str),
+        ));
+    }
+    if let Some(value) = gucs.get(key) {
+        return Some(value.clone());
+    }
+    match key {
+        "transaction_isolation" => Some(
+            gucs.get("default_transaction_isolation")
+                .cloned()
+                .unwrap_or_else(|| "read committed".into()),
+        ),
+        "max_prepared_transactions" => {
+            Some(bicdb_core::configured_max_prepared_transactions().to_string())
+        }
+        _ => default_session_guc(key).map(str::to_string),
+    }
+}
+
 pub(crate) fn default_session_guc(name: &str) -> Option<&'static str> {
     match name {
         "bicdb_version" => Some(BICDB_VERSION),
         "server_version" => Some(POSTGRES_COMPATIBILITY_VERSION),
         "server_version_num" => Some(POSTGRES_COMPATIBILITY_VERSION_NUM),
         "server_encoding" => Some("UTF8"),
-        "application_name" => Some("bicdb"),
+        "application_name" => Some(""),
         "client_encoding" => Some("UTF8"),
         "client_min_messages" => Some("notice"),
         "datestyle" => Some("ISO, MDY"),
@@ -3331,13 +3848,14 @@ pub(crate) fn default_session_guc(name: &str) -> Option<&'static str> {
         "xmloption" => Some("content"),
         "intervalstyle" => Some("postgres"),
         "jit" => Some("off"),
-        "search_path" => Some("public"),
+        "search_path" => Some(crate::search_path::DEFAULT_SEARCH_PATH),
         "default_transaction_isolation" => Some("read committed"),
         "transaction_deferrable" => Some("off"),
         "standard_conforming_strings" => Some("on"),
         "escape_string_warning" => Some("on"),
         "extra_float_digits" => Some("1"),
         "default_text_search_config" => Some("pg_catalog.english"),
+        name if crate::timeout_guc::is_timeout(name) => Some("0"),
         _ => crate::session::planner_gucs::planner_guc_default(name),
     }
 }
@@ -3878,14 +4396,77 @@ pub(crate) fn eval_bytea_function_value(
     }
 }
 
+/// The integer overloads of pg_catalog.float8 use the same conversions as
+/// explicit casts. Leave resolution of a shadowing routine to the caller.
+pub(crate) fn integer_float8_call_argument<'a>(
+    function: &'a Function,
+    name: &str,
+) -> Option<&'a Expr> {
+    if !matches!(name, "float8" | "pg_catalog.float8") || oracle::simple_case::enabled() {
+        return None;
+    }
+    let path = object_name_parts(&function.name);
+    match path.as_slice() {
+        [name] if name == "float8" => {}
+        [namespace, name] if namespace == "pg_catalog" && name == "float8" => {}
+        _ => return None,
+    }
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    if function.uses_odbc_syntax
+        || !matches!(function.parameters, FunctionArguments::None)
+        || function.filter.is_some()
+        || function.over.is_some()
+        || function.null_treatment.is_some()
+        || !function.within_group.is_empty()
+        || list.duplicate_treatment.is_some()
+        || !list.clauses.is_empty()
+    {
+        return None;
+    }
+    match list.args.as_slice() {
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] => Some(arg),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_integer_float8_input(pg_type: &str) -> bool {
+    matches!(pg_type, "int2" | "int4" | "int8")
+}
+
+pub(crate) fn eval_integer_float8_call(
+    function: &Function,
+    name: &str,
+    args: &[SqlValue],
+    arg_types: &[Option<String>],
+) -> Result<Option<SqlValue>> {
+    if let ([value], [Some(pg_type)]) = (args, arg_types) {
+        if is_integer_float8_input(pg_type)
+            && integer_float8_call_argument(function, name).is_some()
+        {
+            return cast_value_to_pg_type(value.clone(), "float8").map(Some);
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn eval_compatibility_function_value_with_db(
     db: &BicDb,
     name: &str,
     args: &[SqlValue],
     arg_types: Option<&[Option<String>]>,
 ) -> Result<Option<SqlValue>> {
+    if let Some(op) = crate::pg_scalar_extra::pg_int8_shift_operator(name) {
+        return crate::pg_scalar_extra::eval_pg_int8_shift(Some(db), name, op, args, arg_types)
+            .map(Some);
+    }
     if matches!(name, "pg_input_is_valid" | "pg_catalog.pg_input_is_valid") {
         return eval_pg_input_is_valid(Some(db), args).map(Some);
+    }
+    if matches!(name, "pg_size_pretty" | "pg_catalog.pg_size_pretty") {
+        return crate::pg_float_text_functions::pg_size_pretty(Some(db), name, args, arg_types)
+            .map(Some);
     }
     if matches!(name, "format" | "pg_catalog.format") {
         let mut rendered = args.to_vec();
@@ -3967,6 +4548,64 @@ fn eval_substring_call(
     substr_value(args)
 }
 
+pub(crate) fn invalid_function_overload(
+    name: &str,
+    types: &[Option<String>],
+    ambiguous: bool,
+) -> SqlError {
+    let inputs = types
+        .iter()
+        .map(|ty| crate::common_type_display(ty.as_deref().unwrap_or("unknown")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (state, suffix, hint) = if ambiguous {
+        ("42725", "is not unique", "Could not choose a best candidate function. You might need to add explicit type casts.")
+    } else {
+        ("42883", "does not exist", "No function matches the given name and argument types. You might need to add explicit type casts.")
+    };
+    SqlError::coded(
+        state,
+        format!("function {name}({inputs}) {suffix}"),
+        None,
+        Some(hint.into()),
+    )
+}
+
+fn eval_encoded_length(
+    name: &str,
+    bytes: &SqlValue,
+    encoding: &SqlValue,
+    arg_types: Option<&[Option<String>]>,
+) -> Result<SqlValue> {
+    let source_type = scalar_argument_type(arg_types, 0).unwrap_or("unknown");
+    let encoding_type = scalar_argument_type(arg_types, 1).unwrap_or("unknown");
+    let accepts = |source, target| {
+        source == "unknown" || pg_cast_allows(source, target, PgCastContext::Implicit)
+    };
+    // Resolve the signature before checking NULLs, as PostgreSQL does.
+    if !accepts(source_type, "bytea") || !accepts(encoding_type, "name") {
+        let types = [
+            Some(source_type.to_string()),
+            Some(encoding_type.to_string()),
+        ];
+        return Err(invalid_function_overload(name, &types, false));
+    }
+    if matches!(bytes, SqlValue::Null) || matches!(encoding, SqlValue::Null) {
+        return Ok(SqlValue::Null);
+    }
+    let bytes = bytea_argument(bytes)?.expect("NULL bytea handled above");
+    let encoding = encoding.to_cell();
+    let encoding = if encoding_type == "bpchar" {
+        encoding.trim_end_matches(' ')
+    } else {
+        &encoding
+    };
+    // PostgreSQL's name input clips the encoding argument at 63 bytes.
+    let encoding = &encoding[..encoding.floor_char_boundary(63)];
+    let length = crate::pg_encoding::postgres_encoded_length(&bytes, encoding)?;
+    Ok(SqlValue::Int(length as i64))
+}
+
 pub(crate) fn eval_compatibility_function_value(
     name: &str,
     args: &[SqlValue],
@@ -3995,24 +4634,33 @@ pub(crate) fn eval_compatibility_function_value(
                     .join(&separator.to_cell()),
             )));
         }
+        "pg_size_pretty" | "pg_catalog.pg_size_pretty" => {
+            return crate::pg_float_text_functions::pg_size_pretty(None, name, args, arg_types)
+                .map(Some);
+        }
         _ => {}
     }
     // The session and bound evaluators also call this shared dispatcher.
     // Resolve typed length overloads before entering the string fallback.
-    if matches!(name, "length" | "pg_catalog.length")
-        && args.len() == 1
-        && !oracle::simple_case::enabled()
-    {
-        if let Some(arg_types) = arg_types {
-            match arg_types {
-                [Some(pg_type)] if pg_type == "tsvector" => {
-                    return eval_fts_function_value(name, args, Some(arg_types));
-                }
-                [Some(pg_type)] if matches!(pg_type.as_str(), "lseg" | "path") => {
-                    return eval_geometric_function_value(name, args, arg_types);
-                }
-                _ => {}
+    if matches!(name, "length" | "pg_catalog.length") && !oracle::simple_case::enabled() {
+        match args {
+            [bytes, encoding] => {
+                return eval_encoded_length(name, bytes, encoding, arg_types).map(Some)
             }
+            [_] => {
+                if let Some(arg_types) = arg_types {
+                    match arg_types {
+                        [Some(pg_type)] if pg_type == "tsvector" => {
+                            return eval_fts_function_value(name, args, Some(arg_types));
+                        }
+                        [Some(pg_type)] if matches!(pg_type.as_str(), "lseg" | "path") => {
+                            return eval_geometric_function_value(name, args, arg_types);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
     }
     if arg_types.is_some_and(|arg_types| geometric_function_pg_type(name, arg_types).is_some()) {
@@ -4040,16 +4688,24 @@ pub(crate) fn eval_compatibility_function_value(
             ));
         }
         let target = args[0].to_cell().to_ascii_lowercase();
-        if matches!(args.last(), Some(SqlValue::Null)) {
+        let argument = &args[args.len() - 1];
+        let argument_type = scalar_argument_type(arg_types, args.len() - 1);
+        if matches!(argument, SqlValue::Null) {
             return if matches!(target.as_str(), "format" | "pg_catalog.format") {
                 eval_pg_format(&args[1..args.len() - 1]).map(Some)
             } else {
                 Ok(Some(SqlValue::Null))
             };
         }
-        let (array, _) = array_json_parts(args.last().unwrap(), "VARIADIC")?.ok_or_else(|| {
-            SqlError::InvalidSql("VARIADIC argument must be an array".to_string())
-        })?;
+        let not_an_array =
+            || SqlError::data_exception("42804", "VARIADIC argument must be an array", None);
+        if matches!(argument_type, Some("json" | "jsonb"))
+            || !matches!(argument, SqlValue::Json(json)
+                if json.is_array() || json.get("$bicdb_array_input").is_some())
+        {
+            return Err(not_an_array());
+        }
+        let (array, _) = array_json_parts(argument, "VARIADIC")?.ok_or_else(not_an_array)?;
         let mut flattened = Vec::new();
         flatten_array_json(array, &mut flattened);
         let mut expanded = args[1..args.len() - 1].to_vec();
@@ -4058,8 +4714,7 @@ pub(crate) fn eval_compatibility_function_value(
             target.as_str(),
             "concat" | "pg_catalog.concat" | "concat_ws" | "pg_catalog.concat_ws"
         ) {
-            let element_type = scalar_argument_type(arg_types, args.len() - 1)
-                .and_then(|pg_type| pg_type.strip_suffix("[]"));
+            let element_type = argument_type.and_then(|pg_type| pg_type.strip_suffix("[]"));
             let mut expanded_types = (1..args.len() - 1)
                 .map(|index| scalar_argument_type(arg_types, index).map(str::to_owned))
                 .collect::<Vec<_>>();
@@ -4150,7 +4805,9 @@ pub(crate) fn eval_compatibility_function_value(
         }
     }
     // After the bytea overloads (reverse/ltrim/rtrim/btrim on bytea), which need argument types.
-    if let Some(value) = eval_pg_scalar_extra(name, args)? {
+    if let Some(value) =
+        crate::pg_scalar_extra::eval_pg_scalar_extra_with_types(name, args, arg_types)?
+    {
         return Ok(Some(value));
     }
     if let Some(value) = eval_polymorphic_array_function_value(name, args)? {
@@ -4641,7 +5298,7 @@ pub(crate) fn eval_compatibility_function_value(
             if args.iter().any(|value| matches!(value, SqlValue::Null)) {
                 return Ok(Some(SqlValue::Null));
             }
-            let field = args[0].to_cell();
+            let field = args[0].to_cell().to_ascii_lowercase();
             let timestamp_text = args[1].to_cell();
             // date_trunc(field, timestamptz, zone) truncates in that zone.
             let explicit_zone = args.get(2).map(SqlValue::to_cell);
@@ -4664,6 +5321,7 @@ pub(crate) fn eval_compatibility_function_value(
             {
                 let timestamp = parse_timestamptz(&timestamp_text)
                     .map_err(|error| postgres_timestamptz_input_error(&timestamp_text, error))?;
+                let unit = timestamp_truncation_unit(&field, "timestamp with time zone")?;
                 let Some(micros) = timestamp.finite_micros() else {
                     return Ok(Some(SqlValue::String(render_timestamptz(timestamp))));
                 };
@@ -4681,15 +5339,9 @@ pub(crate) fn eval_compatibility_function_value(
                             SqlError::data_exception("22008", "timestamptz out of range", None)
                         })?,
                 );
-                let truncated = local.truncate(&field).map_err(|_| {
-                    SqlError::data_exception(
-                        "22023",
-                        format!(
-                            "unit \"{field}\" not recognized for type timestamp with time zone"
-                        ),
-                        Some("timestamptz".to_string()),
-                    )
-                })?;
+                let truncated = local
+                    .truncate(unit)
+                    .map_err(|error| postgres_timestamptz_input_error(&timestamp_text, error))?;
                 let instant = parse_timestamptz_in_zone(&truncated.to_iso_text(false), &timezone)
                     .map_err(|error| {
                     postgres_timestamptz_input_error(&timestamp_text, error)
@@ -4698,13 +5350,10 @@ pub(crate) fn eval_compatibility_function_value(
             }
             let timestamp = PgTimestamp::from_postgres_text(&timestamp_text, false)
                 .map_err(|error| postgres_timestamp_input_error(&timestamp_text, error))?;
-            let truncated = timestamp.truncate(&field).map_err(|_| {
-                SqlError::data_exception(
-                    "22023",
-                    format!("unit \"{field}\" not recognized for type timestamp"),
-                    Some("timestamp".to_string()),
-                )
-            })?;
+            let unit = timestamp_truncation_unit(&field, "timestamp without time zone")?;
+            let truncated = timestamp
+                .truncate(unit)
+                .map_err(|error| postgres_timestamp_input_error(&timestamp_text, error))?;
             Ok(Some(SqlValue::String(truncated.to_iso_text(false))))
         }
         "date_part" | "pg_catalog.date_part" | "extract" | "pg_catalog.extract" => {
@@ -4786,6 +5435,39 @@ pub(crate) fn eval_compatibility_function_value(
         }
         _ => Ok(None),
     }
+}
+
+fn timestamp_truncation_unit(field: &str, data_type: &str) -> Result<&'static str> {
+    // PostgreSQL compares date/time unit tokens using their first ten bytes.
+    let token = field.get(..10).unwrap_or(field);
+    let unit = match token {
+        "microsecon" | "us" | "usec" | "usecs" | "useconds" => "microsecond",
+        "millisecon" | "ms" | "msec" | "msecs" | "mseconds" => "millisecond",
+        "second" | "seconds" | "s" | "sec" | "secs" => "second",
+        "minute" | "minutes" | "m" | "min" | "mins" => "minute",
+        "hour" | "hours" | "h" | "hr" | "hrs" => "hour",
+        "day" | "days" | "d" => "day",
+        "week" | "weeks" | "w" => "week",
+        "month" | "months" | "mon" | "mons" => "month",
+        "quarter" | "qtr" => "quarter",
+        "year" | "years" | "y" | "yr" | "yrs" => "year",
+        "decade" | "decades" | "dec" | "decs" => "decade",
+        "century" | "centuries" | "c" | "cent" => "century",
+        "millennium" | "millennia" | "mil" | "mils" => "millennium",
+        "timezone" | "timezone_h" | "timezone_m" => {
+            return Err(SqlError::data_exception(
+                "0A000",
+                format!("unit \"{field}\" not supported for type {data_type}"),
+                None,
+            ));
+        }
+        _ => {
+            return Err(SqlError::invalid_parameter_value(format!(
+                "unit \"{field}\" not recognized for type {data_type}"
+            )));
+        }
+    };
+    Ok(unit)
 }
 
 pub(crate) fn eval_uuid_v7(args: &[SqlValue]) -> Result<SqlValue> {

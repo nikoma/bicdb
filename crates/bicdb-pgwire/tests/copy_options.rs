@@ -131,6 +131,10 @@ fn assert_alive(client: &mut TcpStream) {
 }
 
 fn copy_in(client: &mut TcpStream, sql: &str, data: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    copy_in_chunks(client, sql, &[data])
+}
+
+fn copy_in_chunks(client: &mut TcpStream, sql: &str, chunks: &[&[u8]]) -> Vec<(u8, Vec<u8>)> {
     send_query(client, sql);
     let (tag, payload) = read_message(client);
     if tag != b'G' {
@@ -138,7 +142,9 @@ fn copy_in(client: &mut TcpStream, sql: &str, data: &[u8]) -> Vec<(u8, Vec<u8>)>
         messages.extend(read_until_ready(client));
         return messages;
     }
-    send_message(client, b'd', data);
+    for chunk in chunks {
+        send_message(client, b'd', chunk);
+    }
     send_message(client, b'c', &[]);
     read_until_ready(client)
 }
@@ -157,12 +163,16 @@ fn unimplemented_options_are_refused_before_copy_mode() {
     simple(&mut client, "CREATE TABLE t(a int, b text)");
     for (sql, message) in [
         (
-            "COPY t FROM STDIN (ENCODING 'EUC_JP')",
-            "COPY ENCODING other than UTF8 and LATIN1 is not supported",
+            "COPY t FROM STDIN (FORMAT binary, ENCODING 'EUC_JP')",
+            "COPY ENCODING EUC_JP requires text or CSV mode",
+        ),
+        (
+            "COPY t TO '/tmp/copy-euc-jp' (ENCODING 'EUC_JP')",
+            "COPY ENCODING EUC_JP requires STDIN or STDOUT",
         ),
         (
             "COPY t TO STDOUT (ENCODING 'WIN1252')",
-            "COPY ENCODING other than UTF8 and LATIN1 is not supported",
+            "COPY ENCODING other than UTF8, LATIN1 and EUC_JP is not supported",
         ),
     ] {
         let messages = simple(&mut client, sql);
@@ -278,6 +288,33 @@ fn text_and_csv_options_shape_the_data() {
 }
 
 #[test]
+fn copy_encoding_checks_the_raw_name_byte_limit_before_normalization() {
+    let (mut client, server, _dir) = serve();
+    let sql = |name: &str| format!("COPY (SELECT 'café') TO STDOUT (ENCODING '{name}')");
+
+    let at_limit = format!("UTF8{}", "-".repeat(59));
+    let messages = simple(&mut client, &sql(&at_limit));
+    assert!(error_field(&messages, 'C').is_none(), "{messages:?}");
+    assert_eq!(copy_bytes(&messages), "café\n".as_bytes());
+
+    for name in [format!("{at_limit}-"), format!("UTF8{}", "·".repeat(30))] {
+        assert_eq!(name.len(), 64);
+        let messages = simple(&mut client, &sql(&name));
+        assert!(
+            messages.iter().all(|(tag, _)| *tag != b'H'),
+            "{name:?} entered COPY mode"
+        );
+        assert_eq!(error_field(&messages, 'C').as_deref(), Some("22023"));
+        assert_eq!(
+            error_field(&messages, 'M').as_deref(),
+            Some("argument to option \"encoding\" must be a valid encoding name")
+        );
+    }
+    assert_alive(&mut client);
+    finish(client, server);
+}
+
+#[test]
 fn latin1_encoding_converts_both_ways() {
     let (mut client, server, _dir) = serve();
     simple(&mut client, "CREATE TABLE t(s text)");
@@ -309,6 +346,112 @@ fn latin1_encoding_converts_both_ways() {
     // UTF8 input that is not UTF-8.
     let messages = copy_in(&mut client, "COPY t FROM STDIN", b"caf\xe9\n");
     assert_eq!(error_field(&messages, 'C').as_deref(), Some("22021"));
+    assert_alive(&mut client);
+    finish(client, server);
+}
+
+#[test]
+fn explicit_euc_jp_copy_uses_postgres_mappings_across_copy_data_frames() {
+    let (mut client, server, _dir) = serve();
+    simple(&mut client, "CREATE TABLE t(s text, n int)");
+    let messages = copy_in_chunks(
+        &mut client,
+        "COPY t FROM STDIN (FORMAT csv, HEADER MATCH, ENCODING 'EUC_JP')",
+        &[
+            b"s,n\n\xa4",
+            b"\xa2,1\n\x8f",
+            b"\xf4",
+            b"\xaf,2\n\xa1\xc1,3\n\x8f\xa2\xc3,5\n",
+        ],
+    );
+    assert!(error_field(&messages, 'M').is_none(), "{messages:?}");
+    assert_eq!(
+        rows(&simple(&mut client, "SELECT s FROM t ORDER BY n")),
+        vec![
+            vec![Some("あ".into())],
+            vec![Some("仼".into())],
+            vec![Some("～".into())],
+            vec![Some("￤".into())],
+        ],
+    );
+    let messages = simple(
+        &mut client,
+        "COPY (SELECT s, n FROM t ORDER BY n) TO STDOUT (FORMAT csv, HEADER, ENCODING 'euc-jp')",
+    );
+    assert_eq!(
+        copy_bytes(&messages).as_slice(),
+        b"s,n\n\xa4\xa2,1\n\x8f\xf4\xaf,2\n\xa1\xc1,3\n\x8f\xa2\xc3,5\n"
+    );
+    // Both U+00A6 and U+FFE4 encode to 8fa2c3. Only U+FFE4 decodes from it.
+    assert_eq!(
+        copy_bytes(&simple(
+            &mut client,
+            "COPY (SELECT '¦') TO STDOUT (ENCODING 'EUC_JP')",
+        ))
+        .as_slice(),
+        b"\x8f\xa2\xc3\n"
+    );
+
+    // Text escape bytes use the server encoding after source conversion.
+    // The end marker precedes the malformed data in the same CopyData frame.
+    let messages = copy_in(
+        &mut client,
+        "COPY t FROM STDIN (ENCODING 'EUC_JP')",
+        b"\\343\\201\\202\t4\n\\.\n\xe3\x81\x82",
+    );
+    assert!(error_field(&messages, 'M').is_none(), "{messages:?}");
+    assert_eq!(
+        copy_bytes(&simple(
+            &mut client,
+            "COPY (SELECT s FROM t WHERE n = 4) TO STDOUT (ENCODING 'EUC_JP')"
+        ))
+        .as_slice(),
+        b"\xa4\xa2\n"
+    );
+    finish(client, server);
+}
+
+#[test]
+fn explicit_euc_jp_copy_reports_postgres_encoding_errors() {
+    let (mut client, server, _dir) = serve();
+    simple(&mut client, "CREATE TABLE t(s text, n int)");
+    let sql = "COPY t FROM STDIN (FORMAT csv, ENCODING 'EUC_JP')";
+    for (chunks, state, expected) in [
+        (
+            &[&b"\xe3"[..], &b"\x81\x82,1\n"[..]][..],
+            "22021",
+            "invalid byte sequence for encoding \"EUC_JP\": 0xe3 0x81",
+        ),
+        (
+            &[&b"\x8f\xa4"[..]][..],
+            "22021",
+            "invalid byte sequence for encoding \"EUC_JP\": 0x8f 0xa4",
+        ),
+        (
+            &[&b"\xfe\xfe,1\n"[..]][..],
+            "22P05",
+            "character with byte sequence 0xfe 0xfe in encoding \"EUC_JP\" has no equivalent in encoding \"UTF8\"",
+        ),
+    ] {
+        let messages = copy_in_chunks(&mut client, sql, chunks);
+        assert_eq!(error_field(&messages, 'C').as_deref(), Some(state));
+        assert_eq!(error_field(&messages, 'M').as_deref(), Some(expected));
+        assert_eq!(error_field(&messages, 'W').as_deref(), Some("COPY t, line 1"));
+        assert_alive(&mut client);
+    }
+
+    let messages = copy_in(&mut client, sql, b"valid,bad-int\n\xe3\x81\x82,2\n");
+    assert_eq!(error_field(&messages, 'C').as_deref(), Some("22P02"));
+    assert!(rows(&simple(&mut client, "SELECT * FROM t")).is_empty());
+    let messages = simple(
+        &mut client,
+        "COPY (SELECT '😀') TO STDOUT (FORMAT csv, ENCODING 'EUC_JP')",
+    );
+    assert_eq!(error_field(&messages, 'C').as_deref(), Some("22P05"));
+    assert_eq!(
+        error_field(&messages, 'M').as_deref(),
+        Some("character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding \"UTF8\" has no equivalent in encoding \"EUC_JP\""),
+    );
     assert_alive(&mut client);
     finish(client, server);
 }

@@ -92,6 +92,21 @@ async fn real_catalog_acl_describe_and_text_output_preserve_oid_and_permissions(
                             assert_eq!(values[0][0], None);
                         }
                     }
+                    if profile == "postgres" {
+                        let ddl = "ALTER DEFAULT PRIVILEGES IN SCHEMA public FOR ROLE CURRENT_USER GRANT SELECT ON TABLES TO acl_reader";
+                        let prepared = client.prepare(ddl).await.unwrap();
+                        assert!(prepared.params().is_empty());
+                        assert!(prepared.columns().is_empty());
+                        assert_eq!(
+                            rows(client.simple_query("SELECT count(*) FROM pg_catalog.pg_default_acl").await.unwrap()),
+                            vec![vec![Some("0".into())]]
+                        );
+                        client.execute(&prepared, &[]).await.unwrap();
+                        assert_eq!(
+                            rows(client.simple_query("SELECT count(*) FROM pg_catalog.pg_default_acl").await.unwrap()),
+                            vec![vec![Some("1".into())]]
+                        );
+                    }
                     // Null and empty catalogs still need the declared array OID.
                     for (catalog, column) in [
                         ("pg_class", "relacl"), ("pg_attribute", "attacl"),

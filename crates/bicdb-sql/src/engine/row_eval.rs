@@ -347,6 +347,11 @@ impl<'db> SqlEngine<'db> {
                     self.env_or_registered_expr_type(left, env, row.keys().map(String::as_str));
                 let right_type =
                     self.env_or_registered_expr_type(right, env, row.keys().map(String::as_str));
+                let [left_type, right_type] = money_comparison_operand_types(
+                    left,
+                    right,
+                    [left_type.as_deref(), right_type.as_deref()],
+                );
                 reject_comparison_for_db(
                     self.db_ref(),
                     left_type.as_deref(),
@@ -372,7 +377,7 @@ impl<'db> SqlEngine<'db> {
                 {
                     numeric_combine_pg_type(left_type.as_deref(), right_type.as_deref())
                 } else {
-                    left_type.clone().or_else(|| right_type.clone())
+                    left_type.or(right_type).map(str::to_owned)
                 };
                 // character = text resolves to text = text in PostgreSQL: the
                 // character side loses its trailing padding, the text side
@@ -617,6 +622,11 @@ impl<'db> SqlEngine<'db> {
                     env,
                     context.column_keys().iter().map(String::as_str),
                 );
+                let [left_type, right_type] = money_comparison_operand_types(
+                    left,
+                    right,
+                    [left_type.as_deref(), right_type.as_deref()],
+                );
                 reject_comparison_for_db(
                     self.db_ref(),
                     left_type.as_deref(),
@@ -642,7 +652,7 @@ impl<'db> SqlEngine<'db> {
                 {
                     numeric_combine_pg_type(left_type.as_deref(), right_type.as_deref())
                 } else {
-                    left_type.clone().or_else(|| right_type.clone())
+                    left_type.or(right_type).map(str::to_owned)
                 };
                 let Some(pg_type) = pg_type else {
                     return self.eval_slot_row_truth(row, context, expr);
@@ -719,6 +729,11 @@ impl<'db> SqlEngine<'db> {
                     }
                     let left_type = self.row_expr_pg_type(left, context);
                     let right_type = self.row_expr_pg_type(right, context);
+                    let [left_type, right_type] = money_comparison_operand_types(
+                        left,
+                        right,
+                        [left_type.as_deref(), right_type.as_deref()],
+                    );
                     reject_comparison_for_db(
                         self.db_ref(),
                         left_type.as_deref(),
@@ -1481,6 +1496,16 @@ impl<'db> SqlEngine<'db> {
                 {
                     return Ok(value);
                 }
+                if ident.quote_style.is_some() && ident.value.contains('.') {
+                    if let Some(value) = crate::slot_types::quoted_dotted_column_slot(
+                        context.row_lookup.columns().iter().map(String::as_str),
+                        &ident.value,
+                    )
+                    .and_then(|index| row.get(index))
+                    {
+                        return Ok(value.clone());
+                    }
+                }
                 let source = crate::slot_types::current_row_schema(&ident.value);
                 if source.is_none() {
                     if let Some(value) = context
@@ -1666,19 +1691,14 @@ impl<'db> SqlEngine<'db> {
                             &value,
                         );
                     }
-                    if let Some(element_type) = source_type
-                        .as_deref()
-                        .and_then(|pg_type| pg_type.strip_suffix("[]"))
+                    if let Some((element, delimiter)) =
+                        array_text_output_with_db(self.db_ref(), source_type.as_deref())?
                     {
                         if matches!(value, SqlValue::Null) {
                             return Ok(SqlValue::Null);
                         }
-                        return postgres_array_cast_text_value_of(
-                            element_type,
-                            &value,
-                            pg_type_delimiter_with_db(self.db_ref(), element_type)?,
-                        )
-                        .map(SqlValue::String);
+                        return postgres_array_cast_text_value_of(&element, &value, delimiter)
+                            .map(SqlValue::String);
                     }
                 }
                 self.cast_slot_row_value(context, value, expr, data_type)
@@ -2060,6 +2080,9 @@ impl<'db> SqlEngine<'db> {
                 return Ok(value);
             }
         }
+        if let Some(value) = eval_integer_float8_call(function, &name, &args, &arg_types)? {
+            return Ok(value);
+        }
         if self.sequence_values.is_some() && is_sequence_function_name(&name) {
             return SqlSession::for_row_routine_call(self).eval_sequence_values(&name, &args);
         }
@@ -2100,7 +2123,7 @@ impl<'db> SqlEngine<'db> {
             return Ok(value);
         }
         if let Some(value) =
-            eval_privilege_function_value(self.db_ref(), &name, &args, &self.session_gucs)?
+            eval_privilege_function_value(self.db_ref(), self.tx, &name, &args, &self.session_gucs)?
         {
             return Ok(value);
         }
@@ -2126,7 +2149,7 @@ impl<'db> SqlEngine<'db> {
         )? {
             return Ok(value);
         }
-        if let Some(value) = eval_json_function_call_value(function, &args)? {
+        if let Some(value) = eval_json_function_call_value(function, &args, &arg_types)? {
             return Ok(value);
         }
         if let Some(value) = crate::eval_xml_function_value(&name, &args, Some(&arg_types))? {
@@ -2191,7 +2214,7 @@ impl<'db> SqlEngine<'db> {
         let result = self.execute_correlated_slot_query(row, context, query);
         sql_profile_scalar_subquery_elapsed(started);
         let result = result?;
-        scalar_subquery_value(Rc::unwrap_or_clone(result))
+        scalar_subquery_value(self.db_ref(), Rc::unwrap_or_clone(result))
     }
 
     /// Runs a subquery of a row expression for one row. A subquery whose run
@@ -2575,6 +2598,11 @@ impl<'db> SqlEngine<'db> {
                         self.record_outer_operand_type(table, alias, schema, outer_row, left);
                     let right_type =
                         self.record_outer_operand_type(table, alias, schema, outer_row, right);
+                    let [left_type, right_type] = money_comparison_operand_types(
+                        left,
+                        right,
+                        [left_type.as_deref(), right_type.as_deref()],
+                    );
                     reject_comparison_for_db(
                         self.db_ref(),
                         left_type.as_deref(),
@@ -2808,6 +2836,11 @@ impl<'db> SqlEngine<'db> {
                         self.db_ref(),
                         right,
                         row.keys().map(String::as_str),
+                    );
+                    let [left_type, right_type] = money_comparison_operand_types(
+                        left,
+                        right,
+                        [left_type.as_deref(), right_type.as_deref()],
                     );
                     reject_comparison_for_db(
                         self.db_ref(),
@@ -3394,6 +3427,16 @@ impl<'db> SqlEngine<'db> {
                 {
                     return Ok(value);
                 }
+                if ident.quote_style.is_some() && ident.value.contains('.') {
+                    if let Some(value) = crate::slot_types::quoted_dotted_column_slot(
+                        row.keys().map(String::as_str),
+                        &ident.value,
+                    )
+                    .and_then(|index| row.values().nth(index))
+                    {
+                        return Ok(value.clone());
+                    }
+                }
                 let source = crate::slot_types::current_row_schema(&ident.value);
                 if source.is_none() {
                     if let Some(value) = scalar_sql_row_value_for_relation_alias(row, &ident.value)
@@ -3555,19 +3598,14 @@ impl<'db> SqlEngine<'db> {
                             &value,
                         );
                     }
-                    if let Some(element_type) = source_type
-                        .as_deref()
-                        .and_then(|pg_type| pg_type.strip_suffix("[]"))
+                    if let Some((element, delimiter)) =
+                        array_text_output_with_db(self.db_ref(), source_type.as_deref())?
                     {
                         if matches!(value, SqlValue::Null) {
                             return Ok(SqlValue::Null);
                         }
-                        return postgres_array_cast_text_value_of(
-                            element_type,
-                            &value,
-                            pg_type_delimiter_with_db(self.db_ref(), element_type)?,
-                        )
-                        .map(SqlValue::String);
+                        return postgres_array_cast_text_value_of(&element, &value, delimiter)
+                            .map(SqlValue::String);
                     }
                 }
                 self.cast_row_value(row, value, expr, data_type)
@@ -3853,6 +3891,9 @@ impl<'db> SqlEngine<'db> {
                 return Ok(value);
             }
         }
+        if let Some(value) = eval_integer_float8_call(function, &name, &args, &arg_types)? {
+            return Ok(value);
+        }
         if self.sequence_values.is_some() && is_sequence_function_name(&name) {
             return SqlSession::for_row_routine_call(self).eval_sequence_values(&name, &args);
         }
@@ -3878,7 +3919,7 @@ impl<'db> SqlEngine<'db> {
             return Ok(value);
         }
         if let Some(value) =
-            eval_privilege_function_value(self.db_ref(), &name, &args, &self.session_gucs)?
+            eval_privilege_function_value(self.db_ref(), self.tx, &name, &args, &self.session_gucs)?
         {
             return Ok(value);
         }
@@ -3904,7 +3945,7 @@ impl<'db> SqlEngine<'db> {
         )? {
             return Ok(value);
         }
-        if let Some(value) = eval_json_function_call_value(function, &args)? {
+        if let Some(value) = eval_json_function_call_value(function, &args, &arg_types)? {
             return Ok(value);
         }
         if let Some(value) = crate::eval_xml_function_value(&name, &args, Some(&arg_types))? {
@@ -4091,6 +4132,9 @@ impl<'db> SqlEngine<'db> {
         ) {
             return self.eval_runtime_transaction_id(bare_name, args);
         }
+        if bare_name == "pg_terminate_backend" {
+            return self.terminate_backend_value(args).map(Some);
+        }
         let Some(runtime) = &self.runtime else {
             return Ok(None);
         };
@@ -4103,7 +4147,116 @@ impl<'db> SqlEngine<'db> {
             }
             return Ok(Some(SqlValue::Int(i64::from(runtime.backend_pid()))));
         }
-        runtime.execute_advisory_lock(bare_name, args, &self.cancellation)
+        let outcome = runtime.execute_advisory_lock(bare_name, args, &self.cancellation)?;
+        if let Some(notice) = outcome.as_ref().and_then(|outcome| {
+            crate::runtime::postgres_advisory_unlock_warning(
+                bare_name,
+                outcome,
+                self.session_gucs
+                    .get("client_min_messages")
+                    .map(String::as_str),
+            )
+        }) {
+            let postgres = match self.session_gucs.get("bicdb.sql_profile") {
+                Some(profile) => !crate::oracle::is_oracle_profile(profile),
+                None => matches!(crate::oracle::is_oracle_database(self.db_ref()), Ok(false)),
+            };
+            if postgres {
+                let _ = crate::statement_context::note_notice(notice);
+            }
+        }
+        Ok(outcome)
+    }
+
+    fn terminate_backend_value(&self, args: &[SqlValue]) -> Result<SqlValue> {
+        let [pid, timeout @ ..] = args else {
+            return Err(SqlError::undefined_function(
+                "function pg_terminate_backend() does not exist",
+            ));
+        };
+        if timeout.len() > 1 {
+            return Err(SqlError::undefined_function(
+                "pg_terminate_backend expects a PID and an optional timeout",
+            ));
+        }
+        if args.iter().any(|arg| matches!(arg, SqlValue::Null)) {
+            return Ok(SqlValue::Null);
+        }
+        let SqlValue::Int(pid) = pid else {
+            return Err(SqlError::undefined_function(
+                "pg_terminate_backend expects an integer PID",
+            ));
+        };
+        let pid = i32::try_from(*pid)
+            .map_err(|_| SqlError::data_exception_public("22003", "integer out of range", None))?;
+        if let Some(timeout) = timeout.first() {
+            match timeout {
+                SqlValue::Int(0) => {}
+                SqlValue::Int(timeout) if *timeout < 0 => {
+                    return Err(SqlError::data_exception_public(
+                        "22003",
+                        "\"timeout\" must not be negative",
+                        None,
+                    ));
+                }
+                SqlValue::Int(_) => {
+                    return Err(SqlError::Unsupported(
+                        "pg_terminate_backend supports immediate termination only".into(),
+                    ));
+                }
+                _ => {
+                    return Err(SqlError::undefined_function(
+                        "pg_terminate_backend expects an integer timeout",
+                    ))
+                }
+            }
+        }
+        let Some(runtime) = &self.runtime else {
+            return Err(SqlError::Unsupported(
+                "pg_terminate_backend requires a live server session".into(),
+            ));
+        };
+        let db = self.db_ref();
+        let caller = current_user_from_gucs(&self.session_gucs);
+        let superuser = pg_role_is_superuser(db, &caller)?;
+        let terminated = runtime.terminate_backend(pid, &mut |target, cross_database| {
+            if cross_database && caller != BOOTSTRAP_ROLE_NAME {
+                return Err(SqlError::coded(
+                    "42501",
+                    "permission denied to terminate process",
+                    Some("Cross-database termination requires the bootstrap SQL role.".into()),
+                    None,
+                ));
+            }
+            if superuser {
+                return Ok(());
+            }
+            let detail = if pg_role_is_superuser(db, target)?
+                || (!is_predefined_role(target) && load_role_schema(db, target)?.is_none())
+            {
+                "Only roles with the SUPERUSER attribute may terminate processes of roles with the SUPERUSER attribute."
+            } else {
+                let roles = role_privilege_closure(db, &caller)?;
+                if roles.contains(&normalize_role_name(target)) || roles.contains("pg_signal_backend") {
+                    return Ok(());
+                }
+                "Only roles with privileges of the role whose process is being terminated or with privileges of the \"pg_signal_backend\" role may terminate this process."
+            };
+            Err(SqlError::coded(
+                "42501",
+                "permission denied to terminate process",
+                Some(detail.into()),
+                None,
+            ))
+        })?;
+        if !terminated {
+            crate::statement_context::report_notice(
+                Some("WARNING"),
+                "01000",
+                format!("PID {pid} is not a PostgreSQL backend process"),
+            );
+        }
+        Ok(SqlValue::Bool(terminated))
     }
 
     pub(crate) fn infer_sql_row_expr_type(&self, row: &SqlRow, expr: &Expr) -> Option<String> {
@@ -4182,7 +4335,7 @@ impl<'db> SqlEngine<'db> {
         let result = self.execute_query(query);
         sql_profile_scalar_subquery_elapsed(started);
         let result = result?;
-        scalar_subquery_value(result)
+        scalar_subquery_value(self.db_ref(), result)
     }
 
     pub(crate) fn execute_correlated_scalar_subquery(
@@ -4195,7 +4348,7 @@ impl<'db> SqlEngine<'db> {
         let result = self.execute_correlated_query(row, query);
         sql_profile_scalar_subquery_elapsed(started);
         let result = result?;
-        scalar_subquery_value(result)
+        scalar_subquery_value(self.db_ref(), result)
     }
 
     pub(crate) fn execute_correlated_query(
@@ -4651,6 +4804,8 @@ fn function_is_volatile(name: &str) -> bool {
             | "uuidv7"
             | "set_config"
             | "pg_notify"
+            | "pg_export_snapshot"
+            | "pg_terminate_backend"
             | "txid_current"
             | "pg_current_xact_id"
     ) || bare.starts_with("pg_sleep")

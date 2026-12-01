@@ -253,7 +253,58 @@ fn rewrite_select(db: &BicDb, query: &Query) -> Result<Option<Query>> {
         }
     }
     needs_rewrite |= collector.calls.iter().any(|call| call.user);
-    if collector.calls.is_empty() || !needs_rewrite {
+    if collector.calls.is_empty() {
+        return Ok(None);
+    }
+    // When ORDER BY names a scalar set-returning target, sort the values
+    // that target produced. Sorting the source row by the set function
+    // before expansion would leave the expanded rows in input order.
+    let mut expanded_order = None;
+    if query.order_by.is_some()
+        && query.locks.is_empty()
+        && matches!(
+            collector.calls.as_slice(),
+            [SrfCall {
+                shape: SrfShape::Scalar,
+                ..
+            }]
+        )
+        && select.projection.iter().all(|item| {
+            matches!(
+                item,
+                SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+            )
+        })
+    {
+        let normalized = rewrite_ordinal_order_by(
+            query,
+            &|relation| table_factor_column_names(db, relation),
+            db,
+        )?;
+        let mut order_by = normalized.as_ref().unwrap_or(query).order_by.clone();
+        let mut rewrites_order = false;
+        if let Some(OrderBy {
+            kind: OrderByKind::Expressions(orders),
+            ..
+        }) = &mut order_by
+        {
+            for order in orders {
+                if let Some(index) = collector
+                    .calls
+                    .iter()
+                    .position(|call| call.call == order.expr)
+                {
+                    order.expr = srf_column(index, "c");
+                    needs_rewrite = true;
+                    rewrites_order = true;
+                }
+            }
+        }
+        if rewrites_order {
+            expanded_order = order_by;
+        }
+    }
+    if !needs_rewrite {
         return Ok(None);
     }
     // Resolve the markers left for record outputs and their fields.
@@ -377,6 +428,9 @@ fn rewrite_select(db: &BicDb, query: &Query) -> Result<Option<Query>> {
     };
     target.projection = projection;
     target.from = parsed_select.from;
+    if let Some(order) = expanded_order {
+        rewritten.order_by = Some(order);
+    }
     Ok(Some(rewritten))
 }
 

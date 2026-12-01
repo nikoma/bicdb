@@ -63,7 +63,7 @@ enum Expr {
     Literal(JsonValue),
     Member(Box<Expr>, String),
     MemberWildcard(Box<Expr>),
-    Descendant(Box<Expr>, usize, Option<usize>),
+    Descendant(Box<Expr>, DescendantBounds),
     Array(Box<Expr>, Vec<ArraySelector>),
     Filter(Box<Expr>, Box<Expr>),
     Method(Box<Expr>, Method, Vec<Expr>),
@@ -74,6 +74,26 @@ enum Expr {
     IsUnknown(Box<Expr>),
     /// `last` inside an array subscript.
     Last,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DescendantBounds {
+    Levels(usize, Option<usize>),
+    Leaves,
+    LastToLevel(usize),
+}
+
+impl DescendantBounds {
+    fn suffix(self) -> String {
+        match self {
+            Self::Levels(0, None) => String::new(),
+            Self::Levels(minimum, None) => format!("{{{minimum} to last}}"),
+            Self::Levels(minimum, Some(maximum)) if minimum == maximum => format!("{{{minimum}}}"),
+            Self::Levels(minimum, Some(maximum)) => format!("{{{minimum} to {maximum}}}"),
+            Self::Leaves => "{last}".to_string(),
+            Self::LastToLevel(maximum) => format!("{{last to {maximum}}}"),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -968,8 +988,8 @@ impl Parser {
             Token::Star => {
                 if matches!(self.peek(), Token::Star) {
                     self.next();
-                    let (minimum, maximum) = self.descendant_bounds()?;
-                    Ok(Expr::Descendant(Box::new(left), minimum, maximum))
+                    let bounds = self.descendant_bounds()?;
+                    Ok(Expr::Descendant(Box::new(left), bounds))
                 } else {
                     Ok(Expr::MemberWildcard(Box::new(left)))
                 }
@@ -1050,36 +1070,34 @@ impl Parser {
         Ok(Expr::Filter(Box::new(left), Box::new(predicate)))
     }
 
-    fn descendant_bounds(&mut self) -> Result<(usize, Option<usize>)> {
+    fn descendant_bounds(&mut self) -> Result<DescendantBounds> {
         if !matches!(self.peek(), Token::LBrace) {
-            return Ok((0, None));
+            return Ok(DescendantBounds::Levels(0, None));
         }
         self.next();
-        let minimum = self.nonnegative_integer()?;
+        let minimum = self.descendant_level()?;
         let maximum = if matches!(self.peek(), Token::Ident(value) if value.eq_ignore_ascii_case("to"))
         {
             self.next();
-            if matches!(self.peek(), Token::Ident(value) if value.eq_ignore_ascii_case("last")) {
-                self.next();
-                None
-            } else {
-                Some(self.nonnegative_integer()?)
-            }
+            self.descendant_level()?
         } else {
-            Some(minimum)
+            minimum
         };
         self.expect(Token::RBrace)?;
-        if maximum.is_some_and(|maximum| maximum < minimum) {
-            return Err(syntax_error("jsonpath descendant maximum is below minimum"));
+        match (minimum, maximum) {
+            (None, None) => Ok(DescendantBounds::Leaves),
+            (None, Some(maximum)) => Ok(DescendantBounds::LastToLevel(maximum)),
+            (Some(minimum), maximum) => Ok(DescendantBounds::Levels(minimum, maximum)),
         }
-        Ok((minimum, maximum))
     }
 
-    fn nonnegative_integer(&mut self) -> Result<usize> {
+    fn descendant_level(&mut self) -> Result<Option<usize>> {
         match self.next() {
             Token::Number(value) => value
                 .parse::<usize>()
+                .map(Some)
                 .map_err(|_| syntax_error("jsonpath bound must be a nonnegative integer")),
+            Token::Ident(value) if value.eq_ignore_ascii_case("last") => Ok(None),
             token => Err(syntax_error(format!(
                 "expected nonnegative integer, found {token:?}"
             ))),
@@ -1243,14 +1261,8 @@ impl Expr {
             Self::Literal(value) => value.to_string(),
             Self::Member(base, name) => format!("{}.{}", base.pg_chain_base(), quoted(name)),
             Self::MemberWildcard(base) => format!("{}.*", base.pg_chain_base()),
-            Self::Descendant(base, minimum, maximum) => {
-                let bounds = match maximum {
-                    None if *minimum == 0 => String::new(),
-                    None => format!("{{{minimum} to last}}"),
-                    Some(maximum) if maximum == minimum => format!("{{{minimum}}}"),
-                    Some(maximum) => format!("{{{minimum} to {maximum}}}"),
-                };
-                format!("{}.**{bounds}", base.pg_chain_base())
+            Self::Descendant(base, bounds) => {
+                format!("{}.**{}", base.pg_chain_base(), bounds.suffix())
             }
             Self::Array(base, selectors) => format!(
                 "{}[{}]",
@@ -1322,14 +1334,8 @@ impl Expr {
             Self::Literal(value) => value.to_string(),
             Self::Member(base, name) => format!("{}.{}", base.canonical_text(), quoted(name)),
             Self::MemberWildcard(base) => format!("{}.*", base.canonical_text()),
-            Self::Descendant(base, minimum, maximum) => {
-                let bounds = match maximum {
-                    None if *minimum == 0 => String::new(),
-                    None => format!("{{{minimum} to last}}"),
-                    Some(maximum) if maximum == minimum => format!("{{{minimum}}}"),
-                    Some(maximum) => format!("{{{minimum} to {maximum}}}"),
-                };
-                format!("{}.**{bounds}", base.canonical_text())
+            Self::Descendant(base, bounds) => {
+                format!("{}.**{}", base.canonical_text(), bounds.suffix())
             }
             Self::Array(base, selectors) => format!(
                 "{}[{}]",
@@ -1469,10 +1475,10 @@ impl Expr {
                 }
                 Ok(output)
             }
-            Self::Descendant(base, minimum, maximum) => {
+            Self::Descendant(base, bounds) => {
                 let mut output = Vec::new();
                 for value in base.evaluate(context)? {
-                    descendants(&value, 0, *minimum, *maximum, &mut output);
+                    descendants(&value, 0, *bounds, &mut output);
                 }
                 Ok(output)
             }
@@ -1886,27 +1892,47 @@ fn member_values(
 fn descendants(
     value: &JsonValue,
     depth: usize,
-    minimum: usize,
-    maximum: Option<usize>,
+    bounds: DescendantBounds,
     output: &mut Vec<JsonValue>,
 ) {
-    if depth >= minimum && maximum.is_none_or(|maximum| depth <= maximum) {
-        output.push(value.clone());
-    }
-    if maximum.is_some_and(|maximum| depth >= maximum) {
-        return;
+    match bounds {
+        DescendantBounds::Levels(minimum, maximum) => {
+            if maximum.is_some_and(|maximum| maximum < minimum) {
+                return;
+            }
+            if depth >= minimum && maximum.is_none_or(|maximum| depth <= maximum) {
+                output.push(value.clone());
+            }
+            if maximum.is_some_and(|maximum| depth >= maximum) {
+                return;
+            }
+        }
+        DescendantBounds::LastToLevel(_) => return,
+        DescendantBounds::Leaves => {}
     }
     match value {
         JsonValue::Array(values) => {
             for value in values {
-                descendants(value, depth + 1, minimum, maximum, output);
+                descendants(value, depth + 1, bounds, output);
             }
         }
         JsonValue::Object(object) if !datetime::is_item(value) => {
-            for value in object.values() {
-                descendants(value, depth + 1, minimum, maximum, output);
+            if matches!(bounds, DescendantBounds::Leaves) {
+                // JSONB visits object members by key byte length, then by bytes.
+                let mut members: Vec<_> = object.iter().collect();
+                members.sort_unstable_by(|(left, _), (right, _)| {
+                    left.len().cmp(&right.len()).then_with(|| left.cmp(right))
+                });
+                for (_, value) in members {
+                    descendants(value, depth + 1, bounds, output);
+                }
+            } else {
+                for value in object.values() {
+                    descendants(value, depth + 1, bounds, output);
+                }
             }
         }
+        _ if depth > 0 && matches!(bounds, DescendantBounds::Leaves) => output.push(value.clone()),
         _ => {}
     }
 }

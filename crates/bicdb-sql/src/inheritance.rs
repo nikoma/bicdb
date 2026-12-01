@@ -272,6 +272,7 @@ pub(crate) fn inherited_table_definition(
             inherited.primary_key = false;
             inherited.attributes.not_null_name = None;
             inherited.attributes.not_null_not_valid = false;
+            inherited.attributes.statistics_target = None;
             if postgres {
                 inherited.attributes.inherited_local = Some(false);
             }

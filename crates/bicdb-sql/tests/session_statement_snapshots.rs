@@ -217,7 +217,12 @@ fn chained_direct_session_inherits_access_mode_and_starts_a_new_snapshot() {
             let root = tempfile::tempdir().unwrap();
             let db = seeded(mode.clone(), root.path());
             let mut sql = SqlSession::new_shared(&db);
-            assert_eq!(sql.execute(ending).unwrap_err().sqlstate(), "25P01");
+            let error = sql.execute(ending).unwrap_err();
+            assert_eq!(error.sqlstate(), "25P01");
+            assert_eq!(
+                error.to_string(),
+                format!("{ending} can only be used in transaction blocks")
+            );
             sql.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 .unwrap();
             let query = "SELECT rowkey FROM statement_rows ORDER BY rowkey";

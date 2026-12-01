@@ -85,9 +85,19 @@ pub fn parse_datestyle(value: &str) -> (DateStyle, DateOrder) {
     (style, order)
 }
 
-/// Session GUC key prefix recording the connection-start value a `RESET`
-/// returns `DateStyle`, `TimeZone` and `IntervalStyle` to.
-pub const STARTUP_DEFAULT_PREFIX: &str = "bicdb_startup_default:";
+/// Resolve the spelling of an IANA time zone, including names written
+/// with different casing. Keep the existing POSIX and fixed-offset forms.
+pub(crate) fn normalize_timezone_setting(value: &str) -> Option<String> {
+    if let Ok(zone) = value.parse::<chrono_tz::Tz>() {
+        return Some(zone.name().to_owned());
+    }
+    chrono_tz::TZ_VARIANTS
+        .iter()
+        .map(|zone| zone.name())
+        .find(|name| name.eq_ignore_ascii_case(value))
+        .map(str::to_owned)
+        .or_else(|| crate::eval::validate_timezone_name(value).then(|| value.to_owned()))
+}
 
 /// The canonical value of a date/time setting given at connection startup
 /// (`DateStyle`, `TimeZone`, `IntervalStyle`), or `None` when the name is not
@@ -97,8 +107,9 @@ pub fn normalize_startup_temporal_setting(name: &str, value: &str) -> Option<(St
         "datestyle" => crate::eval::normalize_datestyle_setting(value)
             .ok()
             .map(|value| ("datestyle".to_string(), value)),
-        "timezone" => crate::eval::validate_timezone_name(value)
-            .then(|| ("timezone".to_string(), value.to_string())),
+        "timezone" => {
+            normalize_timezone_setting(value).map(|value| ("timezone".to_string(), value))
+        }
         "intervalstyle" => {
             let lower = value.trim().to_ascii_lowercase();
             matches!(

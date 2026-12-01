@@ -2,6 +2,13 @@
 //! unchanged — a separate `impl` block on the same type.
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaDrop {
+    Ordinary,
+    TemporaryContents,
+    TemporaryNamespace,
+}
+
 struct DependentView {
     name: String,
     materialized: bool,
@@ -30,7 +37,7 @@ impl DependentView {
     }
 }
 
-fn validate_index_columns(index: &CreateIndex, columns: &[ColumnSchema]) -> Result<()> {
+pub(super) fn validate_index_columns(index: &CreateIndex, columns: &[ColumnSchema]) -> Result<()> {
     let check = |ident: &Ident| {
         let name = ident_value(ident);
         if columns
@@ -78,6 +85,39 @@ fn validate_index_columns(index: &CreateIndex, columns: &[ColumnSchema]) -> Resu
         }
     }
     index.include.iter().try_for_each(check)
+}
+
+/// Bind the PostgreSQL operator class and preserve the ordinary CREATE INDEX
+/// diagnostics for a named class with the wrong access method or input type.
+pub(super) fn bind_index_operator_class(
+    db: &BicDb,
+    access_method: &str,
+    pg_type: &str,
+    name: Option<&str>,
+) -> Result<&'static PgOpclassSpec> {
+    if let Some(name) = name {
+        if let Some(class) = pg_opclass_named_for_type(db, access_method, pg_type, name)? {
+            return Ok(class);
+        }
+        let bare_name = name.rsplit('.').next().unwrap_or(name);
+        if pg_opclass_specs().iter().any(|spec| {
+            spec.method_oid == access_method_oid(access_method) && spec.name == bare_name
+        }) {
+            return Err(SqlError::data_exception(
+                "42804",
+                format!("operator class \"{name}\" does not accept data type {pg_type}"),
+                Some(pg_type.to_string()),
+            ));
+        }
+        return Err(SqlError::undefined_object(format!(
+            "operator class \"{name}\" does not exist for access method \"{access_method}\""
+        )));
+    }
+    pg_default_opclass_for_type(db, access_method, pg_type)?.ok_or_else(|| {
+        SqlError::undefined_object(format!(
+            "data type {pg_type} has no default operator class for access method \"{access_method}\""
+        ))
+    })
 }
 
 impl<'db> SqlSession<'db> {
@@ -221,8 +261,15 @@ impl<'db> SqlSession<'db> {
         for (table, column) in columns {
             let mut schema = load_schema(self.db_ref(), &table)?
                 .ok_or_else(|| SqlError::InvalidCollection(table.clone()))?;
-            self.capture_table_state_undo(&table, &schema)?;
-            alter_table_drop_column(self.ddl_rows()?, &table, &mut schema, &column, false)?;
+            let dependent_statistics = self.prepare_column_drop(&table, &schema, &column)?;
+            alter_table_drop_column(
+                self.ddl_rows()?,
+                &table,
+                &mut schema,
+                &column,
+                false,
+                &dependent_statistics,
+            )?;
             self.change_column_privileges(&table, &column, None)?;
         }
 
@@ -423,6 +470,9 @@ impl<'db> SqlSession<'db> {
         mut check_option: Option<super::updatable_views::CheckOption>,
         with_data: bool,
     ) -> Result<SqlResult> {
+        if crate::citext::reads_heap(self.db_ref(), create_view.query.as_ref())? {
+            return Err(crate::citext::unsupported_heap_use());
+        }
         if let Some(placed) = self.temporary_view_target(create_view)? {
             return self.execute_create_view_with_options(&placed, check_option, with_data);
         }
@@ -455,7 +505,23 @@ impl<'db> SqlSession<'db> {
             .unwrap_or(requested);
         require_user_relation_name(&view)?;
         self.require_schema_create_privilege(&relation_schema_name(&create_view.name))?;
-        if load_schema(self.db_ref(), &view)?.is_some()
+        let occupied_other_kind = !oracle::is_oracle_database(self.db_ref())?
+            && load_view(self.db_ref(), &view)?.is_none()
+            && relation_namespace_occupied(
+                self.db_ref(),
+                &relation_schema_name(&create_view.name),
+                &view,
+            )?;
+        if occupied_other_kind && create_view.if_not_exists {
+            crate::statement_context::relation_exists_skipping(&view);
+            return Ok(SqlResult::command(if create_view.materialized {
+                "CREATE MATERIALIZED VIEW"
+            } else {
+                "CREATE VIEW"
+            }));
+        }
+        if occupied_other_kind
+            || load_schema(self.db_ref(), &view)?.is_some()
             || load_sequence(self.db_ref(), &view)?.is_some()
             || user_collection_names(self.db_ref())
                 .iter()
@@ -721,8 +787,12 @@ impl<'db> SqlSession<'db> {
         } else {
             "int8".to_string()
         };
-        self.require_schema_create_privilege(&relation_schema_name(name))?;
+        let namespace = relation_schema_name(name);
+        self.require_schema_create_privilege(&namespace)?;
         let sequence_name = relation_name(name)?;
+        if self.check_sequence_creation_namespace(&namespace, &sequence_name, if_not_exists)? {
+            return Ok(SqlResult::command("CREATE SEQUENCE"));
+        }
         let mut sequence =
             sequence_from_options(sequence_name, &sequence_data_type, sequence_options)?;
         if if_not_exists && load_sequence(self.db_ref(), &sequence.name)?.is_some() {
@@ -733,6 +803,34 @@ impl<'db> SqlSession<'db> {
         self.set_sequence_owned_by(&mut sequence, owned_by)?;
         self.create_session_sequence_if_missing(sequence, if_not_exists)?;
         Ok(SqlResult::command("CREATE SEQUENCE"))
+    }
+
+    /// Check the exact PostgreSQL creation namespace before writing a sequence.
+    /// True means IF NOT EXISTS already found an occupied relation name.
+    pub(super) fn check_sequence_creation_namespace(
+        &self,
+        namespace: &str,
+        sequence: &str,
+        if_not_exists: bool,
+    ) -> Result<bool> {
+        if oracle::is_oracle_database(self.db_ref())?
+            || !relation_namespace_occupied(self.db_ref(), namespace, sequence)?
+        {
+            return Ok(false);
+        }
+        if if_not_exists {
+            crate::statement_context::relation_exists_skipping(sequence);
+            return Ok(true);
+        }
+        Err(SqlError::coded_public(
+            "42P07",
+            format!(
+                "relation \"{}\" already exists",
+                catalog_display_name(sequence)
+            ),
+            None,
+            None,
+        ))
     }
 
     pub(super) fn set_sequence_owned_by(
@@ -855,6 +953,7 @@ impl<'db> SqlSession<'db> {
         cascade: bool,
         purge: bool,
     ) -> Result<bool> {
+        self.db_ref().require_no_concurrent_sql_index_owner(table)?;
         let partitions = list_schemas(self.db_ref())?
             .into_iter()
             .filter(|schema| {
@@ -922,13 +1021,23 @@ impl<'db> SqlSession<'db> {
                     .iter()
                     .map(relation_name)
                     .collect::<Result<Vec<_>>>()?;
-                for name in names {
-                    let table = relation_name(name)?;
-                    // DROP TABLE destroys a relation outright and had no
-                    // ownership check: any authenticated role could delete
-                    // any tenant's table.
-                    self.require_table_ownership(&table, "drop it")?;
-                    if !self.drop_table_and_partitions(&table, &dropping, cascade, purge)? {
+                for name in &dropping {
+                    if crate::foreign_data::foreign_table(self.db_ref(), self.read_tx(), name)?
+                        .is_some()
+                    {
+                        return Err(SqlError::data_exception_public(
+                            "42809",
+                            format!("\"{}\" is not a table", catalog_display_name(name)),
+                            None,
+                        ));
+                    }
+                }
+                for table in &dropping {
+                    self.require_table_ownership(table, "drop it")?;
+                    self.db_ref().require_no_concurrent_sql_index_owner(table)?;
+                }
+                for table in &dropping {
+                    if !self.drop_table_and_partitions(table, &dropping, cascade, purge)? {
                         if !if_exists {
                             return Err(SqlError::RaisedException {
                                 sqlstate: "42P01".to_string(),
@@ -1154,8 +1263,11 @@ impl<'db> SqlSession<'db> {
                                 && !grant.role.eq_ignore_ascii_case(&role)
                                 && !grant.member.eq_ignore_ascii_case(&role)
                         });
-                    let foreign_data_dependency =
-                        crate::foreign_data::role_is_referenced(self.db_ref(), &role)?;
+                    let foreign_data_dependency = crate::foreign_data::role_is_referenced(
+                        self.db_ref(),
+                        self.read_tx(),
+                        &role,
+                    )?;
                     if table_dependency
                         || foreign_data_dependency
                         || owns_type
@@ -1192,8 +1304,7 @@ impl<'db> SqlSession<'db> {
                             )?;
                         }
                     }
-                    self.capture_role_undo(&role)?;
-                    delete_role_record(self.db_mut()?, &role)?;
+                    self.remove_session_role_record(&role)?;
                 }
                 Ok(SqlResult::command("DROP ROLE"))
             }
@@ -1333,19 +1444,22 @@ impl<'db> SqlSession<'db> {
         names: &[ObjectName],
         cascade: bool,
     ) -> Result<SqlResult> {
-        self.drop_schemas(if_exists, names, cascade, false)
+        self.drop_schemas(if_exists, names, cascade, SchemaDrop::Ordinary)
     }
 
-    /// Drops this session's temporary schema and everything in it, as
-    /// PostgreSQL does when the session ends or runs `DISCARD TEMP`.
-    pub(crate) fn drop_session_temp_schema(&mut self) -> Result<()> {
+    /// DISCARD clears this session's objects and retains its allocated namespace.
+    pub(crate) fn discard_session_temp_objects(&mut self) -> Result<()> {
         let Some(temp) = self.temp_schema_name() else {
             return Ok(());
         };
-        self.drop_temp_schema_named(&temp)
+        self.remove_temp_objects(&temp, SchemaDrop::TemporaryContents)
     }
 
     pub(crate) fn drop_temp_schema_named(&mut self, temp: &str) -> Result<()> {
+        self.remove_temp_objects(temp, SchemaDrop::TemporaryNamespace)
+    }
+
+    fn remove_temp_objects(&mut self, temp: &str, operation: SchemaDrop) -> Result<()> {
         if !crate::search_path::is_temp_schema(temp)
             || load_namespace(self.db_ref(), temp)?.is_none()
         {
@@ -1359,9 +1473,20 @@ impl<'db> SqlSession<'db> {
             .map(|rule| rule.table.clone())
             .collect::<Vec<_>>();
         let name = ObjectName::from(vec![Ident::with_quote('"', temp.to_string())]);
-        self.drop_schemas(true, &[name], true, true)?;
-        crate::query_rules::drop_rules_of_relations(self.db_mut()?, &relations)?;
-        super::temp_tables::forget_on_commit(temp, None);
+        self.drop_schemas(true, &[name], true, operation)?;
+        let rules = crate::query_rules::drop_rules_of_relations(self.db_mut()?, &relations)?;
+        let actions = super::temp_tables::take_on_commit(temp);
+        if self.tx.is_some() {
+            self.ddl_undo
+                .extend(rules.into_iter().map(|(key, rule)| DdlUndo::RestoreRule {
+                    key,
+                    previous: Some(rule),
+                }));
+            self.ddl_undo.push(DdlUndo::RestoreTempOnCommit {
+                schema: temp.to_string(),
+                actions,
+            });
+        }
         Ok(())
     }
 
@@ -1370,8 +1495,9 @@ impl<'db> SqlSession<'db> {
         if_exists: bool,
         names: &[ObjectName],
         cascade: bool,
-        temporary: bool,
+        operation: SchemaDrop,
     ) -> Result<SqlResult> {
+        let temporary = operation != SchemaDrop::Ordinary;
         struct Contents {
             namespace: NamespaceSchema,
             tables: Vec<String>,
@@ -1420,6 +1546,32 @@ impl<'db> SqlSession<'db> {
                 &format!("schema {schema}"),
                 "drop it",
             )?;
+            if cascade
+                && load_extension_schema(self.db_ref(), crate::citext::NAME)?.is_some_and(
+                    |extension| extension.schema == schema && extension.citext_type.is_some(),
+                )
+            {
+                return Err(SqlError::Unsupported(
+                    "DROP SCHEMA CASCADE with an installed citext extension is not supported"
+                        .into(),
+                ));
+            }
+            if !temporary
+                && crate::foreign_data::postgres_fdw_depends_on_schema(
+                    self.db_ref(),
+                    self.read_tx(),
+                    &schema,
+                )?
+            {
+                if cascade {
+                    return Err(SqlError::Unsupported(
+                        "DROP SCHEMA CASCADE with postgres_fdw objects is not supported".into(),
+                    ));
+                }
+                return Err(SqlError::dependent_objects_still_exist(format!(
+                    "cannot drop schema {schema} because postgres_fdw objects depend on it"
+                )));
+            }
             let in_schema = |relation: &str| {
                 relation_catalog_namespace(self.db_ref(), relation)
                     .is_ok_and(|namespace| namespace == schema)
@@ -1612,7 +1764,7 @@ impl<'db> SqlSession<'db> {
                 && target.operators.is_empty()
                 && target.sequences.is_empty()
         });
-        if cascade && reportable {
+        if cascade && reportable && operation != SchemaDrop::TemporaryContents {
             let objects = cascaded
                 .into_iter()
                 .flat_map(|(_, objects)| objects)
@@ -1694,6 +1846,9 @@ impl<'db> SqlSession<'db> {
                 .collect::<Vec<_>>();
             if !types.is_empty() {
                 self.execute_drop(ObjectType::Type, true, &types, true, true)?;
+            }
+            if operation == SchemaDrop::TemporaryContents {
+                continue;
             }
             for grant in list_privileges(self.db_ref())? {
                 if grant.object_type == PrivilegeObjectType::Schema && grant.object_name == schema {
@@ -1937,8 +2092,15 @@ impl<'db> SqlSession<'db> {
             if schema.column(&column).is_none() {
                 continue;
             }
-            self.capture_table_state_undo(&table, &schema)?;
-            alter_table_drop_column(self.ddl_rows()?, &table, &mut schema, &column, false)?;
+            let dependent_statistics = self.prepare_column_drop(&table, &schema, &column)?;
+            alter_table_drop_column(
+                self.ddl_rows()?,
+                &table,
+                &mut schema,
+                &column,
+                false,
+                &dependent_statistics,
+            )?;
         }
         for (table, column) in dependent_defaults {
             let Some(mut schema) = load_schema(self.db_ref(), &table)? else {
@@ -1960,6 +2122,26 @@ impl<'db> SqlSession<'db> {
         Ok(())
     }
 
+    fn prepare_column_drop(
+        &mut self,
+        table: &str,
+        schema: &TableSchema,
+        column: &str,
+    ) -> Result<Vec<Record>> {
+        let mut dependent_statistics = Vec::new();
+        if !oracle::is_oracle_database(self.db_ref())? {
+            if let Some(index) = drop_column_index(schema, column) {
+                dependent_statistics = crate::stats_ext::directly_dependent_statistics(
+                    self.db_ref(),
+                    table,
+                    &schema.columns[index].name,
+                )?;
+            }
+        }
+        self.capture_table_state_with_statistics_undo(table, schema, &dependent_statistics)?;
+        Ok(dependent_statistics)
+    }
+
     pub(crate) fn execute_alter_table(&mut self, alter_table: &AlterTable) -> Result<SqlResult> {
         if alter_table.if_exists {
             let target = relation_name(&alter_table.name)?;
@@ -1974,6 +2156,10 @@ impl<'db> SqlSession<'db> {
                 return Ok(SqlResult::command("ALTER TABLE"));
             }
         }
+        let target = relation_name(&alter_table.name)?;
+        self.require_table_ownership(&target, "ALTER TABLE")?;
+        self.db_ref()
+            .require_no_concurrent_sql_index_owner(&target)?;
         if let Some(result) = self.execute_inherited_alter_table(alter_table)? {
             return Ok(result);
         }
@@ -1995,14 +2181,7 @@ impl<'db> SqlSession<'db> {
                 return Ok(SqlResult::command("ALTER TABLE"));
             }
         }
-        // CR-3: ALTER TABLE reaches DISABLE ROW LEVEL SECURITY and OWNER TO,
-        // so an ungated path let any user switch off a table's RLS or take it
-        // over outright.
-        {
-            let target = relation_name(&alter_table.name)?;
-            self.require_table_ownership(&target, "ALTER TABLE")?;
-        }
-        let mut table = relation_name(&alter_table.name)?;
+        let mut table = target;
         let mut schema = load_schema(self.db_ref(), &table)?
             .ok_or_else(|| SqlError::InvalidCollection(table.clone()))?;
         Self::reject_typed_table_change(&schema, &alter_table.operations)?;
@@ -2258,13 +2437,15 @@ impl<'db> SqlSession<'db> {
                                 Some(column_name.clone()),
                             ));
                         }
+                        self.guard_indexed_partition_column_change(&schema, &column_name, true)?;
                         if !*if_exists || schema.column(&column_name).is_some() {
                             self.ensure_table_row_type_change_allowed(&schema)?;
                         }
                         let owned_sequence = schema
                             .column(&column_name)
                             .and_then(|column| column.default_sequence.clone());
-                        self.capture_table_state_undo(&table, &schema)?;
+                        let dependent_statistics =
+                            self.prepare_column_drop(&table, &schema, &column_name)?;
                         if let Some(column) = schema.column(&column_name) {
                             let column = column.name.clone();
                             handle_policy_column_drop(
@@ -2282,6 +2463,7 @@ impl<'db> SqlSession<'db> {
                             &mut schema,
                             &column_name,
                             *if_exists,
+                            &dependent_statistics,
                         )?;
                         self.change_column_privileges(&table, &column_name, None)?;
                         if let Some(sequence_name) = owned_sequence {
@@ -2306,6 +2488,7 @@ impl<'db> SqlSession<'db> {
                 } => {
                     let old_column = ident_value(old_column_name);
                     let new_column = ident_value(new_column_name);
+                    self.guard_indexed_partition_column_change(&schema, &old_column, false)?;
                     let previous_schema = schema.clone();
                     let attribute_index = previous_schema
                         .columns
@@ -2315,7 +2498,29 @@ impl<'db> SqlSession<'db> {
                     let owned_sequence = schema
                         .column(&old_column)
                         .and_then(|column| column.default_sequence.clone());
-                    self.capture_table_state_undo(&table, &schema)?;
+                    let mut original_statistics = Vec::new();
+                    let mut updated_statistics = Vec::new();
+                    if !oracle::is_oracle_database(self.db_ref())? {
+                        // Match the same actual column the physical rename
+                        // resolves, before the schema or its rows change.
+                        if let Some(index) = drop_column_index(&schema, &old_column) {
+                            let actual = &schema.columns[index].name;
+                            (original_statistics, updated_statistics) =
+                                crate::stats_ext::rename_expression_statistics_column(
+                                    self.db_ref(),
+                                    &schema,
+                                    actual,
+                                    &new_column,
+                                )?
+                                .into_iter()
+                                .unzip();
+                        }
+                    }
+                    self.capture_table_state_with_statistics_undo(
+                        &table,
+                        &schema,
+                        &original_statistics,
+                    )?;
                     if let Some(column) = schema.column(&old_column) {
                         let column = column.name.clone();
                         rename_policy_column_references(&mut schema, &column, &new_column)?;
@@ -2326,6 +2531,7 @@ impl<'db> SqlSession<'db> {
                         &mut schema,
                         &old_column,
                         &new_column,
+                        updated_statistics,
                     )?;
                     self.change_column_privileges(&table, &old_column, Some(&new_column))?;
                     if let Some(index) = attribute_index {
@@ -2966,7 +3172,7 @@ impl<'db> SqlSession<'db> {
         if let Err(error) = apply_result {
             for (name, previous, records) in snapshots.into_iter().rev() {
                 if let Some(records) = records {
-                    restore_table_state(self.db_mut()?, &name, &previous, records)?;
+                    restore_table_state(self.db_mut()?, &name, &previous, records, Vec::new())?;
                 } else {
                     save_schema(self.db_mut()?, &previous)?;
                 }
@@ -3938,20 +4144,16 @@ impl<'db> SqlSession<'db> {
         &mut self,
         create_index: &CreateIndex,
     ) -> Result<SqlResult> {
+        self.create_index_on_relation(create_index, false)
+    }
+
+    pub(super) fn create_index_on_relation(
+        &mut self,
+        create_index: &CreateIndex,
+        partition_only: bool,
+    ) -> Result<SqlResult> {
         if create_index.concurrently {
-            // Refused rather than silently stripped: BicDB's index build
-            // holds the database's exclusive write lock for its whole
-            // duration, which is the OPPOSITE of what CONCURRENTLY promises.
-            // A client that asked for a non-blocking build must not get a
-            // blocking one without knowing. Design for the real thing:
-            // docs/create-index-concurrently-design.md.
-            return Err(SqlError::Unsupported(
-                "CREATE INDEX CONCURRENTLY is not supported yet: BicDB index builds \
-                 currently serialize writes for the build's duration. Run CREATE INDEX \
-                 (blocking) in a maintenance window, or track \
-                 docs/create-index-concurrently-design.md for the non-blocking design."
-                    .to_string(),
-            ));
+            return Err(concurrent_index_creation_error(self.tx.is_some()));
         }
         let table = relation_name(&create_index.table_name)?;
         // Building an index changes the storage and write cost of someone
@@ -3974,6 +4176,14 @@ impl<'db> SqlSession<'db> {
                     .transpose()?
                     .unwrap_or_else(|| format!("idx_{}_{}", table, view.indexes.len() + 1));
 
+                let namespace = relation_catalog_namespace(self.db_ref(), &view.name)?;
+                if self.require_index_target_namespace(
+                    &namespace,
+                    &index_name,
+                    create_index.if_not_exists,
+                )? {
+                    return Ok(SqlResult::command("CREATE INDEX"));
+                }
                 if !self
                     .db_ref()
                     .index_definitions()
@@ -4025,12 +4235,15 @@ impl<'db> SqlSession<'db> {
                     metadata_only: true,
                     predicate: None,
                     partition_parent: None,
+                    partition_only: false,
+                    included_columns: Vec::new(),
                 });
                 save_view(self.db_mut()?, &view)?;
                 return Ok(SqlResult::command("CREATE INDEX"));
             }
             return Err(SqlError::InvalidCollection(table.clone()));
         };
+        let citext_column = crate::citext::create_index_column(&schema, create_index)?;
         if !oracle::is_oracle_database(self.db_ref())? {
             validate_index_columns(create_index, &schema.columns)?;
         }
@@ -4063,7 +4276,7 @@ impl<'db> SqlSession<'db> {
                 // schema, so it can repeat a permanent index's name.
                 match object_name_parts(name).as_slice() {
                     [index] if crate::search_path::is_temp_schema(&schema.schema_name) => {
-                        relation_name_from_parts(&[schema.schema_name.clone(), index.clone()])
+                        super::partition_indexes::local_table_index_name(&schema, index)
                     }
                     _ => index_relation_name(name),
                 }
@@ -4078,16 +4291,33 @@ impl<'db> SqlSession<'db> {
                         .map(crate::sql_text::sql_text)
                         .collect::<Vec<_>>()
                         .join(", ");
-                    self.choose_default_index_name(&schema, &expression)
+                    let name = self.choose_default_index_name(&schema, &expression)?;
+                    super::partition_indexes::local_table_index_name(&schema, &name)
                 },
                 Ok,
             )?;
-        if !self
-            .db_ref()
-            .index_definitions()
-            .iter()
-            .any(|definition| definition.name == index_name)
-            && !schema.indexes.iter().any(|index| index.name == index_name)
+        let pending_full_text = if partition_only {
+            None
+        } else {
+            self.owned_pending_full_text_build(create_index, &schema, &table, &index_name)?
+        };
+        if pending_full_text.is_none()
+            && self.require_index_target_namespace(
+                &schema.schema_name,
+                &index_name,
+                create_index.if_not_exists,
+            )?
+        {
+            return Ok(SqlResult::command("CREATE INDEX"));
+        }
+        // The unfinished Core definition does not yet have a SQL catalog OID.
+        if pending_full_text.is_some()
+            || (!self
+                .db_ref()
+                .index_definitions()
+                .iter()
+                .any(|definition| definition.name == index_name)
+                && !schema.indexes.iter().any(|index| index.name == index_name))
         {
             require_unused_relation_oid(
                 self.db_ref(),
@@ -4126,6 +4356,55 @@ impl<'db> SqlSession<'db> {
         {
             crate::statement_context::relation_exists_skipping(&index_name);
             return Ok(SqlResult::command("CREATE INDEX"));
+        }
+        if partition_only
+            && (citext_column.is_some()
+                || !matches!(
+                    create_index.using,
+                    None | Some(sqlparser::ast::IndexType::BTree)
+                )
+                || !create_index.with.is_empty()
+                || !create_index.index_options.is_empty()
+                || !create_index.alter_options.is_empty()
+                || create_index.nulls_distinct == Some(false))
+        {
+            return Err(SqlError::Unsupported(
+                "partitioned CREATE INDEX ON ONLY supports B-tree keys and default index options"
+                    .into(),
+            ));
+        }
+        if let Some(column) = citext_column {
+            let collations = vec![column.collation_oid()];
+            let column = column.name.clone();
+            return self.with_statement_transaction(|session| {
+                session.create_session_citext_index(IndexDefinition {
+                    nulls_not_distinct: false,
+                    name: index_name.clone(),
+                    collection: table,
+                    fields: vec![IndexField::MetadataPath(vec![column])],
+                    unique: true,
+                    kind: IndexKind::BTree,
+                    predicate: None,
+                    exclusion: None,
+                })?;
+                schema.indexes.push(IndexSchema {
+                    name: index_name,
+                    expression,
+                    source_expressions: Vec::new(),
+                    operator_classes: Vec::new(),
+                    internal_index_names: Vec::new(),
+                    collations,
+                    unique: true,
+                    access_method: "btree".into(),
+                    metadata_only: false,
+                    predicate: None,
+                    partition_parent: None,
+                    partition_only: false,
+                    included_columns: Vec::new(),
+                });
+                session.save_session_schema(&schema)?;
+                Ok(SqlResult::command("CREATE INDEX"))
+            });
         }
         let access_method = index_access_method_name(create_index.using.as_ref()).to_string();
         if access_method_oid(&access_method) == 0 {
@@ -4206,45 +4485,14 @@ impl<'db> SqlSession<'db> {
             let Some(pg_type) = projected_expr_pg_type(&column.column.expr, Some(&schema)) else {
                 continue;
             };
-            if let Some(operator_class) = column.operator_class.as_ref() {
-                let operator_class = operator_class.to_string();
-                if pg_opclass_named_for_type(
-                    self.db_ref(),
-                    &access_method,
-                    &pg_type,
-                    &operator_class,
-                )?
-                .is_none()
-                {
-                    let bare_name = operator_class.rsplit('.').next().unwrap_or(&operator_class);
-                    let exists = pg_opclass_specs().iter().any(|spec| {
-                        spec.method_oid == access_method_oid(&access_method)
-                            && spec.name == bare_name
-                    });
-                    if exists {
-                        return Err(SqlError::data_exception(
-                            "42804",
-                            format!(
-                                "operator class \"{operator_class}\" does not accept data type {pg_type}"
-                            ),
-                            Some(pg_type),
-                        ));
-                    }
-                    return Err(SqlError::undefined_object(format!(
-                        "operator class \"{operator_class}\" does not exist for access method \"{access_method}\""
-                    )));
-                }
-                selected_operator_classes.push(operator_class);
-            } else {
-                let Some(default) =
-                    pg_default_opclass_for_type(self.db_ref(), &access_method, &pg_type)?
-                else {
-                    return Err(SqlError::undefined_object(format!(
-                        "data type {pg_type} has no default operator class for access method \"{access_method}\""
-                    )));
-                };
-                selected_operator_classes.push(default.name.to_string());
-            }
+            let spelling = column.operator_class.as_ref().map(ToString::to_string);
+            let class = bind_index_operator_class(
+                self.db_ref(),
+                &access_method,
+                &pg_type,
+                spelling.as_deref(),
+            )?;
+            selected_operator_classes.push(spelling.unwrap_or_else(|| class.name.to_string()));
         }
         if let Some(pg_type) = create_index.columns.iter().find_map(|column| {
             type_without_comparison_operators(
@@ -4339,6 +4587,8 @@ impl<'db> SqlSession<'db> {
                 metadata_only: false,
                 predicate: None,
                 partition_parent: None,
+                partition_only: false,
+                included_columns: Vec::new(),
             });
             self.save_session_schema(&schema)?;
             return Ok(SqlResult::command("CREATE INDEX"));
@@ -4386,6 +4636,8 @@ impl<'db> SqlSession<'db> {
                 metadata_only: false,
                 predicate: None,
                 partition_parent: None,
+                partition_only: false,
+                included_columns: Vec::new(),
             });
             self.save_session_schema(&schema)?;
             return Ok(SqlResult::command("CREATE INDEX"));
@@ -4441,6 +4693,8 @@ impl<'db> SqlSession<'db> {
                 metadata_only: false,
                 predicate: None,
                 partition_parent: None,
+                partition_only: false,
+                included_columns: Vec::new(),
             });
             self.save_session_schema(&schema)?;
             return Ok(SqlResult::command("CREATE INDEX"));
@@ -4454,10 +4708,17 @@ impl<'db> SqlSession<'db> {
             // and compression are engine-owned and parallel; SQL only
             // evaluates the declared expression for each bounded row batch.
             if self.tx.is_none() && self.db_ref().is_server_paged() {
-                let signature = crate::sql_text::sql_text(&expression_ast);
+                let (context, signature) = match pending_full_text {
+                    Some(build) => build,
+                    None => {
+                        let context = super::raw_index_fts::FullTextBuildContext::capture(self)?;
+                        let signature = context.source_signature(&expression_ast)?;
+                        (context, signature)
+                    }
+                };
                 let progress = self
                     .db_ref()
-                    .prepare_full_text_build(&index_name, &table, &signature)
+                    .prepare_sql_full_text_build(&index_name, &table, &signature)
                     .map_err(SqlError::from)?;
                 if progress.needs_tokenization {
                     let batch_rows = (progress.memory_bytes / (64 * 1024)).clamp(64, 8_192);
@@ -4477,6 +4738,7 @@ impl<'db> SqlSession<'db> {
                                     &expression_ast,
                                     &batch,
                                     progress.workers,
+                                    &context,
                                 ) {
                                     Ok(blobs) => blobs,
                                     Err(error) => {
@@ -4536,18 +4798,10 @@ impl<'db> SqlSession<'db> {
                     self.insert_session_records(&table, records)?;
                 }
             }
-            self.create_session_index(IndexDefinition {
-                nulls_not_distinct: false,
-                name: index_name.clone(),
-                collection: table.clone(),
-                fields: vec![IndexField::MetadataPath(vec![full_text_projection_field(
-                    &index_name,
-                )])],
-                unique: false,
-                kind: IndexKind::FullText,
-                predicate: None,
-                exclusion: None,
-            })?;
+            self.create_session_index(super::raw_index_fts::sql_full_text_index_definition(
+                &table,
+                &index_name,
+            ))?;
             schema.indexes.push(IndexSchema {
                 name: index_name,
                 expression,
@@ -4560,6 +4814,8 @@ impl<'db> SqlSession<'db> {
                 metadata_only: false,
                 predicate: None,
                 partition_parent: None,
+                partition_only: false,
+                included_columns: Vec::new(),
             });
             self.save_session_schema(&schema)?;
             return Ok(SqlResult::command("CREATE INDEX"));
@@ -4572,7 +4828,7 @@ impl<'db> SqlSession<'db> {
         {
             Ok(fields) => fields,
             // A catalog placeholder cannot enforce a uniqueness promise.
-            Err(error) if create_index.unique => return Err(error),
+            Err(error) if create_index.unique || partition_only => return Err(error),
             Err(_) => {
                 schema.indexes.push(IndexSchema {
                     name: index_name,
@@ -4586,11 +4842,109 @@ impl<'db> SqlSession<'db> {
                     metadata_only: true,
                     predicate: None,
                     partition_parent: None,
+                    partition_only: false,
+                    included_columns: Vec::new(),
                 });
                 self.save_session_schema(&schema)?;
                 return Ok(SqlResult::command("CREATE INDEX"));
             }
         };
+        let included_columns = create_index
+            .include
+            .iter()
+            .map(ident_value)
+            .collect::<Vec<_>>();
+        if partition_only {
+            let mut included = BTreeSet::new();
+            for name in &included_columns {
+                if !schema.column(name).is_some_and(|column| !column.hidden) {
+                    return Err(SqlError::data_exception_public(
+                        "42703",
+                        format!("column \"{name}\" does not exist"),
+                        None,
+                    ));
+                }
+                if !included.insert(name) || create_index.columns.iter().any(|key| {
+                    matches!(&key.column.expr, Expr::Identifier(ident) if ident_value(ident) == name.as_str())
+                }) {
+                    return Err(SqlError::invalid_parameter_value(
+                        "included columns must not intersect with key columns",
+                    ));
+                }
+            }
+
+            let supported_keys = create_index.columns.iter().all(|key| {
+                let expression = unwrap_nested_expr(&key.column.expr);
+                let column = match expression {
+                    Expr::Identifier(column) => {
+                        return schema.column(&ident_value(column)).is_some()
+                    }
+                    Expr::Function(function)
+                        if matches!(
+                            object_name(&function.name).ok().as_deref(),
+                            Some("lower" | "upper" | "pg_catalog.lower" | "pg_catalog.upper")
+                        ) =>
+                    {
+                        let Some(args) = positional_function_args(&function.args) else {
+                            return false;
+                        };
+                        match args.as_slice() {
+                            [argument] => match unwrap_nested_expr(argument) {
+                                Expr::Identifier(column) => column,
+                                _ => return false,
+                            },
+                            _ => return false,
+                        }
+                    }
+                    _ => return false,
+                };
+                schema
+                    .column(&ident_value(column))
+                    .is_some_and(|column| column.pg_type == "text")
+            });
+            if !supported_keys
+                || fields.iter().any(|field| {
+                    !matches!(
+                        field,
+                        IndexField::Id
+                            | IndexField::MetadataPath(_)
+                            | IndexField::Lower(_)
+                            | IndexField::Upper(_)
+                    )
+                })
+            {
+                return Err(SqlError::Unsupported(
+                    "partitioned CREATE INDEX ON ONLY requires executable B-tree keys".into(),
+                ));
+            }
+            if let Some(predicate) = &create_index.predicate {
+                partial_index_predicate(&schema, predicate)?;
+            }
+            schema.indexes.push(IndexSchema {
+                name: index_name,
+                expression,
+                source_expressions: create_index
+                    .columns
+                    .iter()
+                    .map(|column| crate::sql_text::sql_text(&column.column.expr))
+                    .collect(),
+                operator_classes: selected_operator_classes,
+                internal_index_names: Vec::new(),
+                collations,
+                unique: create_index.unique,
+                access_method,
+                metadata_only: true,
+                predicate: create_index
+                    .predicate
+                    .as_ref()
+                    .map(crate::sql_text::sql_text),
+                partition_parent: None,
+                partition_only: true,
+                included_columns,
+            });
+            self.save_session_schema(&schema)?;
+            return Ok(SqlResult::command("CREATE INDEX"));
+        }
         // A legacy scalar envelope without an ordered key cannot be silently
         // indexed as NULL. Require explicit type reconciliation before build.
         fn has_timestamp_day(field: &IndexField) -> bool {
@@ -4660,6 +5014,8 @@ impl<'db> SqlSession<'db> {
             metadata_only: false,
             predicate: predicate_text,
             partition_parent: None,
+            partition_only: false,
+            included_columns,
         });
         self.save_session_schema(&schema)?;
         Ok(SqlResult::command("CREATE INDEX"))

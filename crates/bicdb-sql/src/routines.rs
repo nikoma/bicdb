@@ -3424,6 +3424,23 @@ pub(crate) fn list_routines(db: &BicDb) -> Result<Vec<RoutineSchema>> {
 }
 
 pub(crate) fn save_routine(db: &mut BicDb, routine: &RoutineSchema) -> Result<()> {
+    for name in routine
+        .arg_types
+        .iter()
+        .map(|arg| arg.pg_type.as_str())
+        .chain(std::iter::once(routine.return_type.as_str()))
+    {
+        if !name.to_ascii_lowercase().contains(crate::citext::NAME) {
+            continue;
+        }
+        if let Some(oid) = resolve_regtype_oid(db, name)? {
+            if load_user_type_by_oid(db, i64::from(oid))?
+                .is_some_and(|ty| crate::citext::is_member(&ty.kind))
+            {
+                return Err(crate::citext::unsupported());
+            }
+        }
+    }
     if routine.oracle_invalid.is_some() {
         db.enable_oracle_invalid_routines_v1()?;
     }
@@ -3833,18 +3850,22 @@ pub(crate) fn alter_table_add_column(
     save_schema(rows.db, schema)
 }
 
+pub(crate) fn drop_column_index(schema: &TableSchema, column: &str) -> Option<usize> {
+    schema
+        .columns
+        .iter()
+        .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
+}
+
 pub(crate) fn alter_table_drop_column(
     mut rows: DdlRows<'_>,
     table: &str,
     schema: &mut TableSchema,
     column: &str,
     if_exists: bool,
+    dependent_statistics: &[Record],
 ) -> Result<()> {
-    let Some(idx) = schema
-        .columns
-        .iter()
-        .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
-    else {
+    let Some(idx) = drop_column_index(schema, column) else {
         if if_exists {
             crate::statement_context::report_notice(
                 None,
@@ -3917,6 +3938,9 @@ pub(crate) fn alter_table_drop_column(
         }
     });
     schema.indexes.retain(|index| {
+        if index.partition_only {
+            return !crate::ddl_alter::index_references_column(index, &actual);
+        }
         !index
             .expression
             .split(',')
@@ -3950,14 +3974,18 @@ pub(crate) fn alter_table_drop_column(
         for (_, record) in rekeyed {
             rows.store(table, record)?;
         }
-        return save_schema(rows.db, schema);
+    } else {
+        rows.rewrite(table, |record| {
+            let mut record = record.clone();
+            remove_record_column(&mut record, &actual);
+            Ok(Some(record))
+        })?;
     }
-    rows.rewrite(table, |record| {
-        let mut record = record.clone();
-        remove_record_column(&mut record, &actual);
-        Ok(Some(record))
-    })?;
-    save_schema(rows.db, schema)
+    let changes = dependent_statistics
+        .iter()
+        .map(|record| (crate::stats_ext::STATS_COLLECTION, record.id.clone(), None))
+        .collect();
+    save_schema_with_catalog_changes(rows.db, schema, changes)
 }
 
 /// A primary key that another table's foreign key references cannot be
@@ -4030,17 +4058,14 @@ pub(crate) fn alter_table_rename_column(
     schema: &mut TableSchema,
     old_column: &str,
     new_column: &str,
+    updated_statistics: Vec<Record>,
 ) -> Result<()> {
     if schema.column(new_column).is_some() {
         return Err(SqlError::InvalidSql(format!(
             "column \"{new_column}\" of relation \"{table}\" already exists"
         )));
     }
-    let Some(idx) = schema
-        .columns
-        .iter()
-        .position(|candidate| candidate.name.eq_ignore_ascii_case(old_column))
-    else {
+    let Some(idx) = drop_column_index(schema, old_column) else {
         return Err(SqlError::InvalidSql(format!(
             "column \"{old_column}\" of relation \"{table}\" does not exist"
         )));
@@ -4050,6 +4075,7 @@ pub(crate) fn alter_table_rename_column(
             "ALTER TABLE RENAME COLUMN for primary key columns is not supported".to_string(),
         ));
     }
+    crate::stats_ext::require_stats_records_reader(db, &updated_statistics)?;
     let old_actual = schema.columns[idx].name.clone();
     for column in &mut schema.virtual_generated_columns {
         if *column == schema.columns[idx].name {
@@ -4062,7 +4088,17 @@ pub(crate) fn alter_table_rename_column(
         rename_record_column(&mut record, &old_actual, new_column);
         db.insert(table, record)?;
     }
-    save_schema(db, schema)
+    let changes = updated_statistics
+        .into_iter()
+        .map(|record| {
+            (
+                crate::stats_ext::STATS_COLLECTION,
+                record.id.clone(),
+                Some(record),
+            )
+        })
+        .collect();
+    save_schema_with_catalog_changes(db, schema, changes)
 }
 
 pub(crate) fn alter_table_rename_table(
@@ -4177,7 +4213,9 @@ pub(crate) fn restore_table_state(
     table: &str,
     schema: &TableSchema,
     records: Vec<Record>,
+    dependent_statistics: Vec<Record>,
 ) -> Result<()> {
+    crate::stats_ext::require_stats_records_reader(db, &dependent_statistics)?;
     let restore_ids = records
         .iter()
         .map(|record| record.id.clone())
@@ -4190,7 +4228,17 @@ pub(crate) fn restore_table_state(
     for record in records {
         db.insert(table, record)?;
     }
-    save_schema(db, schema)
+    let changes = dependent_statistics
+        .into_iter()
+        .map(|record| {
+            (
+                crate::stats_ext::STATS_COLLECTION,
+                record.id.clone(),
+                Some(record),
+            )
+        })
+        .collect();
+    save_schema_with_catalog_changes(db, schema, changes)
 }
 
 fn validate_routine_continue(statements: &[RoutineStmt], in_loop: bool) -> Result<()> {

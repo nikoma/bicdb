@@ -1367,7 +1367,7 @@ fn window_functions_execute_ranking_aggregates_values_and_rows_frames() {
             Some("int8".to_string()),
             Some("int8".to_string()),
             Some("int8".to_string()),
-            Some("int8".to_string()),
+            Some("int4".to_string()),
         ]
     );
     let wildcard = session

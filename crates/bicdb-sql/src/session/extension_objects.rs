@@ -11,6 +11,7 @@ impl<'db> SqlSession<'db> {
         mut extension: ExtensionSchema,
         if_not_exists: bool,
     ) -> Result<SqlResult> {
+        self.require_extension_creation_authority(crate::citext::NAME)?;
         if load_extension(self.db_ref(), crate::citext::NAME)?.is_some() {
             return Err(SqlError::Unsupported(
                 "an executable extension already uses the name citext".into(),

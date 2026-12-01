@@ -78,6 +78,17 @@ pub(crate) fn header(sql: &str) -> Result<Option<sqlparser::ast::CreateFunction>
     let old_len = close - end - 1;
     let close = close + arguments.len() - old_len;
     source.splice(end + 1..end + 1 + old_len, arguments);
+    // The function-shaped parser accepts ordinary quoted language names.
+    // Normalize the proxy token while preserving the original declaration.
+    if let Some(position) =
+        (close + 1..source.len().saturating_sub(1)).find(|&index| word(&source[index], "LANGUAGE"))
+    {
+        let token = &mut source[position + 1];
+        if let Some(value) = crate::virtual_tables::decoded_routine_language_literal(token.clone())
+        {
+            *token = Token::SingleQuotedString(value);
+        }
+    }
     source[position] = tokens("FUNCTION")?.remove(0);
     source.splice(close + 1..close + 1, tokens("RETURNS void")?);
     let mut statements = parse_statements(&join(&source))?;

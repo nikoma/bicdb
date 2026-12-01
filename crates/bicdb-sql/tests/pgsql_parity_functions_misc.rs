@@ -508,7 +508,7 @@ fn postgres_encoded_length_counts_characters_for_each_encoding_family() {
                     length(NULL::bytea, 'not-a-real-encoding') IS NULL,
                     length(decode('00', 'hex'), NULL::name) IS NULL",
         ),
-        ["5", "0", "1", "1", "2", "3", "t", "t"],
+        ["5", "0", "1", "1", "2", "3", "true", "true"],
     );
 }
 

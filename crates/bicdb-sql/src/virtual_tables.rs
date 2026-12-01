@@ -422,20 +422,26 @@ pub(crate) fn stable_name_hash_wide(base: i64, name: &str, modulo: i64) -> i64 {
     base + (hash.unsigned_abs() % modulo as u64) as i64
 }
 
+pub(crate) fn decoded_routine_language_literal(token: Token) -> Option<String> {
+    match token {
+        Token::EscapedStringLiteral(value) | Token::UnicodeStringLiteral(value) => Some(value),
+        Token::DollarQuotedString(literal) => Some(literal.value),
+        _ => None,
+    }
+}
+
 pub(crate) fn raw_routine_language(sql: &str) -> Result<Option<Ident>> {
     let Some(language_idx) = find_top_level_keyword(sql, "LANGUAGE") else {
         return Ok(None);
     };
     Parser::new(&PostgreSqlDialect {})
         .try_with_sql(&sql[language_idx + "LANGUAGE".len()..])
-        .and_then(|mut parser| match parser.peek_token().token {
-            // Like an ordinary quoted language string, these spellings keep
-            // the decoded value's case. Only unquoted words fold later.
-            Token::EscapedStringLiteral(value) | Token::UnicodeStringLiteral(value) => {
+        .and_then(|mut parser| {
+            if let Some(value) = decoded_routine_language_literal(parser.peek_token().token) {
                 Ok(Ident::with_quote('\'', value))
+            } else {
+                parser.parse_identifier()
             }
-            Token::DollarQuotedString(literal) => Ok(Ident::with_quote('\'', literal.value)),
-            _ => parser.parse_identifier(),
         })
         .map(Some)
         .map_err(|error| SqlError::InvalidSql(error.to_string()))

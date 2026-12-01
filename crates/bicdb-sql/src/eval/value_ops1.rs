@@ -2341,10 +2341,13 @@ fn pretty_simple_view_definition(
     }
     if let Some(selection) = &select.selection {
         text.push_str("\n  WHERE ");
-        let condition = parenthesize
-            .then(|| parenthesized_view_expression(selection))
-            .flatten()
-            .or_else(|| source(selection.span()))?;
+        let condition = if parenthesize {
+            parenthesized_view_expression(selection).or_else(|| source(selection.span()))?
+        } else {
+            // A leading parenthesized expression can have a span that omits
+            // its opening delimiter. Render the parsed expression in that case.
+            source(selection.span()).unwrap_or_else(|| selection.to_string())
+        };
         text.push_str(&condition);
     }
     match &select.group_by {

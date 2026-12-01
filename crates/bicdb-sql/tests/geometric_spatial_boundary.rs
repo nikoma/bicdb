@@ -106,7 +106,17 @@ fn bicdb_spatial_and_postgis_boundaries_fail_closed() {
     let planar_as_spatial = session
         .execute("SELECT ST_AsText(point(1, 2))")
         .unwrap_err();
-    assert!(planar_as_spatial.to_string().contains("invalid WKT"));
+    assert!(
+        planar_as_spatial
+            .to_string()
+            .contains("ST_AsText expects a geometry value"),
+        "{planar_as_spatial}"
+    );
+    assert!(session
+        .execute("SELECT ST_AsText('(1,2)'::text)")
+        .unwrap_err()
+        .to_string()
+        .contains("invalid WKT"));
     assert!(session.execute("SELECT ST_Point(1, 2)::point").is_err());
 
     for extension in ["postgis", "postgis_topology"] {

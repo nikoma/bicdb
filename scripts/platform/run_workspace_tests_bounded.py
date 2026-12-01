@@ -105,9 +105,13 @@ def cargo_test_invocations(packages, threads):
     for package, selection, target_threads in invocations:
         profile = []
         if (package["name"], selection[1] if selection[:1] == ["--test"] else None) == PRIORITY_TARGET:
-            # The move measures production wall-clock availability. Match
-            # the native Core fixtures' lightly optimized workspace profile.
-            profile = ["--config", "profile.dev.opt-level=1"]
+            # Optimize the native storage and consensus code that the
+            # wall-clock fixture exercises. Keep the SQL build unoptimized
+            # so the fixture can link within hosted-runner memory limits.
+            profile = [
+                "--config", "profile.dev.package.bicdb-core.opt-level=1",
+                "--config", "profile.dev.package.bicdb-page.opt-level=1",
+            ]
         command = [
             "cargo", "test", "-p", package["name"], *selection, *profile,
             "--locked", "--message-format=json-render-diagnostics",

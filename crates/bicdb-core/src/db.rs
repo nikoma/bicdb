@@ -12316,8 +12316,8 @@ impl BicDb {
     pub fn enable_sql_text_search_hunspell_default_v1(&mut self) -> Result<()> {
         self.ensure_writable("enable SQL Hunspell dictionaries")?;
         self.install_replicated_reader_features(&[
-            format::SQL_TEXT_SEARCH_ISPELL_V1_FEATURE_FLAG.into(),
             format::SQL_TEXT_SEARCH_HUNSPELL_DEFAULT_V1_FEATURE_FLAG.into(),
+            format::SQL_TEXT_SEARCH_ISPELL_V1_FEATURE_FLAG.into(),
         ])?;
         self.check_recovery_state()
     }

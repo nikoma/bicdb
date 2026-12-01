@@ -2002,6 +2002,11 @@ impl BicDb {
     }
 
     pub(crate) fn collect_table_statistics(&self, collection: &str) -> Result<TableStatistics> {
+        let (sample, total_rows) = self.sample_for_table_statistics(collection)?;
+        self.table_statistics_from_sample(collection, &sample, total_rows)
+    }
+
+    fn sample_for_table_statistics(&self, collection: &str) -> Result<(Vec<Record>, usize)> {
         // A bounded reservoir sample of the collection's rows feeds the
         // column statistics; tables at or under the sample limit are analyzed
         // exactly. A lazily paged collection is read from its page store:
@@ -2043,12 +2048,21 @@ impl BicDb {
                 .collect::<Result<_>>()?;
             total_rows
         };
+        Ok((sampled, total_rows))
+    }
+
+    fn table_statistics_from_sample(
+        &self,
+        collection: &str,
+        sampled: &[Record],
+        total_rows: usize,
+    ) -> Result<TableStatistics> {
         let mut fields = BTreeMap::<String, IndexField>::new();
         fields.insert("id".to_string(), IndexField::Id);
         fields.insert("timestamp".to_string(), IndexField::Timestamp);
         fields.insert("geometry".to_string(), IndexField::Geometry);
 
-        for record in &sampled {
+        for record in sampled {
             if let Some(object) = record.metadata.as_object() {
                 for key in object.keys() {
                     fields
@@ -2071,7 +2085,7 @@ impl BicDb {
 
         let mut columns = BTreeMap::new();
         for (name, field) in fields {
-            columns.insert(name, collect_column_statistics(&sampled, field, total_rows));
+            columns.insert(name, collect_column_statistics(sampled, field, total_rows));
         }
 
         let mut indexes = BTreeMap::new();

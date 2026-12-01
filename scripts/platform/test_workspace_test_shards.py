@@ -59,7 +59,10 @@ class WorkspaceTestShardTests(unittest.TestCase):
     def test_cli_keeps_priority_serial_and_required_features(self):
         cli = self.commands("cli")
         self.assertEqual(cli[0][4:6], ("--test", "native_range_move_five_process"))
-        self.assertEqual(cli[0][6:8], ("--config", "profile.dev.opt-level=1"))
+        self.assertEqual(cli[0][6:10], (
+            "--config", "profile.dev.package.bicdb-core.opt-level=1",
+            "--config", "profile.dev.package.bicdb-page.opt-level=1",
+        ))
         self.assertEqual(cli[0][-1], "--test-threads=1")
         restart = next(cmd for cmd in cli if "native_initial_member_restart" in cmd)
         self.assertEqual(restart[-1], "--test-threads=1")

@@ -1,4 +1,5 @@
 //! Revocation/custody only. No MQ, new policy, recovery or serving authority.
+use super::super::initial_data::hot_recovery::NativeHotRecoveryMaintenance;
 use super::*;
 use std::collections::VecDeque;
 use std::sync::{mpsc, OnceLock};
@@ -16,6 +17,7 @@ pub(super) struct AssignedCleanup {
     _registered: Option<RegisteredServingPolicy>,
     writer_data_domains: super::super::writer_data_domain::NativeHostWriterDataDomains,
     dispatcher: Option<Arc<crate::distribution_native_read::NativeStrongEventDispatcher>>,
+    hot_recovery: Option<Arc<NativeHotRecoveryMaintenance>>,
 }
 impl AssignedCleanup {
     pub(super) fn take(owner: &mut NativeAssignedDataHost) -> Self {
@@ -28,12 +30,14 @@ impl AssignedCleanup {
             _registered: owner.registered.take(),
             writer_data_domains: std::mem::take(&mut owner.writer_data_domains),
             dispatcher: None,
+            hot_recovery: None,
         }
     }
     pub(super) fn from_registered_joined(
         transfer: super::NativeRegisteredJoinedDataTransfer,
         listener: Option<ClusterDataServerHandle>,
         dispatcher: Option<Arc<crate::distribution_native_read::NativeStrongEventDispatcher>>,
+        hot_recovery: Option<Arc<NativeHotRecoveryMaintenance>>,
     ) -> Self {
         Self {
             parts: transfer.parts,
@@ -41,6 +45,7 @@ impl AssignedCleanup {
             attempt: Some(transfer.attempt),
             listener,
             dispatcher,
+            hot_recovery,
             _image: None,
             _registered: Some(transfer.registered),
             writer_data_domains: transfer.writer_data_domains,
@@ -51,6 +56,13 @@ impl AssignedCleanup {
         let _ = Box::leak(Box::new(self));
     }
     fn try_finish(&mut self) -> bool {
+        if self
+            .hot_recovery
+            .as_ref()
+            .is_some_and(|hot| !hot.try_join_finished())
+        {
+            return false;
+        }
         if self.dispatcher.as_ref().is_some_and(|dispatcher| {
             !dispatcher.try_clear_for_cleanup() || dispatcher.active_workers() != 0
         }) {

@@ -726,6 +726,13 @@ impl RangeImageCapture {
     }
 
     pub(crate) fn completed_seal(&self) -> Result<LocalRangeImageSealV1> {
+        self.require_export_complete()?;
+        let database = read_database(&self.db)?;
+        self.validate(&database)?;
+        Ok(self.seal_from_retained_export())
+    }
+
+    fn require_export_complete(&self) -> Result<()> {
         if !self.complete
             || !self.history_cursor.complete()
             || self.history_verified_entries
@@ -740,11 +747,15 @@ impl RangeImageCapture {
                 "cannot seal incomplete rows or missing zero-through-R native history",
             ));
         }
-        let database = read_database(&self.db)?;
-        self.validate(&database)?;
+        Ok(())
+    }
+
+    /// Assemble only historical data. The caller must validate the capture
+    /// and its completion before using this seal.
+    fn seal_from_retained_export(&self) -> LocalRangeImageSealV1 {
         let min_snapshot = self.min_snapshot_db_sequence.unwrap_or(self.reserved.0);
         let max_snapshot = self.max_snapshot_db_sequence.max(self.reserved.0);
-        Ok(LocalRangeImageSealV1 {
+        LocalRangeImageSealV1 {
             format_version: IMAGE_FORMAT,
             session_id: self.cut.session_id(),
             nonce: self.cut.nonce(),
@@ -778,7 +789,7 @@ impl RangeImageCapture {
             history_steps: self.history_cursor.step(),
             history_wire_chain_sha256: self.history_wire_chain_sha256.clone(),
             local_namespace_ids: self.bindings.namespace_ids(),
-        })
+        }
     }
 }
 

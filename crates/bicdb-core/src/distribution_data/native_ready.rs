@@ -12,6 +12,7 @@ impl ClusterDataNodeService {
         &self,
         role: &RecoveryRoleAdmission,
         request: &NativeReadyRequest,
+        retained: Option<&FrozenRangeMutationPermit>,
     ) -> Result<()> {
         request.scope.require_role(role)?;
         let db = checked_database_read(&self.db, &self.storage_policy)?;
@@ -21,8 +22,12 @@ impl ClusterDataNodeService {
             role.local_node_id(),
             role.local_member_incarnation(),
         )?;
-        self.range_writes
-            .preflight_native_ready_freeze(role, &native, &request.scope)
+        self.range_writes.preflight_native_ready_freeze(
+            role,
+            &native,
+            &request.scope,
+            retained.map(|frozen| (&*db, frozen)),
+        )
     }
     pub(crate) fn prepare_local_native_ready(
         &mut self,
@@ -46,8 +51,12 @@ impl ClusterDataNodeService {
             role.local_node_id(),
             role.local_member_incarnation(),
         )?;
-        self.range_writes
-            .preflight_native_ready_freeze(&role, &native, &request.scope)?;
+        self.range_writes.preflight_native_ready_freeze(
+            &role,
+            &native,
+            &request.scope,
+            Some((&db, &frozen)),
+        )?;
         #[cfg(test)]
         {
             local_trace.complete();
@@ -85,6 +94,7 @@ impl ClusterDataNodeService {
             &role,
             &native,
             &request.scope,
+            Some((&db, &frozen)),
         )?;
         #[cfg(test)]
         {

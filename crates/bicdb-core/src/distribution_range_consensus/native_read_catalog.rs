@@ -6,7 +6,7 @@ pub(crate) enum NativeReadCatalogueDecision {
     Applied(String),
     Aborted,
 }
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct NativeRangeReadCatalogue {
     store_open_id: Uuid,
     range_id: RangeId,

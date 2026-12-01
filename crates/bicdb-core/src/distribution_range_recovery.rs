@@ -192,6 +192,10 @@ pub(crate) struct RecoveryFencedProbeReply {
         Option<crate::distribution_range_consensus::SparseHistoricalDecisionProjection>,
     pub current_certification:
         Option<crate::distribution_range_consensus::HistoricalRangeCertification>,
+    /// One actual immutable Applied leaf at the native head, for an exact
+    /// CurrentJoint retry after the ordinary Pending has been materialized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint_applied_head: Option<crate::db::NativeLogicalHistoryEntryV1>,
 }
 
 fn deserialize_present_option<'de, D, T>(
@@ -215,6 +219,7 @@ pub(crate) struct RecoveryHistoryObservation {
         Option<crate::distribution_range_consensus::SparseHistoricalDecisionProjection>,
     current_certification:
         Option<crate::distribution_range_consensus::HistoricalRangeCertification>,
+    joint_applied_head: Option<crate::db::NativeLogicalHistoryEntryV1>,
 }
 impl RecoveryHistoryObservation {
     #[cfg(feature = "tls-replication")]
@@ -282,12 +287,56 @@ impl RecoveryHistoryObservation {
                 ));
             }
         }
+        if let Some(leaf) = &reply.joint_applied_head {
+            leaf.validate_shape()?;
+            let actual = fence.image_history();
+            let native = fence.native();
+            let has_exact_head = actual.native_point.as_ref().is_some_and(|point| {
+                point.range_index == leaf.index
+                    && point.logical_history_sha256 == leaf.commitment_sha256
+                    && native.native_applied_index == Some(point.range_index)
+                    && native.native_receipt_sha256.as_deref()
+                        == Some(point.native_receipt_sha256.as_str())
+            });
+            let exact_command = reply.entry.as_ref().is_some_and(|entry| {
+                matches!(entry.state, crate::distribution_range_consensus::RangeWriteState::Applied
+                    | crate::distribution_range_consensus::RangeWriteState::QuorumCommitted)
+                    && entry.command.range_epoch == request.scope.range_epoch
+                    && entry.command.leader_node_id == request.scope.initiator_node_id
+                    && matches!(&leaf.outcome, crate::db::NativeLogicalHistoryOutcomeV1::Applied {
+                        command_checksum_sha256
+                    } if command_checksum_sha256 == &entry.command.checksum_sha256
+                        && actual.irreversible_command_sha256.get(&leaf.index) == Some(command_checksum_sha256))
+            });
+            if !matches!(
+                request.scope.purpose,
+                MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+            ) || Some(leaf.index) != request.index
+                || leaf.range_id != request.scope.range_id
+                || fence.node_id() != &request.scope.initiator_node_id
+                || !fence.is_active_recovery()
+                || actual.pending_native.is_some()
+                || native.invalidated
+                || !native.factory_initialization_complete
+                || native.pending_command_index.is_some()
+                || native.pending_command_id.is_some()
+                || native.materialized_pending_index.is_some()
+                || reply.sparse_decision.is_some()
+                || !has_exact_head
+                || !exact_command
+            {
+                return Err(invalid(
+                    "joint historical Applied leaf changed the actual fenced head or command",
+                ));
+            }
+        }
         Ok(Self {
             fence: std::sync::Arc::new(fence),
             index: reply.index,
             entry: reply.entry,
             sparse_decision: reply.sparse_decision,
             current_certification: reply.current_certification,
+            joint_applied_head: reply.joint_applied_head,
         })
     }
     pub(crate) fn fence(&self) -> &RecoveryFenceObservation {
@@ -312,6 +361,9 @@ impl RecoveryHistoryObservation {
     ) -> Option<&crate::distribution_range_consensus::HistoricalRangeCertification> {
         self.current_certification.as_ref()
     }
+    pub(super) fn joint_applied_head(&self) -> Option<&crate::db::NativeLogicalHistoryEntryV1> {
+        self.joint_applied_head.as_ref()
+    }
     pub(super) fn into_reply(self) -> RecoveryFencedProbeReply {
         RecoveryFencedProbeReply {
             fence: self.fence.reply.clone(),
@@ -319,6 +371,7 @@ impl RecoveryHistoryObservation {
             entry: self.entry,
             sparse_decision: self.sparse_decision,
             current_certification: self.current_certification,
+            joint_applied_head: self.joint_applied_head,
         }
     }
 }
@@ -891,7 +944,71 @@ impl RecoveryRoleAdmission {
                 ));
             }
         }
+        if let Some(joint) = self.current_joint_historical_record()? {
+            if command.range_epoch != self.range.epoch
+                || command.leader_node_id != self.range.leader
+                || command.index <= joint.range_index()
+            {
+                return Err(invalid(
+                    "joint historical command is outside the protected NEW epoch after the OLD cut",
+                ));
+            }
+        } else if matches!(
+            self.purpose(),
+            MetadataRecoveryRolePurpose::ObserveFencedRecovery { .. }
+        ) {
+            return Err(invalid(
+                "read-only role cannot authorize historical commands",
+            ));
+        }
         Ok(())
+    }
+
+    fn current_joint_historical_record(
+        &self,
+    ) -> Result<Option<&crate::distribution::NativeJointHandoffMetadataV1>> {
+        let MetadataRecoveryRolePurpose::CurrentJointRecovery {
+            joint_decision_sha256,
+        } = self.purpose()
+        else {
+            return Ok(None);
+        };
+        let topology = self
+            .witness
+            .committed_topology(self.business_request_id(), self.recipient_challenge())?;
+        let record = topology.relocations.values().find_map(|relocation| {
+            if relocation.range_id != self.range.id
+                || relocation.promoted_epoch != Some(self.range.epoch)
+            {
+                return None;
+            }
+            relocation.native_joint_handoff_v1.as_ref().filter(|record| {
+                record.decision_sha256() == joint_decision_sha256
+                    && record.stage() >= crate::distribution::NativeJointHandoffStageV1::AwaitingActivation
+            })
+        }).ok_or_else(|| invalid("joint historical role has no exact committed final decision"))?;
+        let certified = record
+            .certified_scope()
+            .ok_or_else(|| invalid("joint historical role needs protected NEW configuration"))?;
+        certified.validate()?;
+        if self.initiator_node_id() != &self.range.leader
+            || crate::distribution_native_read::canonical_range(certified.activation_range())
+                != crate::distribution_native_read::canonical_range(&self.range)
+            || certified.new_members().len() != self.members.len()
+            || certified.new_members().iter().any(|(node, expected)| {
+                self.members.get(node).is_none_or(|actual| {
+                    actual.incarnation != expected.incarnation
+                        || actual.active_certificate_sha256 != expected.tls_certificate_sha256
+                        || actual.pending_certificate_sha256
+                            != expected.pending_tls_certificate_sha256
+                })
+            })
+        {
+            return Err(invalid(
+                "joint historical role differs from the protected NEW leader or voters",
+            ));
+        }
+        Ok(Some(record))
     }
 }
 

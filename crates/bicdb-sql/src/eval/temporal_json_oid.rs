@@ -3199,9 +3199,7 @@ pub(crate) fn posix_timezone(name: &str) -> Option<(String, i32)> {
 #[derive(Clone, Debug)]
 pub(crate) struct SqlTemporalContext {
     transaction_timestamp_micros: i64,
-    timezone: String,
-    interval_style: String,
-    date_order: crate::datetime_input::DateOrder,
+    output: TemporalOutput,
 }
 
 thread_local! {
@@ -3220,35 +3218,45 @@ impl SqlTemporalScope {
     ) -> Self {
         let context = SqlTemporalContext {
             transaction_timestamp_micros,
-            timezone: timezone.into(),
-            interval_style: interval_style.into(),
-            date_order: crate::datetime_input::DateOrder::Mdy,
+            output: TemporalOutput {
+                style: crate::datestyle_output::DateStyle::Iso,
+                order: crate::datestyle_output::DateOrder::Mdy,
+                timezone: timezone.into(),
+                interval_style: interval_style.into(),
+            },
         };
         let previous = SQL_TEMPORAL_CONTEXT.with(|slot| slot.replace(Some(context)));
         Self { previous }
     }
 
-    /// The DateStyle field order for ambiguous date input in this scope.
+    /// The DateStyle for input and output in this scope.
     pub(crate) fn with_datestyle(self, datestyle: Option<&str>) -> Self {
-        let order = match datestyle.map(|value| crate::datestyle_output::parse_datestyle(value).1) {
-            Some(crate::datestyle_output::DateOrder::Dmy) => crate::datetime_input::DateOrder::Dmy,
-            Some(crate::datestyle_output::DateOrder::Ymd) => crate::datetime_input::DateOrder::Ymd,
-            _ => crate::datetime_input::DateOrder::Mdy,
-        };
-        SQL_TEMPORAL_CONTEXT.with(|slot| {
-            if let Some(context) = slot.borrow_mut().as_mut() {
-                context.date_order = order;
-            }
-        });
+        if let Some(datestyle) = datestyle {
+            let (style, order) = crate::datestyle_output::parse_datestyle(datestyle);
+            SQL_TEMPORAL_CONTEXT.with(|slot| {
+                if let Some(context) = slot.borrow_mut().as_mut() {
+                    context.output.style = style;
+                    context.output.order = order;
+                }
+            });
+        }
         self
     }
 }
 
 /// The DateStyle field order of the running statement (MDY outside one).
 pub(crate) fn current_date_order() -> crate::datetime_input::DateOrder {
-    SQL_TEMPORAL_CONTEXT
-        .with(|slot| slot.borrow().as_ref().map(|context| context.date_order))
-        .unwrap_or(crate::datetime_input::DateOrder::Mdy)
+    let order = SQL_TEMPORAL_CONTEXT
+        .with(|slot| slot.borrow().as_ref().map(|context| context.output.order));
+    match order {
+        Some(crate::datestyle_output::DateOrder::Dmy) => crate::datetime_input::DateOrder::Dmy,
+        Some(crate::datestyle_output::DateOrder::Ymd) => crate::datetime_input::DateOrder::Ymd,
+        _ => crate::datetime_input::DateOrder::Mdy,
+    }
+}
+
+pub(crate) fn render_statement_temporal_output(oid: i32, text: &str) -> Option<String> {
+    SQL_TEMPORAL_CONTEXT.with(|slot| slot.borrow().as_ref()?.output.render(oid, text))
 }
 
 /// The offset (seconds east) of a time zone abbreviation or a POSIX zone
@@ -3304,7 +3312,7 @@ pub(crate) fn timestamp_and_timezone() -> (i64, String) {
             slot.borrow().as_ref().map(|context| {
                 (
                     context.transaction_timestamp_micros.div_euclid(1_000_000),
-                    context.timezone.clone(),
+                    context.output.timezone.clone(),
                 )
             })
         })
@@ -3343,7 +3351,7 @@ pub(crate) fn current_interval_style() -> String {
         .with(|slot| {
             slot.borrow()
                 .as_ref()
-                .map(|context| context.interval_style.clone())
+                .map(|context| context.output.interval_style.clone())
         })
         .unwrap_or_else(|| "postgres".to_string())
 }

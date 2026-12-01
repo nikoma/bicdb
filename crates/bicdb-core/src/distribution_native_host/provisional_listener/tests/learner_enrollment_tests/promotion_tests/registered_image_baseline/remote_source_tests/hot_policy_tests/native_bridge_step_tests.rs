@@ -5,11 +5,11 @@
 //! memory-only observation of what each member itself retained.
 use super::*;
 use crate::distribution_range_handoff::{
-    test_arm_bridge_second_window_fault, NativeBridgeSecondWindowFault,
-    NativeJointBridgePhaseKindV1 as PhaseKind, NativeJointDecisionData,
-    NativeJointHandoffStepOperationV1 as StepOperation, NativeJointHandoffStepOutcomeV1,
-    NativeJointHandoffStepRequestV1, NativeJointHandoffStepStageV1 as StepStage,
-    NativeRemoteBridgePublicationCertificateRound,
+    test_arm_bridge_second_window_fault, test_take_second_window_fault,
+    NativeBridgeSecondWindowFault, NativeJointBridgePhaseKindV1 as PhaseKind,
+    NativeJointDecisionData, NativeJointHandoffStepOperationV1 as StepOperation,
+    NativeJointHandoffStepOutcomeV1, NativeJointHandoffStepRequestV1,
+    NativeJointHandoffStepStageV1 as StepStage, NativeRemoteBridgePublicationCertificateRound,
 };
 use crate::distribution_transport::AuthenticatedNativeJointBridgeStepFrame;
 
@@ -139,14 +139,33 @@ fn exchange(
     operation: StepOperation,
     ledger: &mut Ledger<'_>,
 ) -> Result<AuthenticatedNativeJointBridgeStepFrame> {
-    let parent = budget(5000);
+    exchange_with_parent(client, member, data, operation, ledger, budget(5000))
+}
+
+fn exchange_with_parent(
+    client: &TcpClusterRelocationTransport,
+    member: &ClusterNodeId,
+    data: &NativeJointDecisionData,
+    operation: StepOperation,
+    ledger: &mut Ledger<'_>,
+    parent: crate::CancellationToken,
+) -> Result<AuthenticatedNativeJointBridgeStepFrame> {
+    let remaining = || {
+        parent
+            .deadline()
+            .expect("test bridge request has an absolute deadline")
+            .saturating_duration_since(Instant::now())
+    };
+    parent.check()?;
     let business = Uuid::now_v7();
-    let own = client
-        .acquire_host_metadata_observation(&node(0), business, Duration::from_secs(5), &parent)
-        .unwrap();
-    let request =
-        NativeJointHandoffStepRequestV1::from_decision(data, operation.clone(), business, 5000)
-            .unwrap();
+    let own = client.acquire_host_metadata_observation(&node(0), business, remaining(), &parent)?;
+    parent.check()?;
+    let request = NativeJointHandoffStepRequestV1::from_decision(
+        data,
+        operation.clone(),
+        business,
+        (remaining().as_millis() as u64).max(1),
+    )?;
     let started = Instant::now();
     let result = match &operation {
         StepOperation::BridgePrepare { .. } => {
@@ -219,6 +238,16 @@ fn prepare(
     }
     panic!("member {member} did not retain its preparation in six bounded steps");
 }
+fn recipient_final_metadata_gate_busy(error: &BicDbError, member: &ClusterNodeId) -> bool {
+    matches!(
+        error,
+        BicDbError::Cluster(message)
+            if message == &format!(
+                "cluster node {member} rejected RPC cluster_data_operation_failed: cluster error: metadata consensus: metadata final version gate busy"
+            )
+    )
+}
+
 /// Repeats the same logical publish step until the member reports its own
 /// confirmed durable bridge. Every call is one bounded request.
 fn publish(
@@ -227,8 +256,19 @@ fn publish(
     data: &NativeJointDecisionData,
     ledger: &mut Ledger<'_>,
 ) -> AuthenticatedNativeJointBridgeStepFrame {
-    for _ in 0..4 {
-        let frame = exchange(client, member, data, publish_operation(data), ledger).unwrap();
+    for attempt in 1..=4 {
+        let frame = match exchange(client, member, data, publish_operation(data), ledger) {
+            Ok(frame) => frame,
+            // The receiver refuses immediately when its final version guard
+            // is contended. A new exchange acquires a fresh proof, and the
+            // failed exchange still counts against the same four attempts.
+            Err(error) if attempt < 4 && recipient_final_metadata_gate_busy(&error, member) => {
+                continue
+            }
+            Err(error) => {
+                panic!("member {member} refused bridge publication on step {attempt}/4: {error}")
+            }
+        };
         if frame.outcome().complete {
             return frame;
         }
@@ -263,8 +303,14 @@ fn release(
     data: &NativeJointDecisionData,
     ledger: &mut Ledger<'_>,
 ) -> AuthenticatedNativeJointBridgeStepFrame {
-    for _ in 0..4 {
-        let frame = exchange(client, member, data, release_operation(data), ledger).unwrap();
+    for attempt in 1..=4 {
+        let frame = match exchange(client, member, data, release_operation(data), ledger) {
+            Ok(frame) => frame,
+            Err(error) if attempt < 4 && recipient_final_metadata_gate_busy(&error, member) => {
+                continue
+            }
+            Err(error) => panic!("member {member} refused release on step {attempt}/4: {error}"),
+        };
         if frame.outcome().complete {
             return frame;
         }
@@ -273,6 +319,43 @@ fn release(
     }
     panic!("member {member} did not confirm its release in four bounded steps");
 }
+/// Reach the injected second window even if the receiver refuses an earlier
+/// attempt because another task holds its final version latch. Each refusal
+/// is recorded, and each exchange acquires fresh metadata observations.
+fn release_with_injected_second_window(
+    client: &TcpClusterRelocationTransport,
+    member: &ClusterNodeId,
+    data: &NativeJointDecisionData,
+    ledger: &mut Ledger<'_>,
+) -> AuthenticatedNativeJointBridgeStepFrame {
+    let parent = budget(5000);
+    for attempt in 1..=4 {
+        match exchange_with_parent(
+            client,
+            member,
+            data,
+            release_operation(data),
+            ledger,
+            parent.clone(),
+        ) {
+            Ok(frame) => {
+                assert!(
+                    test_take_second_window_fault(member, data.checksum_sha256()).is_none(),
+                    "member {member} returned before reaching the injected second window"
+                );
+                return frame;
+            }
+            Err(error) if attempt < 4 && recipient_final_metadata_gate_busy(&error, member) => {
+                continue
+            }
+            Err(error) => {
+                panic!("member {member} refused the injected release on step {attempt}/4: {error}")
+            }
+        }
+    }
+    unreachable!("the final release attempt returns or panics")
+}
+
 /// What the member itself retained and durably holds of its publication.
 fn publication(
     controls: &[NativeMetadataControlHost],
@@ -1221,6 +1304,19 @@ fn exercise_open(
         unconfirmed["retained_activation_sha256"],
         unconfirmed["durable_activation_sha256"]
     );
+    assert_eq!(
+        unconfirmed["retained_activation_bridge_sha256"],
+        serde_json::json!(bridges[&victim]),
+        "the first-window write must use this member's own actual bridge"
+    );
+    for member in new.iter().filter(|member| **member != victim) {
+        let peer = evidence_of(member).unwrap();
+        assert!(
+            peer["durable_activation_sha256"].is_null(),
+            "{member}: {peer}"
+        );
+        assert_eq!(peer["activation_confirmed"], false, "{member}: {peer}");
+    }
     let mut activations = BTreeMap::new();
     for member in new {
         let started = Instant::now();
@@ -1507,14 +1603,7 @@ fn exercise_release(
         data.checksum_sha256(),
         NativeBridgeSecondWindowFault::ChangedIdentity,
     );
-    let frame = exchange(
-        &clients[&target],
-        &target,
-        data,
-        release_operation(data),
-        ledger,
-    )
-    .unwrap();
+    let frame = release_with_injected_second_window(&clients[&target], &target, data, ledger);
     assert!(!frame.outcome().complete);
     assert_eq!(frame.outcome().stage, StepStage::BridgeRelease);
     assert!(frame.outcome().released.is_none());
@@ -1554,14 +1643,7 @@ fn exercise_release(
                 data.checksum_sha256(),
                 NativeBridgeSecondWindowFault::ChangedIdentity,
             );
-            let frame = exchange(
-                &clients[member],
-                member,
-                data,
-                release_operation(data),
-                ledger,
-            )
-            .unwrap();
+            let frame = release_with_injected_second_window(&clients[member], member, data, ledger);
             assert!(!frame.outcome().complete);
             let unconfirmed = evidence_of!(member).unwrap();
             assert_eq!(unconfirmed["release_pending"], true);
@@ -1839,6 +1921,7 @@ fn exercise_release(
             .test_initial_bridge_writer_policy(selected)
             .unwrap();
         assert_eq!(state["policy_confirmed"], false, "{state}");
+        assert_eq!(state["policy_publication_retained"], false, "{state}");
     }
     // 6c. Every survivor publishes its own Serving policy. On the first one
     // the durable policy exists and its second window then reports a changed
@@ -1857,6 +1940,7 @@ fn exercise_release(
         .unwrap();
     assert_eq!(state["policy_pending"], true, "{state}");
     assert_eq!(state["policy_confirmed"], false, "{state}");
+    assert_eq!(state["policy_publication_retained"], true, "{state}");
     let writer_policy = |member: &ClusterNodeId, ledger: &mut Ledger<'_>| {
         for _ in 0..4 {
             let frame = policy(member, ledger);
@@ -1882,6 +1966,7 @@ fn exercise_release(
             .unwrap();
         assert_eq!(state["policy_pending"], false, "{state}");
         assert_eq!(state["policy_confirmed"], true, "{state}");
+        assert_eq!(state["policy_publication_retained"], false, "{state}");
         // An identical retry returns the SAME outcome and writes nothing.
         assert_eq!(writer_policy(member, ledger).outcome(), &outcome);
         // No survivor's policy installs a writer on the target.
@@ -2094,6 +2179,84 @@ fn exercise_release(
             None
         )
     );
+    // The outside coordinator must yield to an already admitted append on
+    // the target, even before that append has written a Pending record.
+    let gate = factory.database.read().range_mutation_gate();
+    let mutation = gate.try_enter(selected).unwrap();
+    let refused = exchange(
+        &all_clients[0],
+        &target,
+        data,
+        observe_operation(data, PhaseKind::Release),
+        ledger,
+    );
+    let error = refused.err().expect("active mutation must refuse RELEASE");
+    assert!(
+        error
+            .to_string()
+            .contains("released joint observation is busy"),
+        "{error}"
+    );
+    // A retained TargetServe reply can use its remaining budget to drain the
+    // existing mutation. It must still prove the release after the real
+    // preexisting permit has been dropped.
+    std::thread::scope(|scope| {
+        let replay_budget = budget(5000);
+        let deadline = replay_budget.deadline().unwrap();
+        let replay = scope.spawn(|| {
+            exchange_with_parent(
+                &all_clients[0],
+                &target,
+                data,
+                target_serve_operation(data),
+                ledger,
+                replay_budget,
+            )
+        });
+        loop {
+            match gate.try_enter_native_origin(selected) {
+                Ok(newcomer) => drop(newcomer),
+                Err(error) => {
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("native origin must yield to a live release observation"),
+                        "{error}"
+                    );
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline && !replay.is_finished(),
+                "retained TargetServe did not reserve an observation turn"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !replay.is_finished(),
+            "an active mutation cannot certify release"
+        );
+        drop(mutation);
+        let outcome = replay.join().unwrap().unwrap();
+        assert_eq!(outcome.outcome(), &served);
+    });
+    let observed = exchange(
+        &all_clients[0],
+        &target,
+        data,
+        observe_operation(data, PhaseKind::Release),
+        ledger,
+    )
+    .unwrap();
+    assert_eq!(observed.outcome().released, Some(true));
+    assert_eq!(
+        observed.outcome().released_generation,
+        Some(generations[&target])
+    );
+    assert_eq!(
+        observed.outcome().activation_sha256.as_ref(),
+        Some(&activations[&target])
+    );
     let planning = |parent: &CancellationToken| {
         let (fresh, business) = own(&all_clients[0], parent);
         let snapshot = crate::ClusterBootstrapSnapshot {
@@ -2284,4 +2447,170 @@ fn exercise_release(
         "retired_source":outsider,"source_retirement_sha256":reported.checksum_sha256,
         "phase":"Completed","stage":"Cleaned","repeated_step_same_record":true}),
     );
+
+    assert_eq!(data.activation_range().leader, target);
+    let predecessor = factory
+        .database
+        .read()
+        .current_native_range_source_lineage(selected)
+        .unwrap()
+        .range_index();
+    let failed_key = super::data_tests::new_key(&committed, selected, "joint-no-effect");
+    for member in &survivors {
+        services[index(member)]
+            .lock()
+            .test_refuse_native_prepare_after_start(true);
+    }
+    let failed = original_gateway.append("items", &failed_key, serde_json::json!({"failed":true}));
+    for member in &survivors {
+        services[index(member)]
+            .lock()
+            .test_refuse_native_prepare_after_start(false);
+    }
+    assert!(
+        failed.is_err(),
+        "the append unexpectedly acknowledged: {failed:?}"
+    );
+    let abort_index = predecessor + 1;
+    {
+        let db = factory.database.read();
+        let prefix = db.native_range_prefix_observation(selected).unwrap();
+        assert_eq!(prefix.native_applied_index, Some(predecessor));
+        assert_eq!(prefix.pending_command_index, None);
+        let slot = db
+            .native_abort_slot_inventory()
+            .unwrap()
+            .into_iter()
+            .find(|slot| slot.command.range_id == selected && slot.command.index == abort_index)
+            .expect("the failed Prepare left its protected writer slot");
+        assert!(!slot.ever_commit);
+        assert!(slot.no_effect_sha256.is_some());
+    }
+
+    let process = budget(60_000);
+    target_control.retain_data_process(&process).unwrap();
+    target_control
+        .refresh_joined_data_registry(&budget(5000))
+        .unwrap();
+    assert!(target_control.test_joined_hot_worker_started());
+    let abort_budget = process.child_with_deadline(Instant::now() + Duration::from_secs(30));
+    loop {
+        let advanced = factory.database.try_read().is_some_and(|db| {
+            db.native_range_prefix_observation(selected)
+                .is_ok_and(|prefix| {
+                    prefix.native_applied_index == Some(abort_index)
+                        && prefix.pending_command_index.is_none()
+                })
+        });
+        if advanced {
+            break;
+        }
+        assert!(
+            abort_budget.check().is_ok(),
+            "joint NoData recovery did not resolve its native slot: {:?}",
+            target_control.joined_data_status()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let prior_key = acknowledged[0]["key"].as_str().unwrap();
+    loop {
+        match original_gateway.get_strong("items", prior_key) {
+            Ok(value) => {
+                assert_eq!(
+                    serde_json::to_value(value).unwrap(),
+                    acknowledged[0]["value"]
+                );
+                break;
+            }
+            Err(error) => assert!(
+                abort_budget.check().is_ok(),
+                "joint NoData recovery did not restore Strong service: {error}, {:?}",
+                target_control.joined_data_status()
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        original_gateway.get_strong("items", &failed_key).unwrap(),
+        None
+    );
+    let fresh_key = super::data_tests::new_key(&committed, selected, "joint-no-effect-next-ack");
+    let payload = serde_json::json!({"after_joint_no_data":true});
+    assert!(original_gateway
+        .append("items", &fresh_key, payload.clone())
+        .unwrap());
+    assert_eq!(
+        original_gateway.get_strong("items", &fresh_key).unwrap(),
+        Some(payload)
+    );
+
+    let pending_key = super::data_tests::new_key(&committed, selected, "joint-post-wal");
+    let pending_id = crate::cluster_event_record_id("items", &pending_key).unwrap();
+    let pending_payload = serde_json::json!({"committed_before_native_receipt": true});
+    let held = target_control
+        .test_hold_joined_hot_controller(&budget(1000))
+        .unwrap();
+    let pending_index = {
+        let db = factory.database.read();
+        let before = db.native_range_prefix_observation(selected).unwrap();
+        let mut transaction = db.begin_transaction().unwrap();
+        transaction
+            .insert(
+                crate::CLUSTER_EVENTS_COLLECTION,
+                crate::Record::new(pending_id).with_metadata(pending_payload.clone()),
+            )
+            .unwrap();
+        BicDb::test_reject_next_native_after_local_wal();
+        let error = transaction.commit().unwrap_err();
+        assert!(
+            error.to_string().contains("post-WAL/pre-native-prefix"),
+            "{error}"
+        );
+        let failed = db.native_range_prefix_observation(selected).unwrap();
+        assert_eq!(failed.native_applied_index, before.native_applied_index);
+        assert_eq!(failed.materialized_pending_index, None);
+        let index = failed
+            .pending_command_index
+            .expect("the committed command left an actual Pending");
+        assert_eq!(
+            Some(index),
+            before.native_applied_index.map(|index| index + 1)
+        );
+        index
+    };
+    drop(held);
+    let forward_budget = process.child_with_deadline(Instant::now() + Duration::from_secs(30));
+    loop {
+        let advanced = factory.database.try_read().is_some_and(|db| {
+            db.native_range_prefix_observation(selected)
+                .is_ok_and(|prefix| {
+                    prefix.native_applied_index == Some(pending_index)
+                        && prefix.pending_command_index.is_none()
+                })
+        });
+        if advanced {
+            break;
+        }
+        assert!(
+            forward_budget.check().is_ok(),
+            "joint forward recovery did not materialize the original command: {:?}",
+            target_control.joined_data_status()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    loop {
+        match original_gateway.get_strong("items", &pending_key) {
+            Ok(value) => {
+                assert_eq!(value, Some(pending_payload));
+                break;
+            }
+            Err(error) => assert!(
+                forward_budget.check().is_ok(),
+                "joint forward recovery did not restore Strong service: {error}, {:?}",
+                target_control.joined_data_status()
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    process.cancel();
 }

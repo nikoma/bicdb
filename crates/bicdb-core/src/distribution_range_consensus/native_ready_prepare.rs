@@ -212,10 +212,17 @@ impl PreparedNativeRecoveryReady {
             fresh.purpose(),
             MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
         ) {
-            store.require_current_joint_recovery_domain(db, fresh)?;
+            store.require_fenced_current_joint_recovery_domain(
+                db,
+                fresh,
+                self.physical.actual_frozen(),
+            )?;
         }
         self.physical.require_owned_materialization_current(db)?;
-        store.require_no_image_install(self.scope.range_id)?;
+        store.require_recovery_scope_image_idle(
+            &self.scope,
+            Some((db, self.physical.actual_frozen())),
+        )?;
         validate_native_prepared_catalog(&store.catalog)?;
         store.require_native_recovery_identity(fresh, self.physical.native_admission())?;
         let saved = store
@@ -416,7 +423,12 @@ impl PreparedNativeRecoveryReady {
         let scope_trace = crate::distribution_range_handoff::NativeJointPhaseTrace::refresh_detail(
             "refresh-current-role-durable-scope-point",
         );
-        store.require_native_ready_scope(fresh, self.physical.native_admission(), &self.scope)?;
+        store.require_native_ready_scope(
+            fresh,
+            self.physical.native_admission(),
+            &self.scope,
+            Some((db, self.physical.actual_frozen())),
+        )?;
         let saved = store
             .catalog
             .recovery_fences
@@ -499,7 +511,12 @@ impl PreparedNativeRecoveryReady {
             crate::distribution_range_handoff::NativeJointPhaseTrace::refresh_detail(
                 "refresh-return-boundary-scope-binding-original-writer",
             );
-        store.require_native_ready_scope(fresh, self.physical.native_admission(), &self.scope)?;
+        store.require_native_ready_scope(
+            fresh,
+            self.physical.native_admission(),
+            &self.scope,
+            Some((db, self.physical.actual_frozen())),
+        )?;
         store.require_prepared_native_point_matches(&self.physical)?;
         self.require_binding_shape_current(store)?;
         if matches!(
@@ -537,7 +554,12 @@ impl PreparedNativeRecoveryReady {
             store.require_current_joint_domain_in_completion_scope(completion)?;
         }
         self.physical.require_owned_pin_live(db)?;
-        store.require_native_ready_scope(fresh, self.physical.native_admission(), &self.scope)?;
+        store.require_native_ready_scope(
+            fresh,
+            self.physical.native_admission(),
+            &self.scope,
+            Some((db, self.physical.actual_frozen())),
+        )?;
         store.require_prepared_native_point_matches(&self.physical)?;
         if self.store_open_id != store.open_id
             || self.point != NativePreparedPoint::from_actual(&self.physical)
@@ -622,7 +644,10 @@ impl PreparedNativeRecoveryReady {
         scope.require_identity(db, self, store, fresh)?;
         store.require_current_joint_domain_in_activation_scope(scope)?;
         store.require_durable_recovery_catalog()?;
-        store.require_no_image_install(self.scope.range_id)?;
+        store.require_recovery_scope_image_idle(
+            &self.scope,
+            Some((db, self.physical.actual_frozen())),
+        )?;
         validate_native_prepared_catalog(&store.catalog)?;
         store.require_native_recovery_identity(fresh, self.physical.native_admission())?;
         let saved = store
@@ -691,7 +716,10 @@ impl PreparedNativeRecoveryReady {
         store.require_current_joint_domain_in_observer_scope(scope)?;
         store.require_durable_recovery_catalog()?;
         store.require_native_phase_format(self.scope.range_id)?;
-        store.require_no_image_install(self.scope.range_id)?;
+        store.require_recovery_scope_image_idle(
+            &self.scope,
+            Some((db, self.physical.actual_frozen())),
+        )?;
         let saved = store
             .catalog
             .recovery_fences
@@ -735,9 +763,10 @@ impl PreparedNativeRecoveryReady {
             let domain_trace = crate::distribution_range_recovery::NativeProbeTraceSpan::current(
                 "observer-current-joint-domain",
             );
-            store.require_current_joint_scope_domain(
+            store.require_fenced_current_joint_scope_domain(
                 db,
                 requested_scope,
+                self.physical.actual_frozen(),
                 &CancellationToken::uncancelable().child_with_deadline(observer.deadline()),
             )?;
             #[cfg(test)]
@@ -757,7 +786,10 @@ impl PreparedNativeRecoveryReady {
         );
         store.require_durable_recovery_catalog()?;
         store.require_native_phase_format(self.scope.range_id)?;
-        store.require_no_image_install(self.scope.range_id)?;
+        store.require_recovery_scope_image_idle(
+            &self.scope,
+            Some((db, self.physical.actual_frozen())),
+        )?;
         let saved = store
             .catalog
             .recovery_fences
@@ -810,10 +842,19 @@ impl PreparedNativeRecoveryReady {
             fresh.purpose(),
             MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
         ) {
-            store.require_current_joint_recovery_domain(db, fresh)?;
+            store.require_fenced_current_joint_recovery_domain(
+                db,
+                fresh,
+                self.physical.actual_frozen(),
+            )?;
         }
         self.physical.require_owned_materialization_current(db)?;
-        store.require_native_ready_scope(fresh, self.physical.native_admission(), &self.scope)?;
+        store.require_native_ready_scope(
+            fresh,
+            self.physical.native_admission(),
+            &self.scope,
+            Some((db, self.physical.actual_frozen())),
+        )?;
         store.require_prepared_native_point_matches(&self.physical)?;
         if self.store_open_id != store.open_id
             || self.point != NativePreparedPoint::from_actual(&self.physical)
@@ -834,11 +875,15 @@ impl RangeWriteStore {
         role: &RecoveryRoleAdmission,
         native: &NativeRecoveryAdmission,
         scope: &RecoveryFenceScope,
+        actual: Option<(
+            &crate::BicDb,
+            &crate::distribution_range_mutation::FrozenRangeMutationPermit,
+        )>,
     ) -> Result<()> {
         self.require_durable_recovery_catalog()?;
         self.require_native_phase_format(scope.range_id)?;
         self.current_joint_scope_constraint(scope)?;
-        self.require_no_image_install(scope.range_id)?;
+        self.require_recovery_scope_image_idle(scope, actual)?;
         self.require_native_recovery_identity(role, native)?;
         scope.require_role(role)?;
         let record = self
@@ -904,7 +949,7 @@ impl RangeWriteStore {
         native.require_current(db)?;
         self.require_native_recovery_identity(fresh, native)?;
         let scope = RecoveryFenceScope::from_role(fresh)?;
-        self.require_no_image_install(scope.range_id)?;
+        self.require_recovery_scope_image_idle(&scope, Some((db, frozen)))?;
         let saved = self
             .catalog
             .recovery_fences

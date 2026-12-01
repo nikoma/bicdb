@@ -2285,6 +2285,34 @@ pub(crate) fn list_user_types(db: &BicDb) -> Result<Vec<UserTypeSchema>> {
     user_type_catalog_snapshot_raw(db)
 }
 
+fn view_row_type_catalog_snapshot(db: &BicDb) -> Result<std::sync::Arc<RowTypeOidIndex>> {
+    db.check_recovery_state()?;
+    let key = db.instance_id();
+    let generation = (
+        db.collection_generation(VIEW_COLLECTION),
+        db.collection_generation(NAMESPACE_COLLECTION),
+    );
+    let hit = VIEW_ROW_TYPE_OID_INDEX.with(|memo| {
+        memo.borrow()
+            .get(&key)
+            .filter(|(cached, _)| *cached == generation)
+            .map(|(_, index)| std::sync::Arc::clone(index))
+    });
+    if let Some(hit) = hit {
+        return Ok(hit);
+    }
+    let schemas = list_views_uncached(db)?
+        .into_iter()
+        .map(|view| catalog_view_schema(db, view))
+        .collect::<Result<Vec<_>>>()?;
+    let index = std::sync::Arc::new(RowTypeOidIndex::new(schemas));
+    VIEW_ROW_TYPE_OID_INDEX.with(|memo| {
+        memo.borrow_mut()
+            .insert(key, (generation, std::sync::Arc::clone(&index)));
+    });
+    Ok(index)
+}
+
 fn user_type_catalog_snapshot_raw(db: &BicDb) -> Result<Vec<UserTypeSchema>> {
     db.check_recovery_state()?;
     let records = match db.scan_collection(USER_TYPE_COLLECTION) {
@@ -2335,8 +2363,30 @@ struct RowTypeOidIndex {
     array: rustc_hash::FxHashMap<i64, usize>,
 }
 
+impl RowTypeOidIndex {
+    fn new(schemas: Vec<TableSchema>) -> Self {
+        let mut row = rustc_hash::FxHashMap::default();
+        let mut array = rustc_hash::FxHashMap::default();
+        for (position, schema) in schemas.iter().enumerate() {
+            row.insert(schema.row_type_oid(), position);
+            array.insert(schema.row_array_type_oid(), position);
+        }
+        Self {
+            schemas,
+            row,
+            array,
+        }
+    }
+
+    fn position(&self, oid: i64) -> Option<usize> {
+        self.row.get(&oid).or_else(|| self.array.get(&oid)).copied()
+    }
+}
+
 thread_local! {
     static ROW_TYPE_OID_INDEX: std::cell::RefCell<rustc_hash::FxHashMap<u64, (u64, std::sync::Arc<RowTypeOidIndex>)>> =
+        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+    static VIEW_ROW_TYPE_OID_INDEX: std::cell::RefCell<rustc_hash::FxHashMap<u64, ((u64, u64), std::sync::Arc<RowTypeOidIndex>)>> =
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
     static USER_TYPES_MEMO: std::cell::RefCell<rustc_hash::FxHashMap<u64, (u64, std::sync::Arc<Vec<UserTypeSchema>>)>> =
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
@@ -2355,18 +2405,9 @@ fn row_type_catalog_snapshot(db: &BicDb) -> Result<std::sync::Arc<RowTypeOidInde
     if let Some(hit) = hit {
         return Ok(hit);
     }
-    let schemas = (*schema_catalog_snapshot_shared(db)?).clone();
-    let mut row = rustc_hash::FxHashMap::default();
-    let mut array = rustc_hash::FxHashMap::default();
-    for (position, schema) in schemas.iter().enumerate() {
-        row.insert(schema.row_type_oid(), position);
-        array.insert(schema.row_array_type_oid(), position);
-    }
-    let index = std::sync::Arc::new(RowTypeOidIndex {
-        schemas,
-        row,
-        array,
-    });
+    let index = std::sync::Arc::new(RowTypeOidIndex::new(
+        (*schema_catalog_snapshot_shared(db)?).clone(),
+    ));
     ROW_TYPE_OID_INDEX.with(|memo| {
         memo.borrow_mut()
             .insert(key, (generation, std::sync::Arc::clone(&index)));
@@ -2433,19 +2474,20 @@ fn catalog_oid(db: &BicDb, oid: i64) -> Result<Option<CatalogOid>> {
         return Ok(Some(CatalogOid::User(types, position)));
     }
     let index = row_type_catalog_snapshot(db)?;
-    if let Some(position) = index
-        .row
-        .get(&oid)
-        .or_else(|| index.array.get(&oid))
-        .copied()
-    {
+    if let Some(position) = index.position(oid) {
         check_sql_catalog_read(db, SCHEMA_COLLECTION, Some(&index.schemas[position].name))?;
         return Ok(Some(CatalogOid::Row(index, position)));
+    }
+    let views = view_row_type_catalog_snapshot(db)?;
+    if let Some(position) = views.position(oid) {
+        check_sql_catalog_read(db, VIEW_COLLECTION, Some(&views.schemas[position].name))?;
+        return Ok(Some(CatalogOid::Row(views, position)));
     }
     // A miss cannot prove that pending catalog work does not own this OID.
     // Preserve conservative admission instead of treating refusal as unknown.
     check_sql_catalog_read(db, USER_TYPE_COLLECTION, None)?;
     check_sql_catalog_read(db, SCHEMA_COLLECTION, None)?;
+    check_sql_catalog_read(db, VIEW_COLLECTION, None)?;
     Ok(None)
 }
 
@@ -2495,7 +2537,7 @@ pub(crate) fn table_row_type_column(schema: &TableSchema, array: bool) -> UserTy
 
 /// Resolve a relation's type through its stored identity. A cached directory
 /// hit admits only that schema row; a miss remains a catalog-wide observation.
-pub(crate) fn table_row_schema_by_type_name(
+pub(crate) fn relation_row_schema_by_type_name(
     db: &BicDb,
     schema_name: &str,
     name: &str,
@@ -2512,11 +2554,17 @@ pub(crate) fn table_row_schema_by_type_name(
     if let Some(schema) = schemas
         .iter()
         .find(|schema| matches(schema, |left, right| left == right))
-        .or_else(|| {
-            schemas
-                .iter()
-                .find(|schema| matches(schema, str::eq_ignore_ascii_case))
-        })
+    {
+        check_sql_catalog_read(db, SCHEMA_COLLECTION, Some(&schema.name))?;
+        return Ok(Some(schema.clone()));
+    }
+    let physical = relation_name_from_parts(&[schema_name.to_string(), name.to_string()])?;
+    if let Some(view) = load_view(db, &physical)? {
+        return catalog_view_schema(db, view).map(Some);
+    }
+    if let Some(schema) = schemas
+        .iter()
+        .find(|schema| matches(schema, str::eq_ignore_ascii_case))
     {
         check_sql_catalog_read(db, SCHEMA_COLLECTION, Some(&schema.name))?;
         return Ok(Some(schema.clone()));
@@ -2525,10 +2573,10 @@ pub(crate) fn table_row_schema_by_type_name(
     Ok(None)
 }
 
-/// Older composite values and column descriptors may store a physical relation
+/// Composite values and column descriptors may store a physical relation
 /// name, optionally prefixed by the literal namespace. A namespace with dots
 /// or quotes therefore cannot be recovered by tokenizing this representation.
-pub(crate) fn stored_table_row_type(
+pub(crate) fn stored_relation_row_type(
     db: &BicDb,
     name: &str,
 ) -> Result<Option<(std::sync::Arc<TableSchema>, bool)>> {
@@ -2543,13 +2591,20 @@ pub(crate) fn stored_table_row_type(
     if crate::eval::rewrite_helpers::logical_relation_name(physical).is_none() {
         return Ok(None);
     }
-    Ok(load_schema_shared(db, physical)?
+    let schema = if let Some(table) = load_schema_shared(db, physical)? {
+        Some(table)
+    } else if let Some(view) = load_view(db, physical)? {
+        Some(std::sync::Arc::new(catalog_view_schema(db, view)?))
+    } else {
+        None
+    };
+    Ok(schema
         .filter(|schema| namespace.is_none_or(|namespace| namespace == schema.schema_name))
         .map(|schema| (schema, array)))
 }
 
 pub fn pg_user_type_oid_by_name(db: &BicDb, type_name: &str) -> Result<Option<i32>> {
-    if let Some((schema, array)) = stored_table_row_type(db, type_name.trim())? {
+    if let Some((schema, array)) = stored_relation_row_type(db, type_name.trim())? {
         return i32::try_from(if array {
             schema.row_array_type_oid()
         } else {
@@ -2589,7 +2644,7 @@ pub fn pg_user_type_oid_by_name(db: &BicDb, type_name: &str) -> Result<Option<i3
         } else {
             user_type.oid
         }
-    } else if let Some(schema) = table_row_schema_by_type_name(db, schema_name, name)? {
+    } else if let Some(schema) = relation_row_schema_by_type_name(db, schema_name, name)? {
         if array {
             schema.row_array_type_oid()
         } else {
@@ -2635,15 +2690,42 @@ pub(crate) fn table_row_sql_name(schema: &TableSchema, array: bool) -> String {
     }
 }
 
+pub(crate) fn relation_row_regtype_name(
+    db: &BicDb,
+    schema: &TableSchema,
+    array: bool,
+) -> Result<String> {
+    let Some(path) = crate::search_path::active_path() else {
+        return Ok(table_row_sql_name(schema, array));
+    };
+    let display = crate::eval::rewrite_helpers::logical_relation_name(&schema.name)
+        .unwrap_or_else(|| schema.name.clone());
+    let identifier = pg_quote_ident(&display);
+    let suffix = if array { "[]" } else { "" };
+    for namespace in path.iter() {
+        if namespace == &schema.schema_name {
+            return Ok(format!("{identifier}{suffix}"));
+        }
+        let physical = relation_name_from_parts(&[namespace.clone(), display.clone()])?;
+        if load_schema_shared(db, &physical)?.is_some()
+            || load_view(db, &physical)?.is_some()
+            || load_user_type(db, namespace, &display)?.is_some()
+        {
+            break;
+        }
+    }
+    Ok(format!(
+        "{}.{identifier}{suffix}",
+        pg_quote_ident(&schema.schema_name)
+    ))
+}
+
 pub(crate) fn pg_table_row_regtype_name(db: &BicDb, oid: i64) -> Result<Option<String>> {
     let Some(CatalogOid::Row(index, position)) = catalog_oid(db, oid)? else {
         return Ok(None);
     };
     let schema = &index.schemas[position];
-    Ok(Some(table_row_sql_name(
-        schema,
-        schema.row_array_type_oid() == oid,
-    )))
+    relation_row_regtype_name(db, schema, schema.row_array_type_oid() == oid).map(Some)
 }
 
 pub fn pg_is_table_row_type_oid(db: &BicDb, oid: i32) -> Result<bool> {

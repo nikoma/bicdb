@@ -37,7 +37,7 @@ use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -177,6 +177,7 @@ struct Cluster {
     children: Vec<(usize, Child)>,
     sequences: [u64; 6],
     addresses: Vec<String>,
+    listeners: Vec<Option<TcpListener>>,
     config: DistributionConfig,
     started: Instant,
 }
@@ -193,7 +194,12 @@ impl Drop for Cluster {
             );
         }
         if std::thread::panicking() {
-            for i in 0..5 {
+            let spawned = self
+                .children
+                .iter()
+                .map(|(node, _)| *node)
+                .collect::<BTreeSet<_>>();
+            for i in spawned {
                 let (_, status) = self.paths(i);
                 match std::fs::read_to_string(&status) {
                     Ok(text) => eprintln!(
@@ -202,18 +208,26 @@ impl Drop for Cluster {
                     ),
                     Err(error) => eprintln!("XPROC_M FAILURE node{i} status unreadable: {error}"),
                 }
-                let log = self.root.join(format!("node{i}.stderr"));
-                match std::fs::read_to_string(&log) {
-                    Ok(text) => {
-                        let lines = text.lines().collect::<Vec<_>>();
-                        let tail = &lines[lines.len().saturating_sub(40)..];
-                        eprintln!(
-                            "XPROC_M FAILURE node{i} stderr tail ({} lines total):\n{}",
-                            lines.len(),
-                            tail.join("\n")
-                        );
+                eprintln!(
+                    "XPROC_M FAILURE node{i} database root exists={}",
+                    self.root.join(format!("db{i}")).is_dir()
+                );
+                for stream in ["stdout", "stderr"] {
+                    let log = self.root.join(format!("node{i}.{stream}"));
+                    match std::fs::read_to_string(&log) {
+                        Ok(text) => {
+                            let lines = text.lines().collect::<Vec<_>>();
+                            let tail = &lines[lines.len().saturating_sub(40)..];
+                            eprintln!(
+                                "XPROC_M FAILURE node{i} {stream} tail ({} lines total):\n{}",
+                                lines.len(),
+                                tail.join("\n")
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!("XPROC_M FAILURE node{i} {stream} unreadable: {error}")
+                        }
                     }
-                    Err(error) => eprintln!("XPROC_M FAILURE node{i} stderr unreadable: {error}"),
                 }
             }
             if let Some(directory) = self.directory.take() {
@@ -253,6 +267,8 @@ impl Cluster {
             .stdin(Stdio::null())
             .stdout(std::fs::File::create(self.root.join(format!("node{i}.stdout"))).unwrap())
             .stderr(std::fs::File::create(self.root.join(format!("node{i}.stderr"))).unwrap());
+        // Keep each chosen address reserved until its process can bind it.
+        drop(self.listeners[i].take());
         let child = command.spawn().unwrap();
         println!(
             "{} XPROC_M spawned node{i} pid={} {:?}",
@@ -579,13 +595,13 @@ fn start_four_initial_members() -> Cluster {
     };
     let plan_path = root.join("common-plan.json");
     std::fs::write(&plan_path, serde_json::to_vec(&plan).unwrap()).unwrap();
-    drop(listeners);
     let mut cluster = Cluster {
         directory: Some(directory),
         root,
         children: Vec::new(),
         sequences: [0; 6],
         addresses,
+        listeners: listeners.into_iter().map(Some).collect(),
         config,
         started: Instant::now(),
     };
@@ -1719,8 +1735,8 @@ fn native_range_move_five_process_operator_sequence() {
         );
     }
     assert_eq!(
-        requested.stdout, requested.status["host"]["range_move"],
-        "the command prints the host's range_move section"
+        requested.stdout, requested.status["range_move_ack"]["range_move"],
+        "the command prints the complete range move acknowledgement for its sequence"
     );
     assert_eq!(requested.stdout["range"], range.get());
     assert_eq!(requested.stdout["target"], "n4");

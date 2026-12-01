@@ -203,7 +203,10 @@ impl RemotePreparationWindow {
             frame.require_live()?;
             Ok(frame)
         };
-        for (node, frame) in observe_every_member(&nodes, &observe) {
+        let observe_with_retry = |node: &ClusterNodeId| {
+            observe_window_member(kind, member_observer, node, token, || observe(node))
+        };
+        for (node, frame) in observe_every_member(&nodes, &observe_with_retry) {
             let node = &node;
             let frame = frame?;
             // The counted member is the peer this exchange authenticated.
@@ -268,10 +271,37 @@ impl RemotePreparationWindow {
     }
 }
 
-/// One observation exchange per member, each on its own scoped thread, so
-/// that every frame of one window is observed at about the same time. A
-/// window is complete only while EVERY frame is still inside its own bounded
-/// window; collected one after the other, the first frame's window had to
+/// The outside coordinator is observing an already released range. An APP
+/// may briefly occupy a responder's service or mutation gate. Make one new
+/// authenticated exchange there without discarding other peers' live frames.
+fn observe_window_member<T>(
+    kind: NativeJointBridgePhaseKindV1,
+    member_observer: bool,
+    node: &ClusterNodeId,
+    token: &crate::CancellationToken,
+    mut observe: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let first = observe();
+    if !member_observer && kind == NativeJointBridgePhaseKindV1::Release {
+        if let Err(crate::BicDbError::Cluster(detail)) = &first {
+            let prefix =
+                format!("cluster node {node} rejected RPC cluster_data_operation_failed: ");
+            if matches!(
+                detail.strip_prefix(prefix.as_str()),
+                Some("cluster error: joint metadata service identity busy"
+                    | "cluster error: native range image: released joint observation is busy: cluster error: range mutation gate: native read observation overlaps an actual mutable admission/freeze")
+            ) {
+                token.check()?;
+                return observe();
+            }
+        }
+    }
+    first
+}
+
+/// Start every member's observation at about the same time, each on its own
+/// scoped thread. A window is complete only while EVERY frame is still inside
+/// its own bounded window. Collected one after the other, the first frame had to
 /// outlast all later exchanges, which on a slow host it never did, and the
 /// same window was observed again on every repetition. Each exchange is the
 /// unchanged authenticated request of the sequential collection; the
@@ -365,6 +395,10 @@ pub(super) struct RemoteActivationBacking {
 pub(crate) const RECOVERY_ONLY_FOUND_NO_BRIDGE: &str =
     "a recovery of this member's own bridge found no durable bridge to recover";
 impl RemoteActivationBacking {
+    pub(super) fn has_first_window(&self) -> bool {
+        self.window.is_some()
+    }
+
     fn window(&self) -> Result<&RemotePreparationWindow> {
         self.window
             .as_ref()
@@ -626,7 +660,7 @@ pub(crate) fn test_arm_bridge_second_window_fault(
         .push((member.clone(), decision_sha256.to_owned(), fault));
 }
 #[cfg(test)]
-pub(super) fn test_take_second_window_fault(
+pub(crate) fn test_take_second_window_fault(
     member: &ClusterNodeId,
     decision_sha256: &str,
 ) -> Option<NativeBridgeSecondWindowFault> {
@@ -1102,5 +1136,52 @@ impl NativeJointPreparationCustody {
             .try_lock()
             .ok_or_else(|| invalid("retained bridge receipt service busy"))?;
         service.require_joint_bridge_with_writer_domain(receipt, self.actual.writer_domain())
+    }
+}
+
+#[cfg(test)]
+mod outside_release_retry_tests {
+    use super::*;
+
+    #[test]
+    fn retries_only_known_outside_release_busy_once() {
+        use NativeJointBridgePhaseKindV1::{Open, Release};
+
+        let node = ClusterNodeId::new("n2").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let live = crate::CancellationToken::uncancelable().child_with_deadline(deadline);
+        let expired = live.child_with_deadline(Instant::now());
+        let identity = "cluster node n2 rejected RPC cluster_data_operation_failed: cluster error: joint metadata service identity busy";
+        let mutating = "cluster node n2 rejected RPC cluster_data_operation_failed: cluster error: native range image: released joint observation is busy: cluster error: range mutation gate: native read observation overlaps an actual mutable admission/freeze";
+        let wrong_peer = identity.replacen("node n2", "node n3", 1);
+        let other = identity.replace("identity busy", "identity changed");
+
+        for (kind, member, token, message, expected) in [
+            (Release, false, &live, identity, 2),
+            (Release, false, &live, mutating, 2),
+            (Release, true, &live, identity, 1),
+            (Open, false, &live, identity, 1),
+            (Release, false, &live, wrong_peer.as_str(), 1),
+            (Release, false, &live, other.as_str(), 1),
+            (Release, false, &expired, identity, 1),
+        ] {
+            let mut attempts = 0;
+            let result = observe_window_member(kind, member, &node, token, || {
+                attempts += 1;
+                Err::<(), _>(crate::BicDbError::Cluster(message.into()))
+            });
+            assert_eq!(attempts, expected, "{kind:?}, {member}, {message}");
+            assert!(result.is_err());
+        }
+
+        let mut first = true;
+        let result = observe_window_member(Release, false, &node, &live, || {
+            if std::mem::take(&mut first) {
+                Err(crate::BicDbError::Cluster(identity.into()))
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!(result.unwrap(), 7);
     }
 }

@@ -76,6 +76,31 @@ fn key_for_leader(topology: &ClusterTopology, leader: &ClusterNodeId) -> String 
 }
 
 #[test]
+fn native_config_snapshot_reads_committed_metadata_with_the_data_service_held() {
+    let (f, mut controls, configs) = actual_initial_metadata_controls();
+    let client = crate::TcpClusterBootstrapClient::new(
+        configs[1].cluster_id.clone(),
+        node(1),
+        f.networks[1].clone(),
+    )
+    .unwrap();
+    let baseline = client
+        .fetch_snapshot(&node(0), &configs[0].node_address)
+        .unwrap();
+    {
+        let _held = f.hosts[0]._service.lock();
+        let observed = client
+            .fetch_snapshot(&node(0), &configs[0].node_address)
+            .unwrap();
+        assert_eq!(observed.metadata_leader_id, Some(node(0)));
+        assert_eq!(observed.topology, baseline.topology);
+    }
+    for control in &mut controls {
+        control.stop(&budget(5000)).unwrap();
+    }
+}
+
+#[test]
 fn native_initial_data_healthy_metadata_discovery_while_all_data_services_held() {
     let (f, mut controls, configs) = actual_initial_metadata_controls();
     let output = std::env::var_os("BICDB_TEST_EVIDENCE_ROOT")
@@ -551,6 +576,13 @@ fn native_initial_data_routing_refuses_replaced_store_with_old_actual_owner_reta
     old_lifetime.require_live().unwrap();
     {
         let _service = f.hosts[0]._service.lock();
+        let config_refusal = controller.bootstrap(&budget(1000)).unwrap_err();
+        assert!(
+            config_refusal
+                .to_string()
+                .contains("actual service range Store slot ended or changed"),
+            "restoring the Store cannot revive CONFIG on the old listener: {config_refusal}"
+        );
         let refusal = controller
             .bootstrap_initial_data(&admission, &budget(1000))
             .unwrap_err();

@@ -53,6 +53,13 @@ fn texts(rows: Vec<Vec<SqlValue>>) -> Vec<Vec<String>> {
 }
 
 #[test]
+fn concatenation_keeps_numeric_operands_in_oracle_profile() {
+    let (_root, mut db) = database(ORACLE_PREVIEW_PROFILE);
+    let rows = run_owner(&mut db, "SELECT 3 || 4 FROM dual").unwrap();
+    assert_eq!(texts(rows), vec![vec!["34"]]);
+}
+
+#[test]
 fn schema_local_collection_functions_feed_multiset_operators() {
     let (_root, mut db) = app_database();
     for source in [

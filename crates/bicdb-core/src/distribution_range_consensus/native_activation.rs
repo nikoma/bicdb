@@ -78,7 +78,19 @@ impl NativeActivationReceipt {
             ));
         }
         prepared.require_activated_materialization(db, store, fresh)?;
-        store.require_native_activation_control(self.scope.range_id)?;
+        let joint = if matches!(
+            fresh.purpose(),
+            crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            Some(store.require_fenced_current_joint_recovery_domain(
+                db,
+                fresh,
+                prepared.physical_for_completion_scope().actual_frozen(),
+            )?)
+        } else {
+            None
+        };
+        store.require_native_activation_control(self.scope.range_id, joint.as_ref())?;
         if self.store_open_id != store.open_id
             || !self.scope.same_session(prepared.scope())
             || !matches!(&store.catalog.recovery_fences[&self.scope.range_id].phase,RecoveryFencePhase::NativeActivated(a) if a==&self.activated)
@@ -125,7 +137,15 @@ impl NativeActivationReceipt {
             .prepared()
             .require_current_in_activation_scope(scope)?;
         let store = scope.store();
-        store.require_native_activation_control(self.scope.range_id)?;
+        let joint = if matches!(
+            scope.role().purpose(),
+            crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            Some(scope.joint()?)
+        } else {
+            None
+        };
+        store.require_native_activation_control(self.scope.range_id, joint)?;
         if self.store_open_id != store.open_id
             || !self.scope.same_session(scope.prepared().scope())
             || !matches!(&store.catalog.recovery_fences[&self.scope.range_id].phase, RecoveryFencePhase::NativeActivated(a) if a == &self.activated)
@@ -146,11 +166,26 @@ enum NativeActivationValidation<'a> {
     },
 }
 impl RangeWriteStore {
-    fn require_native_activation_control(&self, range: RangeId) -> Result<()> {
+    fn require_native_activation_control(
+        &self,
+        range: RangeId,
+        fenced_joint: Option<&crate::db::NativeCurrentJointRecoveryDomain>,
+    ) -> Result<()> {
         self.require_durable_recovery_catalog()?;
-        self.require_no_image_install(range)?;
-        let current_joint = self.selected_current_joint_scope(range)?.is_some();
-        if (self.catalog.handoff_promises.contains_key(&range) && !current_joint)
+        let current_joint = self.selected_current_joint_scope(range)?;
+        if let Some(fact) = fenced_joint {
+            if fact.binding().range.id != range
+                || current_joint.is_none_or(|scope| scope.purpose != fact.purpose())
+            {
+                return Err(range_write_error(
+                    "activation does not own the current protected joint domain",
+                ));
+            }
+            self.require_no_catalogue_image_install(range)?;
+        } else {
+            self.require_no_image_install(range)?;
+        }
+        if (self.catalog.handoff_promises.contains_key(&range) && current_joint.is_none())
             || self.catalog.backup_fences.contains_key(&range)
         {
             return Err(range_write_error(
@@ -235,14 +270,18 @@ impl RangeWriteStore {
                 fresh.deadline(),
             );
         quorum.require_prepared_identity_point(prepared, fresh)?;
-        if matches!(validation, NativeActivationValidation::Standalone)
-            && matches!(
-                fresh.purpose(),
-                crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
-            )
-        {
-            self.require_current_joint_recovery_domain(db, fresh)?;
-        }
+        let joint = if matches!(
+            fresh.purpose(),
+            crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            Some(self.require_fenced_current_joint_recovery_domain(
+                db,
+                fresh,
+                prepared.physical_for_completion_scope().actual_frozen(),
+            )?)
+        } else {
+            None
+        };
         let range = prepared.scope().range_id;
         if self.recovery_persistence_uncertain
             && matches!(
@@ -253,7 +292,7 @@ impl RangeWriteStore {
             prepared.validate_activated_refsync(db, self, fresh)?;
             self.persist_recovery_catalog()?;
         }
-        self.require_native_activation_control(range)?;
+        self.require_native_activation_control(range, joint.as_ref())?;
         #[cfg(test)]
         {
             preflight_trace.complete();
@@ -458,9 +497,7 @@ impl RangeWriteStore {
     ) -> Result<()> {
         receipt.require_current(db, self, prepared, fresh)?;
         let guard = db.native_activated_open_guard(self, prepared, receipt, fresh, frozen)?;
-        self.native_activated_opens
-            .insert(receipt.scope.range_id, guard);
-        Ok(())
+        self.retain_native_activation_open(db, receipt, frozen, guard)
     }
     pub(crate) fn arm_native_activation_open_owned(
         &mut self,
@@ -483,12 +520,49 @@ impl RangeWriteStore {
         )?;
         // Guard cannot be installed before successful full scope exit. It is
         // the existing actual-open generation binding, never a scope token.
-        self.native_activated_opens
-            .insert(receipt.scope.range_id, guard);
+        self.retain_native_activation_open(db, receipt, frozen, guard)
+    }
+
+    fn retain_native_activation_open(
+        &mut self,
+        db: &crate::BicDb,
+        receipt: &NativeActivationReceipt,
+        frozen: &crate::distribution_range_mutation::FrozenRangeMutationPermit,
+        guard: crate::db::NativeActivatedOpenGuard,
+    ) -> Result<()> {
+        let range = receipt.scope.range_id;
+        let guard = Arc::new(guard);
+        #[cfg(feature = "tls-replication")]
+        if matches!(
+            receipt.scope.purpose,
+            crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            if self
+                .selected_current_joint_scope(range)?
+                .is_none_or(|scope| !scope.same_session(&receipt.scope))
+                || frozen.owner() != receipt.scope.freeze_owner()?
+            {
+                return Err(range_write_error(
+                    "recovered writer publication changed actual activation session or freeze",
+                ));
+            }
+            let state = &self.catalog.current_joint_recoveries.as_ref().unwrap()[&range];
+            self.native_writer_host_state()?
+                .bind_recovered_joint_writer_open(
+                    db,
+                    &state.binding,
+                    frozen,
+                    self.open_id,
+                    &guard,
+                )?;
+        }
+        #[cfg(not(feature = "tls-replication"))]
+        let _ = (db, frozen);
+        self.native_activated_opens.insert(range, guard);
         Ok(())
     }
     pub(super) fn native_activated_open_allowed(&self, range: RangeId) -> Result<()> {
-        self.require_native_activation_control(range)?;
+        self.require_native_activation_control(range, None)?;
         self.require_native_phase_format(range)?;
         let saved = self
             .catalog

@@ -1,7 +1,9 @@
 //! Protected monotone slot facts. Replaying older JSON with the SAME StoreID
 //! cannot erase a writer start, ever-Commit fact, no-effect intent or promise.
 use super::*;
-use crate::distribution_range_consensus::native_abort::NativeAbortDomain;
+use crate::distribution_range_consensus::native_abort::{
+    FencedNativeJointAbort, NativeAbortDomain,
+};
 use crate::distribution_range_mutation::RangeMutationAuthority;
 const INVENTORY_KEY: &str = "abort-slot:inventory";
 const MAX_SLOTS: usize = 4096;
@@ -74,6 +76,22 @@ pub(crate) struct NativeAbortSlotIdentity {
     birth: NativeDatabaseBirth,
     store_id: Uuid,
 }
+impl NativeAbortSlotIdentity {
+    pub(crate) fn store_id(&self) -> Uuid {
+        self.store_id
+    }
+}
+fn require_abort_slot_birth(birth: &NativeDatabaseBirth) -> Result<()> {
+    if birth.abort_protocol_version != Some(1)
+        || birth.format_version != 2
+        || birth.metadata_initialization_version != Some(1)
+    {
+        return Err(invalid(
+            "abort slot requires actual from-birth enforced eligibility",
+        ));
+    }
+    Ok(())
+}
 impl BicDb {
     pub(crate) fn native_abort_slot_identity(&self) -> Result<NativeAbortSlotIdentity> {
         let (birth, store_id) = self.abort_slot_identity()?;
@@ -82,6 +100,22 @@ impl BicDb {
             birth,
             store_id,
         })
+    }
+    /// Fresh abort catalogue and slot-reader identity for one proof pass.
+    /// A legacy DB has no protected abort protocol. An enrolled DB must
+    /// verify the full persisted catalogue even if its slot inventory is empty.
+    pub(crate) fn observe_native_abort_slot_identity(
+        &self,
+    ) -> Result<Option<NativeAbortSlotIdentity>> {
+        let Some((birth, store_id)) = self.observe_native_abort_catalogue_identity()? else {
+            return Ok(None);
+        };
+        require_abort_slot_birth(&birth)?;
+        Ok(Some(NativeAbortSlotIdentity {
+            incarnation: self.incarnation_id().to_owned(),
+            birth,
+            store_id,
+        }))
     }
     fn require_own_slot_identity<'i>(
         &self,
@@ -98,14 +132,7 @@ impl BicDb {
         let birth = self
             .read_native_birth()?
             .ok_or_else(|| invalid("abort slot lacks actual native birth"))?;
-        if birth.abort_protocol_version != Some(1)
-            || birth.format_version != 2
-            || birth.metadata_initialization_version != Some(1)
-        {
-            return Err(invalid(
-                "abort slot requires actual from-birth enforced eligibility",
-            ));
-        }
+        require_abort_slot_birth(&birth)?;
         let store = self
             .native_abort_catalogue_store_id()?
             .ok_or_else(|| invalid("native slot catalogue not registered"))?;
@@ -180,17 +207,30 @@ impl BicDb {
     }
     fn publish_native_abort_slot(
         &self,
-        mut next: NativeAbortSlotRecord,
+        next: NativeAbortSlotRecord,
         extra: impl FnOnce(
             bicdb_page::Xid,
             &mut NativeAbortSlotRecord,
         ) -> Result<Option<(String, Vec<u8>)>>,
     ) -> Result<NativeAbortSlotRecord> {
         let (birth, store_id) = self.abort_slot_identity()?;
+        self.publish_native_abort_slot_with_identity(&birth, store_id, next, extra)
+    }
+
+    fn publish_native_abort_slot_with_identity(
+        &self,
+        birth: &NativeDatabaseBirth,
+        store_id: Uuid,
+        mut next: NativeAbortSlotRecord,
+        extra: impl FnOnce(
+            bicdb_page::Xid,
+            &mut NativeAbortSlotRecord,
+        ) -> Result<Option<(String, Vec<u8>)>>,
+    ) -> Result<NativeAbortSlotRecord> {
         let key = slot_key(next.command.range_id, next.command.index);
         let previous: Option<NativeAbortSlotRecord> = self.read_native_range_image_record(&key)?;
         if let Some(old) = &previous {
-            old.validate(&birth, store_id)?;
+            old.validate(birth, store_id)?;
         }
         let mut inventory: Inventory = self
             .read_native_range_image_record(INVENTORY_KEY)?
@@ -219,7 +259,7 @@ impl BicDb {
                 }
             }
             next.checksum_sha256 = next.checksum()?;
-            next.validate(&birth, store_id)?;
+            next.validate(birth, store_id)?;
             let encoded = bounded_json(&next, MAX_SLOT_BYTES)?;
             let slots = inventory.slots.entry(next.command.range_id).or_default();
             if !slots.contains_key(&next.command.index) && slots.len() >= MAX_SLOTS {
@@ -275,21 +315,50 @@ impl BicDb {
         domain: &NativeAbortDomain,
         source: &SourceRangeImageLineage,
         current_range: &RangeDescriptor,
+        entries: Option<&BTreeMap<u64, RangeWriteLogEntry>>,
         authority: &RangeMutationAuthority<'_>,
     ) -> Result<()> {
         self.require_installed_native_writer_database_for_range(current_range)?;
+        self.start_native_abort_slot_inner(command, domain, source, entries, authority)
+    }
+
+    pub(crate) fn start_fenced_native_abort_slot(
+        &self,
+        command: &crate::RangeWriteCommand,
+        domain: &NativeAbortDomain,
+        source: &SourceRangeImageLineage,
+        role: &crate::distribution_range_recovery::RecoveryRoleAdmission,
+        request: &crate::distribution_range_recovery::NativeAbortRequest,
+        joint: &FencedNativeJointAbort<'_>,
+        authority: &RangeMutationAuthority<'_>,
+    ) -> Result<()> {
+        joint.require_mutation(self, role, &request.scope, request.range_index, authority)?;
+        domain.require_protected_joint_data(joint.data(), &request.scope, request.range_index)?;
+        if command.range_id != request.scope.range_id || command.index != request.range_index {
+            return Err(invalid(
+                "fenced joint writer-start changed actual Abort slot",
+            ));
+        }
+        self.start_native_abort_slot_inner(command, domain, source, None, authority)
+    }
+
+    fn start_native_abort_slot_inner(
+        &self,
+        command: &crate::RangeWriteCommand,
+        domain: &NativeAbortDomain,
+        source: &SourceRangeImageLineage,
+        entries: Option<&BTreeMap<u64, RangeWriteLogEntry>>,
+        authority: &RangeMutationAuthority<'_>,
+    ) -> Result<()> {
         self.range_mutations.validate(command.range_id, authority)?;
-        self.validate_source_range_image_lineage_contract(
+        let journal = self.try_native_image_journal()?;
+        // The protected lineage, Pending check and raw history comparison
+        // must all precede slot publication under this journal guard.
+        self.require_native_abort_start_history_under_journal(
+            &journal,
             source,
             command.range_id,
-            source.range_index(),
-        )?;
-        let (birth, store_id) = self.abort_slot_identity()?;
-        let _journal = self.try_native_image_journal()?;
-        self.validate_source_range_image_lineage_contract(
-            source,
-            command.range_id,
-            source.range_index(),
+            entries,
         )?;
         if self
             .read_native_range_image_record::<NativeAbortSlotRecord>(&slot_key(
@@ -302,16 +371,24 @@ impl BicDb {
                 "native slot writer-start already exists; cannot reassign",
             ));
         }
+        // Verify the actual catalogue for publication while this same
+        // journal guard still owns the checked lineage and slot.
+        let (birth, store_id) = self.abort_slot_identity()?;
+        if birth != source.birth {
+            return Err(invalid(
+                "native abort start birth differs from checked lineage",
+            ));
+        }
         // Recorded BEFORE the durable write, under the same journal guard: a
         // slot this open may still be working on is never mistaken for one an
         // earlier process left, even when the write's outcome is uncertain.
         self.native_abort_slots_started_this_open
             .lock()
             .insert((command.range_id, command.index));
-        self.write_native_abort_slot(NativeAbortSlotRecord {
+        let next = NativeAbortSlotRecord {
             store_id,
             birth_id: birth.birth_id,
-            birth_sha256: birth.checksum_sha256,
+            birth_sha256: birth.checksum_sha256.clone(),
             command: command.clone(),
             domain: domain.clone(),
             predecessor_index: source.range_index(),
@@ -320,7 +397,9 @@ impl BicDb {
             no_effect_sha256: None,
             abort_promise_sha256: None,
             checksum_sha256: String::new(),
-        })
+        };
+        self.publish_native_abort_slot_with_identity(&birth, store_id, next, |_, _| Ok(None))
+            .map(|_| ())
     }
     pub(super) fn require_native_abort_prepare_only_slot(
         &self,
@@ -549,11 +628,16 @@ impl BicDb {
         native: &NativeRecoveryAdmission,
         role: &crate::distribution_range_recovery::RecoveryObservationRoleAdmission,
         request: &crate::distribution_range_recovery::NativeAbortRequest,
+        joint: Option<&FencedNativeJointAbort<'_>>,
     ) -> Result<(NativeAbortPermanentPromise, NativeAbortSlotRecord)> {
         native.require_current(self)?;
         role.require_scope(&request.scope)?;
         role.require_native_identity(native)?;
-        self.require_installed_native_writer_database_for_range(role.current_range())?;
+        if let Some(joint) = joint {
+            joint.require_observer(self, role, request)?;
+        } else {
+            self.require_installed_native_writer_database_for_range(role.current_range())?;
+        }
         let source = self.current_native_range_source_lineage(request.scope.range_id)?;
         let _journal = self.try_native_image_journal()?;
         self.validate_source_range_image_lineage(
@@ -694,10 +778,17 @@ impl BicDb {
         &self,
         native: &NativeRecoveryAdmission,
         role: &crate::distribution_range_recovery::RecoveryRoleAdmission,
-        index: u64,
+        request: &crate::distribution_range_recovery::NativeAbortRequest,
+        joint: Option<&FencedNativeJointAbort<'_>>,
+        authority: &RangeMutationAuthority<'_>,
     ) -> Result<Option<String>> {
         native.require_current(self)?;
-        self.require_installed_native_writer_database_for_range(role.current_range())?;
+        if let Some(joint) = joint {
+            joint.require_mutation(self, role, &request.scope, request.range_index, authority)?;
+        } else {
+            self.require_installed_native_writer_database_for_range(role.current_range())?;
+        }
+        let index = request.range_index;
         let source = self.current_native_range_source_lineage(role.current_range().id)?;
         if source.range_index() < index {
             return Ok(None);
@@ -756,11 +847,16 @@ impl BicDb {
         role: &crate::distribution_range_recovery::RecoveryRoleAdmission,
         request: &crate::distribution_range_recovery::NativeAbortRequest,
         candidate: &crate::distribution_range_recovery::NativeAbortCandidateObservation,
+        joint: Option<&FencedNativeJointAbort<'_>>,
         authority: &RangeMutationAuthority<'_>,
     ) -> Result<NativeAbortPermanentPromise> {
         native.require_current(self)?;
         request.scope.require_role(role)?;
-        self.require_installed_native_writer_database_for_range(role.current_range())?;
+        if let Some(joint) = joint {
+            joint.require_mutation(self, role, &request.scope, request.range_index, authority)?;
+        } else {
+            self.require_installed_native_writer_database_for_range(role.current_range())?;
+        }
         self.range_mutations
             .validate(request.scope.range_id, authority)?;
         candidate.require_for_role(role, request)?;

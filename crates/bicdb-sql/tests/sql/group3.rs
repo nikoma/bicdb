@@ -646,6 +646,72 @@ fn temporal_output_settings_take_effect_within_a_statement_batch() {
 }
 
 #[test]
+fn postgres_concat_uses_boolean_and_temporal_output_functions() {
+    let (_dir, mut db) = empty_test_db();
+    let mut session = SqlSession::new(&mut db);
+    for (sql, expected) in [
+        ("SELECT concat(1, true, DATE '2010-03-09')", "1t2010-03-09"),
+        ("SELECT pg_catalog.concat_ws('|', NULL, false, 'true')", "f|true"),
+        ("SELECT concat(VARIADIC ARRAY[1, NULL, 2])", "12"),
+        ("SELECT concat(B'101', NULL)", "101"),
+        ("SELECT concat(decode('c3a9', 'hex'), NULL)", "\\xc3a9"),
+        ("SELECT concat_ws('|', VARIADIC ARRAY[true, NULL, false])", "t|f"),
+        ("SELECT concat(NULL, NULL)", ""),
+        (
+            "SET datestyle = 'SQL, DMY'; SELECT concat(1, true, DATE '2010-03-09')",
+            "1t09/03/2010",
+        ),
+        (
+            "SELECT concat_ws('|', VARIADIC ARRAY[DATE '2010-03-09', NULL, DATE '2011-05-10'])",
+            "09/03/2010|10/05/2011",
+        ),
+        (
+            "SELECT concat_ws('|', DATE '2010-03-09', TIMESTAMP '2010-03-09 12:13:14', '2010-03-09')",
+            "09/03/2010|09/03/2010 12:13:14|2010-03-09",
+        ),
+        (
+            "RESET datestyle; SELECT concat(DATE '2010-03-09')",
+            "2010-03-09",
+        ),
+    ] {
+        assert_eq!(
+            session.execute(sql).unwrap().rows,
+            vec![vec![SqlValue::String(expected.into())]],
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT concat_ws(NULL, true)",
+        "SELECT concat(VARIADIC NULL::text[])",
+        "SELECT concat_ws('|', VARIADIC NULL::text[])",
+    ] {
+        assert_eq!(
+            session.execute(sql).unwrap().rows,
+            vec![vec![SqlValue::Null]],
+            "{sql}"
+        );
+    }
+
+    session
+        .execute("CREATE TABLE concat_input (flag bool, day date)")
+        .unwrap();
+    session
+        .execute("INSERT INTO concat_input VALUES (false, DATE '2010-03-09')")
+        .unwrap();
+    session.execute("SET datestyle = 'German, DMY'").unwrap();
+    assert_eq!(
+        session
+            .execute("SELECT concat(flag, day), concat_ws('|', flag, day) FROM concat_input")
+            .unwrap()
+            .rows,
+        vec![vec![
+            SqlValue::String("f09.03.2010".into()),
+            SqlValue::String("f|09.03.2010".into())
+        ]],
+    );
+}
+
+#[test]
 fn postgres_datestyle_set_is_accepted() {
     let (_dir, mut db) = empty_test_db();
     let mut session = SqlSession::new(&mut db);

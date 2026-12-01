@@ -498,6 +498,12 @@ impl<'db> SqlSession<'db> {
 
         let parents = self.inheritance_parents(create_table)?;
         let postgres = !oracle::is_oracle_database(self.db_ref())?;
+        let generation_table = postgres.then(|| object_name_parts(&create_table.name));
+        if let Some(name) = generation_table.as_deref().and_then(|parts| parts.last()) {
+            for column in &create_table.columns {
+                validate_create_generation_options(name, column)?;
+            }
+        }
         let postgres_inheritance = postgres && !parents.is_empty();
         let rewrite_flags = if postgres_inheritance {
             crate::persistence_ddl::current_create_table_flags(original_name)?
@@ -748,6 +754,9 @@ impl<'db> SqlSession<'db> {
                     "To resolve the conflict, specify a {resolution} explicitly."
                 )),
             ));
+        }
+        if let Some(parts) = generation_table.as_deref() {
+            validate_create_generated_references(parts, &columns)?;
         }
         for requested in compression {
             if !columns.iter().any(|column| column.name == requested.column) {

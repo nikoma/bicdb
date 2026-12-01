@@ -272,7 +272,7 @@ impl RangeRecoveryRuntime {
                     break s;
                 }
             };
-            service.preflight_native_recovery(&role, scope, &cancellation)?;
+            self.preflight_recovery_with_retained_frozen(&service, &role, scope, &cancellation)?;
         }
         let frozen = self.frozen(scope, &cancellation, true)?;
         {

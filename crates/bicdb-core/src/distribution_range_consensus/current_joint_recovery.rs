@@ -14,7 +14,7 @@ pub(super) const CURRENT_JOINT_CATALOG_FORMAT: u32 = 16;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CurrentJointRecoveryState {
-    binding: NativeCurrentJointBinding,
+    pub(super) binding: NativeCurrentJointBinding,
     scope: RecoveryFenceScope,
     original_handoff_promise: RangeHandoffPromise,
     archived: BTreeMap<Uuid, ArchivedJointRefusal>,
@@ -125,15 +125,63 @@ pub(super) fn validate_current_joint_catalog(catalog: &RangeWriteCatalog) -> Res
     Ok(())
 }
 impl RangeWriteStore {
+    /// Recovery steps with an actual owned lease still require an empty
+    /// image catalogue and the original Store/hook. The obsolete Serving
+    /// generation was invalidated by taking that lease.
+    pub(crate) fn require_recovery_scope_image_idle(
+        &self,
+        scope: &RecoveryFenceScope,
+        actual: Option<(&crate::BicDb, &FrozenRangeMutationPermit)>,
+    ) -> Result<()> {
+        if let Some((db, frozen)) = actual {
+            if matches!(
+                scope.purpose,
+                MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+            ) {
+                scope.validate()?;
+                if frozen.owner() != scope.freeze_owner()? {
+                    return Err(range_write_error(
+                        "current joint recovery image check needs exact freeze",
+                    ));
+                }
+                db.range_mutation_gate()
+                    .validate_quiescent_frozen(scope.range_id, frozen)?;
+                self.require_native_catalog_durability(db.data_path())?;
+                self.require_native_writer_host_base()?;
+                return self.require_no_catalogue_image_install(scope.range_id);
+            }
+        }
+        self.require_no_image_install(scope.range_id)
+    }
     /// Constraint DATA only. Semantic request equality does NOT establish the
     /// local floor: the DB producer separately verifies the protected old-close
     /// record/current+archive and global OLD physical materialization facts.
     pub(crate) fn current_joint_local_handoff_promise(
         &self,
         data: &crate::distribution_range_handoff::NativeJointDecisionData,
+        actual: Option<(
+            &crate::BicDb,
+            &RecoveryFenceScope,
+            &FrozenRangeMutationPermit,
+        )>,
     ) -> Result<Option<RangeHandoffPromise>> {
         let range = data.activation_range().id;
-        self.require_no_image_install(range)?;
+        if let Some((db, scope, frozen)) = actual {
+            if scope.range_id != range
+                || !matches!(
+                    &scope.purpose,
+                    MetadataRecoveryRolePurpose::CurrentJointRecovery { joint_decision_sha256 }
+                        if joint_decision_sha256 == data.checksum_sha256()
+                )
+            {
+                return Err(range_write_error(
+                    "current joint recovery image check needs exact activation range and decision",
+                ));
+            }
+            self.require_recovery_scope_image_idle(scope, Some((db, frozen)))?;
+        } else {
+            self.require_no_image_install(range)?;
+        }
         let local = self.catalog.handoff_promises.get(&range);
         if self.catalog.backup_fences.contains_key(&range)
             || local.is_some_and(|promise| {
@@ -304,12 +352,34 @@ impl RangeWriteStore {
         scope: &RecoveryFenceScope,
         parent: &CancellationToken,
     ) -> Result<NativeCurrentJointRecoveryDomain> {
+        self.require_current_joint_scope_domain_with_frozen(db, scope, parent, None)
+    }
+    pub(super) fn require_fenced_current_joint_scope_domain(
+        &self,
+        db: &crate::BicDb,
+        scope: &RecoveryFenceScope,
+        frozen: &FrozenRangeMutationPermit,
+        parent: &CancellationToken,
+    ) -> Result<NativeCurrentJointRecoveryDomain> {
+        self.require_current_joint_scope_domain_with_frozen(db, scope, parent, Some(frozen))
+    }
+    fn require_current_joint_scope_domain_with_frozen(
+        &self,
+        db: &crate::BicDb,
+        scope: &RecoveryFenceScope,
+        parent: &CancellationToken,
+        frozen: Option<&FrozenRangeMutationPermit>,
+    ) -> Result<NativeCurrentJointRecoveryDomain> {
         self.current_joint_scope_constraint(scope)?;
         #[cfg(test)]
         let fact_trace = crate::distribution_range_handoff::NativeJointPhaseTrace::refresh_detail(
             "refresh-joint-fact-constructor",
         );
-        let fact = db.observe_current_joint_recovery_domain(self, scope.range_id, parent)?;
+        let fact = if let Some(frozen) = frozen {
+            db.observe_current_joint_recovery_domain_with_frozen(self, scope, frozen, parent)?
+        } else {
+            db.observe_current_joint_recovery_domain(self, scope.range_id, parent)?
+        };
         #[cfg(test)]
         crate::distribution_range_handoff::NativeJointPhaseTrace::finish_detail(fact_trace);
         #[cfg(test)]
@@ -320,6 +390,22 @@ impl RangeWriteStore {
         self.require_current_joint_scope_against_fact(db, scope, parent, &fact)?;
         #[cfg(test)]
         crate::distribution_range_handoff::NativeJointPhaseTrace::finish_detail(archive_trace);
+        Ok(fact)
+    }
+    /// A historical command may use the exact own Pending predecessor proven
+    /// by Fence. This observation is deliberately separate from clean Ready.
+    pub(super) fn require_fenced_current_joint_historical_domain(
+        &self,
+        db: &crate::BicDb,
+        role: &RecoveryRoleAdmission,
+        scope: &RecoveryFenceScope,
+        frozen: &FrozenRangeMutationPermit,
+        parent: &CancellationToken,
+    ) -> Result<NativeCurrentJointRecoveryDomain> {
+        self.current_joint_scope_constraint(scope)?;
+        let fact =
+            db.observe_current_joint_recovery_domain_for_fence(self, role, scope, frozen, parent)?;
+        self.require_current_joint_scope_against_fact(db, scope, parent, &fact)?;
         Ok(fact)
     }
     fn require_current_joint_scope_against_fact(
@@ -416,12 +502,29 @@ impl RangeWriteStore {
         db: &crate::BicDb,
         role: &RecoveryRoleAdmission,
     ) -> Result<NativeCurrentJointRecoveryDomain> {
+        self.require_current_joint_recovery_domain_with_frozen(db, role, None)
+    }
+    pub(crate) fn require_fenced_current_joint_recovery_domain(
+        &self,
+        db: &crate::BicDb,
+        role: &RecoveryRoleAdmission,
+        frozen: &FrozenRangeMutationPermit,
+    ) -> Result<NativeCurrentJointRecoveryDomain> {
+        self.require_current_joint_recovery_domain_with_frozen(db, role, Some(frozen))
+    }
+    fn require_current_joint_recovery_domain_with_frozen(
+        &self,
+        db: &crate::BicDb,
+        role: &RecoveryRoleAdmission,
+        frozen: Option<&FrozenRangeMutationPermit>,
+    ) -> Result<NativeCurrentJointRecoveryDomain> {
         role.require_live_request()?;
         let scope = RecoveryFenceScope::from_role(role)?;
         // This local sub-step never renews the role. Outer callers retain and
         // check their original cancellation; the exact role deadline caps IO.
         let token = CancellationToken::uncancelable().child_with_deadline(role.deadline());
-        let fact = self.require_current_joint_scope_domain(db, &scope, &token)?;
+        let fact =
+            self.require_current_joint_scope_domain_with_frozen(db, &scope, &token, frozen)?;
         fact.require_role(role)?;
         role.require_live_request()?;
         Ok(fact)
@@ -461,6 +564,55 @@ impl RangeWriteStore {
         }
         Ok(retired)
     }
+    /// This check permits only draining the mutation gate. Fence persistence
+    /// must verify the full native proof again with the resulting owned lease.
+    pub(crate) fn preflight_current_joint_pending_drain(
+        &self,
+        role: &RecoveryRoleAdmission,
+        native: &NativeRecoveryAdmission,
+        scope: &RecoveryFenceScope,
+        decision: &crate::distribution_range_handoff::NativeJointDecisionData,
+    ) -> Result<()> {
+        self.require_native_recovery_identity(role, native)?;
+        scope.require_role(role)?;
+        self.require_native_writer_host_base()?;
+        self.native_writer_host_state()?
+            .require_store(&self.root, self.open_id)?;
+        self.require_no_catalogue_image_install(scope.range_id)?;
+        let members = role.member_credentials();
+        if !matches!(
+            role.purpose(),
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { joint_decision_sha256 }
+                if joint_decision_sha256 == decision.checksum_sha256()
+        ) || role.local_node_id() != &role.current_range().leader
+            || decision.cluster_id() != role.cluster_id()
+            || decision.bootstrap_id() != role.bootstrap_id()
+            || role.restore_activation() != decision.restore_activation()
+            || role.expected_schema_sha256() != Some(decision.schema_sha256())
+            || members.len() != decision.new_members().len()
+            || self.catalog.backup_fences.contains_key(&scope.range_id)
+            || scope.recovery_nonce == decision.promise().session_id
+            || scope.recovery_nonce == decision.promise().nonce
+        {
+            return Err(range_write_error(
+                "joint Pending drain changed protected leader domain",
+            ));
+        }
+        for (node, expected) in decision.new_members() {
+            if members.get(node).is_none_or(|member| {
+                member.incarnation != expected.incarnation
+                    || member.active_certificate_sha256 != expected.tls_certificate_sha256
+                    || member.pending_certificate_sha256 != expected.pending_tls_certificate_sha256
+            }) || decision.new_member_birth(node) != Some(role.native_store_birth(node)?)
+            {
+                return Err(range_write_error(
+                    "joint Pending drain changed protected voter",
+                ));
+            }
+        }
+        self.preflight_recovery_nonce_fields(scope)
+    }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn preflight_current_joint_recovery(
         &self,
         db: &crate::BicDb,
@@ -468,8 +620,10 @@ impl RangeWriteStore {
         native: &NativeRecoveryAdmission,
         scope: &RecoveryFenceScope,
         fact: &NativeCurrentJointRecoveryDomain,
+        frozen: Option<&FrozenRangeMutationPermit>,
+        parent: &CancellationToken,
     ) -> Result<()> {
-        self.require_no_image_install(scope.range_id)?;
+        self.require_recovery_scope_image_idle(scope, frozen.map(|frozen| (db, frozen)))?;
         self.require_native_recovery_identity(role, native)?;
         scope.require_role(role)?;
         fact.require_role(role)?;
@@ -478,7 +632,11 @@ impl RangeWriteStore {
         #[cfg(test)]
         crate::distribution_range_recovery::fence_trace::mark("joint-preflight-actual-fact-begin");
         // FENCE_TRACE_END
-        fact.require_current(db, self)?;
+        if let Some(frozen) = frozen {
+            fact.require_current_for_fence(db, self, role, scope, frozen, parent)?;
+        } else {
+            fact.require_current(db, self)?;
+        }
         // FENCE_TRACE_BEGIN
         #[cfg(test)]
         crate::distribution_range_recovery::fence_trace::mark("joint-preflight-actual-fact-ok");
@@ -606,6 +764,7 @@ impl RangeWriteStore {
         }
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn fence_current_joint_recovery(
         &mut self,
         db: &crate::BicDb,
@@ -614,12 +773,13 @@ impl RangeWriteStore {
         scope: &RecoveryFenceScope,
         fact: &NativeCurrentJointRecoveryDomain,
         frozen: &FrozenRangeMutationPermit,
+        parent: &CancellationToken,
     ) -> Result<()> {
         // FENCE_TRACE_BEGIN
         #[cfg(test)]
         crate::distribution_range_recovery::fence_trace::mark("joint-fence-preflight-begin");
         // FENCE_TRACE_END
-        self.preflight_current_joint_recovery(db, role, native, scope, fact)?;
+        self.preflight_current_joint_recovery(db, role, native, scope, fact, Some(frozen), parent)?;
 
         // FENCE_TRACE_BEGIN
         #[cfg(test)]

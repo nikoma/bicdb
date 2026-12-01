@@ -1,12 +1,104 @@
 //! Small behaviors clients depend on: wildcard result types through table
 //! aliases, and missing relations reported as missing.
 use bicdb_core::{BicDb, BicDbError, DbConfig};
-use bicdb_sql::{SqlError, SqlSession};
+use bicdb_sql::{SqlError, SqlSession, SqlValue};
 
 fn session_db() -> (tempfile::TempDir, BicDb) {
     let dir = tempfile::tempdir().unwrap();
     let db = BicDb::open_with_config(dir.path(), DbConfig::default().with_fsync(false)).unwrap();
     (dir, db)
+}
+
+#[test]
+fn postgres_length_resolves_typed_signatures() {
+    let (_dir, mut db) = session_db();
+    let mut session = SqlSession::new(&mut db);
+    for (sql, signature) in [
+        ("SELECT length(42)", "length(integer)"),
+        (
+            "SELECT pg_catalog.length(NULL::int)",
+            "pg_catalog.length(integer)",
+        ),
+        ("SELECT length(ARRAY[42])", "length(integer[])"),
+        (
+            "SELECT length(n) FROM (VALUES (NULL::integer)) AS v(n)",
+            "length(integer)",
+        ),
+    ] {
+        let error = session.execute(sql).unwrap_err();
+        assert_eq!(error.sqlstate(), "42883", "{sql}");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("function {signature} does not exist")),
+            "{sql}: {error}"
+        );
+    }
+
+    for (sql, expected) in [
+        ("SELECT length('é文'::text)", SqlValue::Int(2)),
+        ("SELECT length('é '::varchar)", SqlValue::Int(2)),
+        ("SELECT length('é  '::char(5))", SqlValue::Int(1)),
+        ("SELECT length('é文'::name)", SqlValue::Int(2)),
+        ("SELECT length(decode('c3a9', 'hex'))", SqlValue::Int(2)),
+        ("SELECT length(B'101')", SqlValue::Int(3)),
+        ("SELECT length(B'101'::varbit)", SqlValue::Int(3)),
+        ("SELECT length(NULL)", SqlValue::Null),
+        ("SELECT length(NULL::text)", SqlValue::Null),
+        ("SELECT length(NULL::bytea)", SqlValue::Null),
+        ("SELECT length(NULL::bit)", SqlValue::Null),
+        ("SELECT length('a b'::tsvector)", SqlValue::Int(2)),
+        ("SELECT length('[(0,0),(3,4)]'::lseg)", SqlValue::Float(5.0)),
+        ("SELECT pg_catalog.length(NULL::tsvector)", SqlValue::Null),
+        ("SELECT length(NULL::lseg)", SqlValue::Null),
+    ] {
+        assert_eq!(
+            session.execute(sql).unwrap().rows,
+            vec![vec![expected]],
+            "{sql}"
+        );
+    }
+
+    session
+        .execute(
+            "CREATE TABLE length_inputs (doc tsvector, line lseg, route path);
+             INSERT INTO length_inputs VALUES ($$'a b':1,2 'a b':3 q$$,
+                 '[(0,0),(3,4)]', '[(0,0),(3,4),(6,0)]')",
+        )
+        .unwrap();
+    let sql = "SELECT length(doc), pg_catalog.length(line), length(route) FROM length_inputs";
+    let result = session.execute(sql).unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            SqlValue::Int(2),
+            SqlValue::Float(5.0),
+            SqlValue::Float(10.0)
+        ]]
+    );
+    let expected_types = ["int4", "float8", "float8"].map(|ty| Some(ty.to_string()));
+    assert_eq!(result.column_types, expected_types);
+
+    session
+        .execute(
+            "CREATE FUNCTION length(n integer) RETURNS integer LANGUAGE SQL AS $$ SELECT n + 1 $$",
+        )
+        .unwrap();
+    assert_eq!(
+        session
+            .execute("SELECT length(42), length('abc')")
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::Int(43), SqlValue::Int(3)]],
+    );
+    drop(session);
+    let described = bicdb_sql::infer_query_result_columns(&db, sql)
+        .unwrap()
+        .expect("length projection can be described");
+    assert_eq!(
+        described.into_iter().map(|(_, ty)| ty).collect::<Vec<_>>(),
+        expected_types
+    );
 }
 
 #[test]
@@ -168,4 +260,70 @@ fn identifier_named_top_is_not_a_select_top_clause() {
     );
     // TOP is not row-limit syntax in this profile.
     assert!(session.execute("SELECT TOP 1 id FROM ranking").is_err());
+}
+
+#[test]
+fn postgres_concat_operator_rejects_two_declared_numeric_operands() {
+    let (_dir, mut db) = session_db();
+    let error = bicdb_sql::SqlEngine::new(&db)
+        .execute("SELECT 3 || 4.0")
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "42883");
+
+    let mut session = SqlSession::new(&mut db);
+    session
+        .execute("CREATE TABLE concat_operands (i integer, n numeric)")
+        .unwrap();
+    for sql in [
+        "SELECT 3 || 4.0",
+        "SELECT NULL::integer || 4.0",
+        "SELECT 3 || NULL::numeric WHERE false",
+        "SELECT i || n FROM concat_operands",
+    ] {
+        let error = session.execute(sql).unwrap_err();
+        assert_eq!(error.sqlstate(), "42883", "{sql}");
+        assert!(
+            error
+                .to_string()
+                .contains("operator does not exist: integer || numeric"),
+            "{sql}: {error}"
+        );
+    }
+
+    for (sql, expected) in [
+        ("SELECT 'a' || 'b'", "ab"),
+        ("SELECT 3 || 'b'", "3b"),
+        ("SELECT 'a'::text || 4", "a4"),
+        ("SELECT B'101' || B'01'", "10101"),
+        (
+            "SELECT encode(decode('aa', 'hex') || decode('bb', 'hex'), 'hex')",
+            "aabb",
+        ),
+        (
+            "SELECT array_to_string(ARRAY[1,2] || ARRAY[3], ',')",
+            "1,2,3",
+        ),
+        ("SELECT ('a'::tsvector || 'b'::tsvector)::text", "'a' 'b'"),
+    ] {
+        assert_eq!(
+            session.execute(sql).unwrap().rows[0][0].to_cell(),
+            expected,
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        session.execute("SELECT 'a' || NULL").unwrap().rows,
+        vec![vec![bicdb_sql::SqlValue::Null]],
+    );
+
+    session
+        .execute("CREATE FUNCTION public.join_numeric(a integer, b numeric) RETURNS text LANGUAGE SQL AS $$ SELECT 'custom'::text $$")
+        .unwrap();
+    session
+        .execute("CREATE OPERATOR public.|| (LEFTARG = integer, RIGHTARG = numeric, FUNCTION = public.join_numeric)")
+        .unwrap();
+    assert_eq!(
+        session.execute("SELECT 3 || 4.0").unwrap().rows[0][0].to_cell(),
+        "custom"
+    );
 }

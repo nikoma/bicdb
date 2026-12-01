@@ -6,19 +6,36 @@ use super::*;
 mod test_cuts;
 
 impl NativeJointCatalogueActivationReceipt {
-    pub(crate) fn require_current_with_scope(
+    fn require_current_with_scope(
         &self,
         scope: &crate::db::NativeJointBridgeReadScope<'_>,
         store: &RangeWriteStore,
+        reuse_protected_closed_lineage: bool,
     ) -> Result<()> {
-        self.require_original_writer_current(scope.database(), store)?;
+        #[cfg(not(feature = "tls-replication"))]
+        let _ = reuse_protected_closed_lineage;
+        let require_writer = || {
+            #[cfg(feature = "tls-replication")]
+            if reuse_protected_closed_lineage
+                && matches!(
+                    &self.writer_domain,
+                    crate::db::NativeJointWriterDomain::Closed(_)
+                )
+            {
+                return self.require_original_writer_current_with(|domain| {
+                    domain.require_current_in_open_scope(scope, store, &self.activated.range)
+                });
+            }
+            self.require_original_writer_current(scope.database(), store)
+        };
+        require_writer()?;
         let fact = NativeJointCatalogueActivationFact {
             store_open_id: self.store_open_id,
             activated: self.activated.clone(),
             native: self.native.clone(),
         };
         fact.require_current_with_scope(scope, store)?;
-        self.require_original_writer_current(scope.database(), store)
+        require_writer()
     }
 }
 impl RangeWriteStore {
@@ -27,29 +44,46 @@ impl RangeWriteStore {
         database: &crate::BicDb,
         admission: &NativeJointOpenAdmission,
     ) -> Result<Option<NativeJointCatalogueActivationReceipt>> {
+        let part = std::cell::Cell::new(std::time::Instant::now());
+        let traced = |what: &str| {
+            crate::distribution_native_host::range_move_trace(
+                part.replace(std::time::Instant::now()),
+                || format!("native open recovery part: {what}"),
+            )
+        };
         admission.require_live()?;
-        admission
-            .committed()
-            .require_native_publication_metadata(database, self)?;
         let native = admission.native_receipt();
         let range = native.data().old_range().id;
-        // An absence result grants nothing and performs no write. The complete
-        // new-publication path below will still perform ALL mandatory checks,
-        // the writer and domain proofs among them.
-        if self
+        let missing_activation = self
             .catalog
             .native_joint_handoffs
             .as_ref()
             .and_then(|m| m.get(&range))
             .and_then(|s| s.serving_activation.as_ref())
-            .is_none()
-        {
+            .is_none();
+        // The new-publication path will prove its own current MStore point
+        // at the final boundary. Absence grants no recovery permission.
+        if !missing_activation || !admission.has_protected_remote_open_window() {
+            admission
+                .committed()
+                .require_native_publication_metadata(database, self)?;
+        }
+        if missing_activation {
             return Ok(None);
         }
-        let (writer, writer_root) =
-            admission.original_phase_owner_for_activation(database, self)?;
-        let writer_domain = admission.original_writer_domain_for_activation(database, self)?;
+        traced("existing activation and metadata");
+        let recovery_only =
+            admission.is_protected_remote_open() && !admission.has_protected_remote_open_window();
+        let (writer, writer_root, writer_domain) = if recovery_only {
+            admission.original_phase_owner_and_domain_for_activation(database, self)?
+        } else {
+            let (writer, writer_root) =
+                admission.original_phase_owner_for_activation(database, self)?;
+            let writer_domain = admission.original_writer_domain_for_activation(database, self)?;
+            (writer, writer_root, writer_domain)
+        };
         admission.require_external_publications_current()?;
+        traced("writer and final foreign boundary");
         #[cfg(test)]
         let mut scope_trace = crate::distribution_range_handoff::NativeJointPhaseTrace::new(
             "open-final-native-scope-and-local-proof",
@@ -57,6 +91,7 @@ impl RangeWriteStore {
             admission.cancellation(),
         );
         let scope = native.current_read_scope(database)?;
+        traced("native journal scope");
         admission.require_local_native_scope(&scope, self)?;
         #[cfg(test)]
         {
@@ -66,12 +101,14 @@ impl RangeWriteStore {
         admission
             .committed()
             .require_current_with_native_read_scope(&scope)?;
+        traced("local preparation and post-quorum decision");
         let fact = self
             .observe_native_joint_activation_fact_with_scope(&scope, native.clone())?
             .ok_or_else(|| {
                 range_write_error("exact native activation disappeared during local recovery")
             })?;
         self.require_joint_open_phase_not_released(&fact)?;
+        traced("durable activation fact");
         writer.require_store(&writer_root, self.open_id)?;
         let receipt = NativeJointCatalogueActivationReceipt {
             store_open_id: fact.store_open_id,
@@ -82,7 +119,16 @@ impl RangeWriteStore {
             writer_root,
             cancellation: admission.cancellation().clone(),
         };
-        receipt.require_current_with_scope(&scope, self)?;
+        if recovery_only {
+            // The fact was just read and checked against this immutable
+            // Store and the same still-held native journal. The receipt only
+            // transfers that checked fact; re-prove its original writer
+            // while the scope is still held.
+            receipt.require_original_writer_current(database, self)?;
+        } else {
+            receipt.require_current_with_scope(&scope, self, false)?;
+        }
+        traced("original writer rechecked");
         admission.require_live()?;
         admission
             .committed()
@@ -90,6 +136,7 @@ impl RangeWriteStore {
         // The decision to recover the earlier attempt's exact activation.
         admission.pass_recovery_point()?;
         let _version = admission.committed().native_publication_guard()?;
+        traced("final metadata and recovery point");
         Ok(Some(receipt))
     }
     #[allow(clippy::too_many_arguments)]
@@ -111,9 +158,14 @@ impl RangeWriteStore {
                 || format!("native open activation part: {what}"),
             )
         };
-        let (writer, writer_root) =
-            admission.original_phase_owner_for_activation(database, self)?;
-        let writer_domain = admission.original_writer_domain_for_activation(database, self)?;
+        let (writer, writer_root, writer_domain) = if admission.has_protected_remote_open_window() {
+            admission.original_phase_owner_and_domain_for_activation(database, self)?
+        } else {
+            let (writer, writer_root) =
+                admission.original_phase_owner_for_activation(database, self)?;
+            let writer_domain = admission.original_writer_domain_for_activation(database, self)?;
+            (writer, writer_root, writer_domain)
+        };
 
         // Nonwaiting cross-service checks happen BEFORE this local journal.
         #[cfg(test)]
@@ -184,7 +236,7 @@ impl RangeWriteStore {
         gate.validate_quiescent_frozen(range, frozen)?;
         let controlled = gate.try_controlled_mutation(frozen)?;
         gate.validate(range, &RangeMutationAuthority::Controlled(&controlled))?;
-        writer_domain.require_current(database, self, data.activation_range())?;
+        writer_domain.require_current_in_open_scope(&scope, self, data.activation_range())?;
         admission
             .committed()
             .require_native_publication_metadata(database, self)?;
@@ -244,7 +296,13 @@ impl RangeWriteStore {
             writer_root,
             cancellation: admission.cancellation().clone(),
         };
-        receipt.require_current_with_scope(&scope, self)?;
+        // The journal and Store still bind the lineage used by the pre-write
+        // CLOSED check. Keep both writer checks around the durable fact.
+        receipt.require_current_with_scope(
+            &scope,
+            self,
+            admission.has_protected_remote_open_window(),
+        )?;
         admission.require_live()?;
         admission
             .committed()

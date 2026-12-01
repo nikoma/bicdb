@@ -297,6 +297,13 @@ impl NativeWriterHostState {
         database: &BicDb,
         range: &RangeDescriptor,
     ) -> Result<()> {
+        self.require_activation_hook_lifetime(database)?;
+        self.require_range(range)
+    }
+    pub(in crate::db::range_image_native) fn require_activation_hook_lifetime(
+        &self,
+        database: &BicDb,
+    ) -> Result<()> {
         let registration = self.require_lifetime()?;
         database.check_recovery_state()?;
         if database.incarnation_id() != self.record.database_incarnation
@@ -314,7 +321,7 @@ impl NativeWriterHostState {
                 "native writer policy is not the actual installed hook",
             ));
         }
-        self.require_range(range)
+        Ok(())
     }
     /// Necessary read boundary only: same existing original registration,
     /// DB/open, hook, schema/health and immutable DATA policy checks. This
@@ -329,6 +336,27 @@ impl NativeWriterHostState {
     pub(crate) fn require_database(&self, database: &BicDb, range: &RangeDescriptor) -> Result<()> {
         self.require_original_database(database, range)?;
         self.require_verified_registry_database(database)
+    }
+    pub(in crate::db::range_image_native) fn require_fenced_joint_recovery_database(
+        &self,
+        database: &BicDb,
+        binding: &crate::db::NativeCurrentJointBinding,
+        frozen: &crate::distribution_range_mutation::FrozenRangeMutationPermit,
+        historical: Option<&crate::db::NativeJointBridgeReadScope<'_>>,
+    ) -> Result<()> {
+        let range = &binding.range;
+        let gate = database.range_mutation_gate();
+        gate.validate_quiescent_frozen(range.id, frozen)?;
+        self.require_original_identity_database(database)?;
+        #[cfg(feature = "tls-replication")]
+        self.require_fenced_joint_recovery_policy(database, binding, historical)?;
+        #[cfg(not(feature = "tls-replication"))]
+        {
+            let _ = historical;
+            self.record.facts.require_range(range)?;
+        }
+        self.require_verified_registry_database(database)?;
+        gate.validate_quiescent_frozen(range.id, frozen)
     }
     /// Same proof from the commit callback that is completing `applying`,
     /// the only caller for which that exact pending command is expected.

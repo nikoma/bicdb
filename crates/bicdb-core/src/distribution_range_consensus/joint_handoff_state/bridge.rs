@@ -67,6 +67,52 @@ impl NativeJointBridgeCatalogue {
         frozen: &crate::distribution_range_mutation::FrozenRangeMutationPermit,
     ) -> Result<()> {
         store.require_native_joint_bridge_base(database, committed, image, frozen)?;
+        self.require_captured_log_and_identity(store, committed, image)
+    }
+
+    pub(crate) fn require_current_in_open_scope(
+        &self,
+        store: &RangeWriteStore,
+        scope: &crate::db::NativeJointBridgeReadScope<'_>,
+        committed: &CommittedNativeJointDecisionObservation,
+        image: Option<&dyn NativeJointImageMaterialization>,
+        frozen: &FrozenRangeMutationPermit,
+    ) -> Result<()> {
+        let closed_survivor = match committed.closed_writer_domain() {
+            #[cfg(feature = "tls-replication")]
+            Some(crate::db::NativeJointWriterDomain::Closed(_)) => image.is_none(),
+            _ => false,
+        };
+        if !closed_survivor {
+            return self.require_current(store, scope.database(), committed, image, frozen);
+        }
+        // The scope's actual bridge proof has already checked the exact
+        // durable DECISION. Only the fresh request and the local catalogue
+        // facts below can authorize this operation.
+        committed.require_current_with_native_read_scope(scope)?;
+        store.require_decided_joint_catalogue_facts(
+            scope.database(),
+            committed.native_receipt(),
+            image,
+            frozen,
+            || {
+                store.require_joint_historical_no_image(
+                    scope.database(),
+                    committed,
+                    frozen,
+                    Some(scope),
+                )
+            },
+        )?;
+        self.require_captured_log_and_identity(store, committed, image)
+    }
+
+    fn require_captured_log_and_identity(
+        &self,
+        store: &RangeWriteStore,
+        committed: &CommittedNativeJointDecisionObservation,
+        image: Option<&dyn NativeJointImageMaterialization>,
+    ) -> Result<()> {
         self.obligations.require_current(store)?;
         if self.store_open_id != store.open_id
             || self.decision_sha256 != committed.data().checksum_sha256()
@@ -175,12 +221,14 @@ impl RangeWriteStore {
         frozen: &FrozenRangeMutationPermit,
     ) -> Result<()> {
         committed.require_current(database)?;
-        self.require_decided_joint_catalogue_base_with_no_image(
+        // The check above already proved this exact receipt's current pointer
+        // and archive on the same database. Continue with the catalogue facts.
+        self.require_decided_joint_catalogue_facts(
             database,
             committed.native_receipt(),
             image,
             frozen,
-            || self.require_joint_historical_no_image(database, committed, frozen),
+            || self.require_joint_historical_no_image(database, committed, frozen, None),
         )
     }
     fn require_joint_historical_no_image(
@@ -188,18 +236,24 @@ impl RangeWriteStore {
         database: &crate::BicDb,
         committed: &CommittedNativeJointDecisionObservation,
         frozen: &FrozenRangeMutationPermit,
+        _scope: Option<&crate::db::NativeJointBridgeReadScope<'_>>,
     ) -> Result<()> {
         match committed.closed_writer_domain() {
             None => self.require_no_image_install(committed.data().old_range().id),
             #[cfg(feature = "tls-replication")]
             Some(crate::db::NativeJointWriterDomain::Closed(actual)) => {
-                committed.require_current(database)?;
+                if let Some(scope) = _scope {
+                    committed.require_current_with_native_read_scope(scope)?;
+                } else {
+                    committed.require_current(database)?;
+                }
                 committed.require_native_publication_metadata(database, self)?;
                 actual.require_joint_historical_catalogue_identity(
                     database,
                     self,
                     committed.data(),
                     frozen,
+                    _scope,
                 )?;
                 if self
                     .catalog
@@ -241,6 +295,17 @@ impl RangeWriteStore {
         no_image: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         native.require_current(database)?;
+        self.require_decided_joint_catalogue_facts(database, native, image, frozen, no_image)
+    }
+
+    fn require_decided_joint_catalogue_facts(
+        &self,
+        database: &crate::BicDb,
+        native: &crate::db::NativeJointDecisionReceipt,
+        image: Option<&dyn NativeJointImageMaterialization>,
+        frozen: &FrozenRangeMutationPermit,
+        no_image: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let data = native.data();
         let range = data.old_range().id;
         self.require_native_catalog_durability(database.data_path())?;

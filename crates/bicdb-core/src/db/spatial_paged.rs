@@ -1707,10 +1707,11 @@ impl BicDb {
         self.tx_log.flush_pending()?;
         if let Some(paged) = &self.paged_records {
             paged.checkpoint()?;
-            let log_path = self.tx_log_path();
-            let log_len = file_len(&log_path)?;
-            if log_len > 0 {
-                self.cut_transaction_log(log_len, self.commit_seq.load(AtomicOrdering::SeqCst))?;
+            if file_len(&self.tx_log_path())? > 0 {
+                // The cut's deferred materialization barrier may append
+                // WAL marks. Choose the full cut after that barrier instead
+                // of taking a byte offset while those marks can be written.
+                self.cut_transaction_log(u64::MAX, self.commit_seq.load(AtomicOrdering::SeqCst))?;
             }
         }
         self.flush()
@@ -2109,10 +2110,8 @@ impl BicDb {
         // log's contents are durably past needing before they are dropped.
         if let Some(paged) = &self.paged_records {
             paged.checkpoint()?;
-            let log_path = self.tx_log_path();
-            let log_len = file_len(&log_path)?;
-            if log_len > 0 {
-                self.cut_transaction_log(log_len, self.commit_seq.load(AtomicOrdering::SeqCst))?;
+            if file_len(&self.tx_log_path())? > 0 {
+                self.cut_transaction_log(u64::MAX, self.commit_seq.load(AtomicOrdering::SeqCst))?;
             }
         }
         self.flush()

@@ -8,12 +8,14 @@ use super::*;
 use crate::distribution_consensus::MetadataReadParticipant;
 use crate::distribution_data::NativeJointServingLease;
 use crate::distribution_metadata_read_provider::MetadataReadProvider;
+use crate::distribution_range_consensus::NativeJointCatalogueActivationFact;
 use crate::distribution_range_handoff::{
     NativeJointBridgePhaseKindV1, NativeJointHandoffRuntime, NativeJointHandoffStepOutcomeV1,
     NativeJointHandoffStepReplyV1, NativeJointHandoffStepRequestV1,
     NativeJointHandoffStepStageV1 as Stage, NativeJointMemberRelease,
     NativeJointMemberReleaseOwner, NativeJointPreparationCustody, NativeJointPreparationPhaseFacts,
     NativeJointPreparationRetainedFacts, NativeJointRemoteOldRetirementProof,
+    NativeRemoteBridgeReleased,
 };
 use std::time::Duration;
 
@@ -95,6 +97,9 @@ pub(super) struct NativeBridgeMemberStep {
     release_pending: bool,
     release_confirmed: bool,
     released_generation: Option<Uuid>,
+    /// Historical member identities from a completed local drop and arm.
+    /// A retry must freshly prove the actual released owner and other members.
+    release_first: Option<Arc<NativeRemoteBridgeReleased>>,
 }
 impl Drop for NativeBridgeMemberStep {
     fn drop(&mut self) {
@@ -189,6 +194,14 @@ struct NativeBridgeWriterPolicyState {
     /// second observation window confirmed it.
     pending: bool,
     confirmed: bool,
+    publication: Option<Arc<NativeBridgeWriterPolicyPublication>>,
+}
+
+/// Historical DATA from the same attempt that published this exact policy.
+/// It carries no live metadata evidence and never permits a native write.
+struct NativeBridgeWriterPolicyPublication {
+    first: Arc<NativeRemoteBridgeReleased>,
+    checksum_sha256: String,
 }
 #[derive(Default)]
 pub(super) struct NativeBridgeMemberSteps {
@@ -276,7 +289,8 @@ impl NativeBridgeMemberSteps {
     pub(super) fn test_writer_policy_evidence(&self, range: crate::RangeId) -> serde_json::Value {
         match self.writer_policies.lock().get(&range) {
             Some(state) => serde_json::json!({"decision_sha256":state.decision_sha256,
-                "policy_pending":state.pending,"policy_confirmed":state.confirmed}),
+                "policy_pending":state.pending,"policy_confirmed":state.confirmed,
+                "policy_publication_retained":state.publication.is_some()}),
             None => serde_json::Value::Null,
         }
     }
@@ -416,6 +430,7 @@ pub(super) fn retained_prepare_step<'a>(
                 release_pending: false,
                 release_confirmed: false,
                 released_generation: None,
+                release_first: None,
             },
         );
     }
@@ -631,6 +646,45 @@ pub(super) fn require_committed_bridge_decision<'a>(
     Ok(range)
 }
 
+/// Scheduling only. The observer must still prove a fresh release from the
+/// target's actual open generation after the existing APP has drained.
+fn may_take_release_observation_turn(
+    fresh: &BridgeStepOwn,
+    peer: &MetadataReadParticipant,
+    request: &NativeJointHandoffStepRequestV1,
+    release: &NativeJointMemberRelease,
+) -> Result<bool> {
+    use crate::distribution::NativeJointHandoffStageV1::AwaitingActivation;
+    use crate::distribution_native_read::canonical_range;
+
+    let data = release.data();
+    let target = release.local_node_id();
+    if !fresh.coordinator
+        || fresh.own.metadata_leader_id() != peer.node_id()
+        || data.new_members().contains_key(peer.node_id())
+        || !release.bridge().uses_protected_release_observation()
+        || target != &data.activation_range().leader
+        || data.old_members().contains_key(target)
+    {
+        return Ok(false);
+    }
+    let topology = fresh.own.committed_topology(fresh.business)?;
+    let awaiting = topology
+        .relocations
+        .get(&request.relocation_id)
+        .is_some_and(|relocation| {
+            &relocation.target == target
+                && relocation
+                    .native_joint_handoff_v1
+                    .as_ref()
+                    .is_some_and(|record| record.stage() == AwaitingActivation)
+        });
+    Ok(awaiting
+        && topology.range_by_id(request.range_id).is_some_and(|range| {
+            canonical_range(range) == canonical_range(data.activation_range())
+        }))
+}
+
 /// Read-only PREPARATION phase observation of this member's retained custody.
 /// A member that retained nothing has nothing to attest and refuses.
 pub(super) fn observe_bridge_phase(
@@ -705,6 +759,12 @@ pub(super) fn observe_bridge_phase(
             "joint bridge phase observer is outside the committed NEW member set",
         ));
     }
+    let needs_origin_turn = match &retained {
+        Retained::Release(release, true) if kind == NativeJointBridgePhaseKindV1::Release => {
+            may_take_release_observation_turn(&fresh, peer, request, release)?
+        }
+        _ => false,
+    };
     let BridgeStepOwn { own, business, .. } = fresh;
     // The reported window counts from `served_from`, the instant this
     // member began serving the request. The observer adds it to the instant
@@ -732,14 +792,17 @@ pub(super) fn observe_bridge_phase(
             // holds (bridge and activation) and reports itself NOT released,
             // with no writer audit: its freeze may already be dropped and
             // armed, but no window of its own confirmed that yet.
-            let mut facts =
-                if kind == NativeJointBridgePhaseKindV1::WriterAudit && release_confirmed {
-                    // This member's own audit of this very observation: DATA
-                    // the observing member validates completely, never trusts.
-                    release.observe_fresh_writer_audit_phase(own, business, token)?
-                } else {
-                    release.observe_fresh_release_phase(own, business, token)?
-                };
+            let mut facts = if kind == NativeJointBridgePhaseKindV1::WriterAudit
+                && release_confirmed
+            {
+                // This member's own audit is DATA that the observing member
+                // validates independently.
+                release.observe_fresh_writer_audit_phase(own, business, token)?
+            } else if needs_origin_turn {
+                release.observe_fresh_release_with_origin_handoff(own, business, token, false)?
+            } else {
+                release.observe_fresh_release_phase(own, business, token, true)?
+            };
             if !release_confirmed {
                 facts.released_generation = None;
                 facts.writer_audit = None;
@@ -1365,14 +1428,14 @@ pub(super) fn release_member_bridge(
         outcome.released_generation = Some(generation);
         outcome
     };
-    let (confirmed, claim) = {
+    let (confirmed, claim, first) = {
         let mut held = steps.hold()?;
         let step = held
             .get_mut(&request.range_id)
             .filter(|step| step.decision_sha256 == decision)
             .ok_or_else(|| invalid("joint bridge release member custody ended"))?;
         if step.release_confirmed && !step.release_pending {
-            (step.released_generation, None)
+            (step.released_generation, None, None)
         } else {
             // A precondition this member can check locally: its own OLD
             // custody must be retired before its freeze can be released.
@@ -1384,14 +1447,18 @@ pub(super) fn release_member_bridge(
             }
             // Uncertain from here until a second window confirms.
             step.release_pending = true;
-            (None, Some(PublishingClaim(step.publishing.clone())))
+            (
+                None,
+                Some(PublishingClaim(step.publishing.clone())),
+                step.release_first.take(),
+            )
         }
     };
     let BridgeStepOwn { own, business, .. } = fresh;
     if let Some(generation) = confirmed {
         // An identical retry: this member's actual armed generation, re-read
         // under its own lock by a fresh release observation.
-        let facts = release.observe_fresh_release_phase(own, business, token)?;
+        let facts = release.observe_fresh_release_phase(own, business, token, false)?;
         if facts.released_generation != Some(generation) {
             return Err(invalid(
                 "joint bridge release retained generation is absent or changed in the store",
@@ -1422,14 +1489,29 @@ pub(super) fn release_member_bridge(
         drop(ended);
         Ok(())
     };
-    let released = release.release_remote(
-        transport,
-        &leader,
-        &own,
-        business,
-        token,
-        &mut end_preparation,
-    )?;
+    let released = match first {
+        // Consume the suggested second-window retry once. If the fresh
+        // observations cannot confirm it, the next attempt re-establishes
+        // both windows through the same existing release continuation.
+        Some(first) => first,
+        None => {
+            let released = Arc::new(release.release_remote(
+                transport,
+                &leader,
+                &own,
+                business,
+                token,
+                &mut end_preparation,
+            )?);
+            let mut held = steps.hold_for_retention();
+            let step = held
+                .get_mut(&request.range_id)
+                .filter(|step| step.decision_sha256 == decision)
+                .ok_or_else(|| invalid("joint bridge release member custody ended"))?;
+            step.release_first = Some(released.clone());
+            released
+        }
+    };
     let incomplete = || {
         NativeJointHandoffStepOutcomeV1::bridge_progress(
             binding.clone(),
@@ -1473,6 +1555,7 @@ pub(super) fn release_member_bridge(
         step.released_generation = Some(generation);
         step.release_confirmed = true;
         step.release_pending = false;
+        step.release_first = None;
     }
     token.check()?;
     Ok((complete(generation), anchor))
@@ -1646,8 +1729,9 @@ pub(super) fn policy_outcome(
 /// unchanged local policy publication, which reconciles an existing exact
 /// record instead of rewriting it), and a second window that must report
 /// every other member unchanged and this member still released before the
-/// reply reports anything. `published` re-reads this member's own retained
-/// publication for an identical retry.
+/// reply reports anything. A retry after verified publication retains the
+/// exact first-window DATA while obtaining a fresh second window and checking
+/// the actual durable policy in that window.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn publish_member_writer_policy(
     steps: &NativeBridgeMemberSteps,
@@ -1657,15 +1741,22 @@ pub(super) fn publish_member_writer_policy(
     fresh: BridgeStepOwn,
     publish: &dyn Fn(
         &crate::distribution_range_handoff::NativeJointServingPolicyAdmission,
-    ) -> Result<()>,
-    published: &dyn Fn() -> Result<bool>,
+    ) -> Result<Option<String>>,
+    published: &dyn Fn(
+        Option<(
+            &str,
+            Uuid,
+            &NativeJointCatalogueActivationFact,
+            &CancellationToken,
+        )>,
+    ) -> Result<bool>,
     token: &CancellationToken,
 ) -> Result<(NativeJointHandoffStepOutcomeV1, (u64, u64, Uuid))> {
     let binding = request.binding()?;
     let anchor = fresh.anchor;
     let (release, generation) = released_member_of(steps, request)?;
     let decision = release.data().checksum_sha256().to_owned();
-    let (confirmed, claim) = {
+    let (confirmed, claim, retained) = {
         let held = steps.hold()?;
         let step = held
             .get(&request.range_id)
@@ -1680,14 +1771,15 @@ pub(super) fn publish_member_writer_policy(
                     relocation_id: request.relocation_id,
                     pending: false,
                     confirmed: false,
+                    publication: None,
                 });
-        if state.decision_sha256 != decision {
+        if state.decision_sha256 != decision || state.relocation_id != request.relocation_id {
             return Err(invalid(
                 "joint bridge writer policy retains another exact decision",
             ));
         }
         if state.confirmed && !state.pending {
-            (true, None)
+            (true, None, None)
         } else {
             if step.publishing.swap(true, Ordering::AcqRel) {
                 return Err(invalid(
@@ -1696,15 +1788,19 @@ pub(super) fn publish_member_writer_policy(
             }
             // Uncertain from here until a second window confirms.
             state.pending = true;
-            (false, Some(PublishingClaim(step.publishing.clone())))
+            (
+                false,
+                Some(PublishingClaim(step.publishing.clone())),
+                state.publication.clone(),
+            )
         }
     };
     let BridgeStepOwn { own, business, .. } = fresh;
     if confirmed {
         // An identical retry: this member's actual armed generation and its
         // retained verified publication, re-read under its own locks.
-        let facts = release.observe_fresh_release_phase(own, business, token)?;
-        if facts.released_generation != Some(generation) || !published()? {
+        let facts = release.observe_fresh_release_phase(own, business, token, false)?;
+        if facts.released_generation != Some(generation) || !published(None)? {
             return Err(invalid(
                 "joint bridge writer policy retained publication is absent or changed",
             ));
@@ -1716,10 +1812,38 @@ pub(super) fn publish_member_writer_policy(
     let leader = provider
         .current_metadata_leader_hint(token)?
         .ok_or_else(|| invalid("joint bridge step current metadata leader unavailable"))?;
-    let (admission, observed) =
-        release.acquire_remote_writer_policy(transport, &leader, &own, business, token)?;
-    publish(&admission)?;
-    drop(admission);
+    let observed = if let Some(retained) = &retained {
+        crate::distribution_native_host::range_move_trace(Instant::now(), || {
+            "member step WRITER_POLICY resuming retained publication confirmation".into()
+        });
+        retained.first.clone()
+    } else {
+        let (admission, observed) =
+            release.acquire_remote_writer_policy(transport, &leader, &own, business, token)?;
+        let publication = publish(&admission);
+        crate::distribution_native_host::range_move_trace(Instant::now(), || match &publication {
+            Ok(receipt) => format!(
+                "member step WRITER_POLICY publication verified before confirmation: retained={}",
+                receipt.is_some()
+            ),
+            Err(_) => "member step WRITER_POLICY publication did not verify".into(),
+        });
+        let checksum_sha256 = publication?;
+        drop(admission);
+        let first = Arc::new(observed);
+        if let Some(checksum_sha256) = checksum_sha256 {
+            let mut policies = steps.writer_policies.lock();
+            let state = policies
+                .get_mut(&request.range_id)
+                .filter(|state| state.decision_sha256 == decision)
+                .ok_or_else(|| invalid("joint bridge writer policy member custody ended"))?;
+            state.publication = Some(Arc::new(NativeBridgeWriterPolicyPublication {
+                first: first.clone(),
+                checksum_sha256,
+            }));
+        }
+        first
+    };
     let incomplete = || {
         NativeJointHandoffStepOutcomeV1::bridge_progress(
             binding.clone(),
@@ -1733,8 +1857,33 @@ pub(super) fn publish_member_writer_policy(
     // The second window compares every other member's identity, durable
     // activation and armed generation with the first window and re-observes
     // this member's own armed generation under its own lock.
-    match release.confirm_remote_release_second_window(&observed, transport, &leader, token) {
-        Ok(after) if after == generation && published()? => {}
+    let second_window = if let Some(retained) = &retained {
+        release.confirm_remote_release_second_window_with_local_check(
+            &observed,
+            transport,
+            &leader,
+            token,
+            Some(&|after, activation, phase| {
+                if after != generation
+                    || !published(Some((
+                        &retained.checksum_sha256,
+                        generation,
+                        activation,
+                        phase,
+                    )))?
+                {
+                    return Err(invalid(
+                        "joint bridge writer policy retained publication changed",
+                    ));
+                }
+                Ok(())
+            }),
+        )
+    } else {
+        release.confirm_remote_release_second_window(&observed, transport, &leader, token)
+    };
+    match second_window {
+        Ok(after) if after == generation && (retained.is_some() || published(None)?) => {}
         _result => {
             // Fail closed: the durable policy exists but is not reported.
             crate::distribution_native_host::range_move_trace(Instant::now(), || {
@@ -1760,6 +1909,7 @@ pub(super) fn publish_member_writer_policy(
             .ok_or_else(|| invalid("joint bridge writer policy member custody ended"))?;
         state.confirmed = true;
         state.pending = false;
+        state.publication = None;
     }
     token.check()?;
     Ok((policy_outcome(binding, &release, generation, None), anchor))
@@ -1928,6 +2078,7 @@ impl NativeBridgeHostCommands {
 pub(super) fn accept_member_host_command(
     steps: &NativeBridgeMemberSteps,
     commands: &NativeBridgeHostCommands,
+    peer: &MetadataReadParticipant,
     request: &NativeJointHandoffStepRequestV1,
     fresh: BridgeStepOwn,
     token: &CancellationToken,
@@ -1955,10 +2106,17 @@ pub(super) fn accept_member_host_command(
                     "joint bridge host command retained another operation's outcome",
                 ));
             }
-            // An identical retry: this member's actual armed generation,
-            // re-read under its own lock by a fresh release observation.
+            // DATA can accept APPs before the coordinator receives this
+            // retained result. Give the exact held release one turn after
+            // an already admitted APP, then perform the same fresh proof.
+            let needs_origin_turn = request.operation.target_serve()
+                && may_take_release_observation_turn(&fresh, peer, request, &release)?;
             let BridgeStepOwn { own, business, .. } = fresh;
-            let facts = release.observe_fresh_release_phase(own, business, token)?;
+            let facts = if needs_origin_turn {
+                release.observe_fresh_release_with_origin_handoff(own, business, token, true)?
+            } else {
+                release.observe_fresh_release_phase(own, business, token, false)?
+            };
             if facts.released_generation != Some(generation) {
                 return Err(invalid(
                     "joint bridge host command retained generation is absent or changed",
@@ -2078,6 +2236,7 @@ mod step_table_tests {
                 relocation_id: RelocationId::new(2).unwrap(),
                 pending: false,
                 confirmed: true,
+                publication: None,
             },
         );
         // Nothing is finished in own metadata: nothing is released.

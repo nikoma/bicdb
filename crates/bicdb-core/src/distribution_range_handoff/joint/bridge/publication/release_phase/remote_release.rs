@@ -15,6 +15,7 @@ use super::super::super::remote_publication::{
     REMOTE_PHASE_BUDGET,
 };
 use super::*;
+use crate::distribution_range_consensus::NativeJointCatalogueActivationFact;
 use crate::distribution_range_handoff::NativeJointBridgePhaseKindV1;
 use crate::distribution_transport::TcpClusterRelocationTransport;
 mod remote_policy;
@@ -400,6 +401,8 @@ impl NativeJointMemberRelease {
         host: crate::distribution_consensus::HostMetadataReadObservation,
         business: Uuid,
         token: &crate::CancellationToken,
+        require_strict_release_point: bool,
+        wait_for_service_identity: bool,
     ) -> Result<ActualServiceNativeJointReleaseEvidence> {
         self.continuation.require_original()?;
         let member = self.member();
@@ -414,13 +417,31 @@ impl NativeJointMemberRelease {
                 "fresh release phase changed actual recipient/incarnation",
             ));
         }
-        // No owner/service/database/journal lock is held during MStore I/O.
-        let metadata_point = ClusterDataNodeService::capture_actual_joint_metadata_point(
-            &member.service,
-            &host,
-            business,
-            token,
-        )?;
+        // Retry the momentary service identity acquisition under the
+        // original authenticated metadata observation. No owner, service,
+        // database or journal guard is held while waiting.
+        let identity_until = Instant::now() + RELEASE_FACT_SERVICE_WAIT;
+        let metadata_point = loop {
+            match ClusterDataNodeService::capture_actual_joint_metadata_point(
+                &member.service,
+                &host,
+                business,
+                token,
+            ) {
+                Err(error)
+                    if wait_for_service_identity
+                        && Instant::now() < identity_until
+                        && error
+                            .to_string()
+                            .ends_with("joint metadata service identity busy") =>
+                {
+                    token.check()?;
+                    host.require_live_request(business)?;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                result => break result?,
+            }
+        };
         self.continuation.with_owner(&self.local, |service, owner| {
             let actual = service
                 .try_lock()
@@ -432,8 +453,13 @@ impl NativeJointMemberRelease {
                 member.native.clone(),
                 owner,
                 metadata_point,
+                require_strict_release_point,
             )?;
             evidence.require_original_writer_identity(&member.writer)?;
+            // The service just checked the durable activation under its
+            // actual historical cut. Compare it to the retained exact
+            // member/decision before releasing this service guard.
+            self.require_retained_release_binding(&evidence)?;
             Ok(evidence)
         })
     }
@@ -442,7 +468,9 @@ impl NativeJointMemberRelease {
         client: &TcpClusterRelocationTransport,
         metadata_leader: &ClusterNodeId,
         token: &crate::CancellationToken,
+        require_strict_release_point: bool,
     ) -> Result<ActualServiceNativeJointReleaseEvidence> {
+        let started = Instant::now();
         let business = Uuid::now_v7();
         let host = client.acquire_host_metadata_observation(
             metadata_leader,
@@ -450,42 +478,53 @@ impl NativeJointMemberRelease {
             observation_budget(token)?,
             token,
         )?;
-        self.observe(host, business, token)
+        crate::distribution_native_host::range_move_trace(started, || {
+            "release phase distinct local metadata observation".to_string()
+        });
+        let held = Instant::now();
+        let result = self.observe(host, business, token, require_strict_release_point, false);
+        crate::distribution_native_host::range_move_trace(held, || {
+            "release phase distinct local durable observation".to_string()
+        });
+        result
     }
-    fn facts_of(
+    fn require_retained_release_binding(
         &self,
         evidence: &ActualServiceNativeJointReleaseEvidence,
-    ) -> Result<NativeJointReleasePhaseFacts> {
+    ) -> Result<String> {
         evidence.require_live()?;
         evidence.committed().require_current_metadata_only()?;
         let member = self.member();
         let activation_sha256 = evidence.activation().activation_sha256()?;
-        // The durable catalogue fact, re-read from this member's own store.
-        // Once the range serves again, ordinary client requests hold this
-        // member's data service for the time of one apply. This read was
-        // the most frequent "busy" refusal of a release observation under
-        // client traffic, and a refused observation fails the whole window
-        // of whoever observes. It therefore waits, bounded, instead of
-        // refusing at once. This member's data service is not held here
-        // (the lock is not reentrant and is taken on the next line), no
-        // network request is made while waiting, and the wait is bounded,
-        // so a holder that in turn needed something of this caller would
-        // delay it by the bound and never block it.
-        let durable = {
-            let service = member
-                .service
-                .try_lock_for(RELEASE_FACT_SERVICE_WAIT)
-                .ok_or_else(|| invalid("release phase durable activation service busy"))?;
-            service.durable_native_joint_activation_sha256(member.native.clone())?
-        };
         if activation_sha256 != self.activation_sha256
-            || durable.as_deref() != Some(activation_sha256.as_str())
             || evidence.native().checksum_sha256() != member.native.checksum_sha256()
             || evidence.committed().data() != self.data()
         {
             return Err(invalid(
                 "fresh release phase changed this member's durable activation/bridge/decision",
             ));
+        }
+        Ok(activation_sha256)
+    }
+    fn facts_of(
+        &self,
+        evidence: &ActualServiceNativeJointReleaseEvidence,
+    ) -> Result<NativeJointReleasePhaseFacts> {
+        let activation_sha256 = self.require_retained_release_binding(evidence)?;
+        let member = self.member();
+        // Protected observations that needed the strict point checked it
+        // under the same journal as the actual activation read.
+        if !evidence.strict_release_point_verified() {
+            let service = member
+                .service
+                .try_lock_for(RELEASE_FACT_SERVICE_WAIT)
+                .ok_or_else(|| invalid("release phase durable activation service busy"))?;
+            let durable = service.durable_native_joint_activation_sha256(member.native.clone())?;
+            if durable.as_deref() != Some(activation_sha256.as_str()) {
+                return Err(invalid(
+                    "fresh release phase changed this member's durable activation/bridge/decision",
+                ));
+            }
         }
         let mut retained = self.facts.clone();
         // The registration this observation itself just proved current.
@@ -511,14 +550,61 @@ impl NativeJointMemberRelease {
         metadata: crate::distribution_consensus::HostMetadataReadObservation,
         business: Uuid,
         parent: &crate::CancellationToken,
+        wait_for_service_identity: bool,
     ) -> Result<NativeJointReleasePhaseFacts> {
         let request = self.bound(parent);
         request.check()?;
-        let evidence = self.observe(metadata, business, &request)?;
+        let evidence = self.observe(
+            metadata,
+            business,
+            &request,
+            true,
+            wait_for_service_identity,
+        )?;
         let facts = self.facts_of(&evidence)?;
         request.check()?;
         Ok(facts)
     }
+    /// Give an already authenticated outside-coordinator observation one
+    /// local turn against new origin admissions on the actual released leader.
+    pub(crate) fn observe_fresh_release_with_origin_handoff(
+        &self,
+        metadata: crate::distribution_consensus::HostMetadataReadObservation,
+        business: Uuid,
+        parent: &crate::CancellationToken,
+        retained_target_serve: bool,
+    ) -> Result<NativeJointReleasePhaseFacts> {
+        let request = self.bound(parent).child_with_deadline(metadata.deadline());
+        request.check()?;
+        metadata.require_live_request(business)?;
+        let turn = self
+            .continuation
+            .with_owner(&self.local, |service, owner| {
+                let NativeJointReleaseOwnerView::Dropped(original) = owner else {
+                    return Ok(None);
+                };
+                let Some(actual) = service.try_lock() else {
+                    return Ok(None);
+                };
+                if original.activation_sha256()? != self.activation_sha256 {
+                    return Err(invalid("release observation changed retained activation"));
+                }
+                actual.reserve_released_joint_observation(original, &request)
+            })?;
+        // The wait carries no owner, service, DB or journal latch. A status
+        // replay can use the remainder of its original request/metadata
+        // budget to drain an APP; ordinary phase observations retain their
+        // shorter bound and may still need to fit a remote all-member window.
+        let wait = if retained_target_serve {
+            request.clone()
+        } else {
+            request.child_with_deadline(Instant::now() + RELEASE_FACT_SERVICE_WAIT)
+        };
+        let _turn = turn.filter(|turn| turn.wait_quiescent(&wait).is_ok());
+        request.check()?;
+        self.observe_fresh_release_phase(metadata, business, &request, !retained_target_serve)
+    }
+
     /// The same read-only RELEASE observation, additionally carrying this
     /// member's own metadata read audit of that very observation when the
     /// member is released and armed: exactly the value the in-process writer
@@ -531,7 +617,7 @@ impl NativeJointMemberRelease {
     ) -> Result<NativeJointReleasePhaseFacts> {
         let request = self.bound(parent);
         request.check()?;
-        let evidence = self.observe(metadata, business, &request)?;
+        let evidence = self.observe(metadata, business, &request, true, false)?;
         let mut facts = self.facts_of(&evidence)?;
         if facts.released_generation.is_some() {
             facts.writer_audit = Some(evidence.committed().writer_domain_metadata_audit()?);
@@ -539,6 +625,76 @@ impl NativeJointMemberRelease {
         request.check()?;
         Ok(facts)
     }
+    fn observe_release_window(
+        &self,
+        client: &TcpClusterRelocationTransport,
+        metadata_leader: &ClusterNodeId,
+        collector: &crate::distribution_consensus::HostMetadataReadObservation,
+        collector_business: Uuid,
+        phase: &crate::CancellationToken,
+    ) -> Result<(
+        ActualServiceNativeJointReleaseEvidence,
+        RemotePreparationWindow,
+        crate::CancellationToken,
+    )> {
+        let business = Uuid::now_v7();
+        let host = client.acquire_host_metadata_observation(
+            metadata_leader,
+            business,
+            observation_budget(phase)?,
+            phase,
+        )?;
+        // The local evidence retains the same metadata deadline as `host`.
+        // Collect the other members while this member validates its own
+        // durable activation. All observations must remain live before any
+        // custody ends or the post-all-member observation starts.
+        let window_phase = phase.child_with_deadline(host.deadline());
+        window_phase.check()?;
+        let collect = || {
+            RemotePreparationWindow::collect(
+                NativeJointBridgePhaseKindV1::Release,
+                self.data(),
+                client,
+                collector,
+                collector_business,
+                &window_phase,
+            )
+        };
+        let (local, window) = std::thread::scope(|scope| -> Result<_> {
+            let worker = std::thread::Builder::new()
+                .name("joint-release-remote-phase".into())
+                .spawn_scoped(scope, collect);
+            // This admission keeps the actual observation, not emitted
+            // phase facts. Its durable binding was checked under the service
+            // guard, and the later guarded release checks it again.
+            let local = self
+                .observe(host, business, phase, false, false)
+                .and_then(|evidence| {
+                    // Legacy receipts still require the strict current-scope read.
+                    if evidence
+                        .committed()
+                        .native_receipt()
+                        .native_metadata_initialization_version()
+                        == 0
+                    {
+                        self.facts_of(&evidence)?;
+                    }
+                    Ok(evidence)
+                });
+            let window = match worker {
+                Ok(worker) => worker
+                    .join()
+                    .unwrap_or_else(|_| Err(invalid("the release remote phase worker panicked"))),
+                Err(_) => return Ok((local?, collect()?)),
+            };
+            Ok((local?, window?))
+        })?;
+        window_phase.check()?;
+        local.require_live()?;
+        window.require_live()?;
+        Ok((local, window, window_phase))
+    }
+
     /// This member's own proof that EVERY NEW member is durably open, for
     /// retiring its own obsolete OLD custody: own fresh release observation
     /// plus one authenticated RELEASE frame from every other NEW member.
@@ -554,14 +710,9 @@ impl NativeJointMemberRelease {
         request.check()?;
         self.require_actor(client)?;
         let phase = request.child_with_deadline(Instant::now() + REMOTE_PHASE_BUDGET);
-        let local_phase = self.acquire_and_observe(client, metadata_leader, &phase)?;
-        self.facts_of(&local_phase)?;
-        let phase = phase.child_with_deadline(local_phase.committed().deadline());
-        phase.check()?;
-        let window = RemotePreparationWindow::collect(
-            NativeJointBridgePhaseKindV1::Release,
-            self.data(),
+        let (local_phase, window, phase) = self.observe_release_window(
             client,
+            metadata_leader,
             collector,
             collector_business,
             &phase,
@@ -597,18 +748,11 @@ impl NativeJointMemberRelease {
         let request = self.bound(parent);
         request.check()?;
         self.require_actor(client)?;
-        let data = self.data();
         let phase = request.child_with_deadline(Instant::now() + REMOTE_PHASE_BUDGET);
-        // (1) Own pre-quorum RELEASE observation.
-        let local_phase = self.acquire_and_observe(client, metadata_leader, &phase)?;
-        self.facts_of(&local_phase)?;
-        let phase = phase.child_with_deadline(local_phase.committed().deadline());
-        phase.check()?;
-        // (2) Every other NEW member's own durable activation, under its lock.
-        let window = RemotePreparationWindow::collect(
-            NativeJointBridgePhaseKindV1::Release,
-            data,
+        // (1–2) Own observation and every other NEW member's durable activation.
+        let (local_phase, window, phase) = self.observe_release_window(
             client,
+            metadata_leader,
             collector,
             collector_business,
             &phase,
@@ -617,7 +761,7 @@ impl NativeJointMemberRelease {
         after_first_window()?;
         window.require_live()?;
         // (3) Distinct post-quorum observation, no guard across the I/O.
-        let post = self.acquire_and_observe(client, metadata_leader, &phase)?;
+        let post = self.acquire_and_observe(client, metadata_leader, &phase, false)?;
         let post_quorum = post.committed().metadata_anchor();
         require_post_all(
             post_quorum,
@@ -659,6 +803,29 @@ impl NativeJointMemberRelease {
         metadata_leader: &ClusterNodeId,
         parent: &crate::CancellationToken,
     ) -> Result<Uuid> {
+        self.confirm_remote_release_second_window_with_local_check(
+            released,
+            client,
+            metadata_leader,
+            parent,
+            None,
+        )
+    }
+
+    pub(crate) fn confirm_remote_release_second_window_with_local_check(
+        self: &Arc<Self>,
+        released: &NativeRemoteBridgeReleased,
+        client: &TcpClusterRelocationTransport,
+        metadata_leader: &ClusterNodeId,
+        parent: &crate::CancellationToken,
+        local_check: Option<
+            &dyn Fn(
+                Uuid,
+                &NativeJointCatalogueActivationFact,
+                &crate::CancellationToken,
+            ) -> Result<()>,
+        >,
+    ) -> Result<Uuid> {
         let request = self.bound(parent);
         request.check()?;
         self.require_actor(client)?;
@@ -690,14 +857,31 @@ impl NativeJointMemberRelease {
                 "remote release second window is not after the post-quorum observation",
             ));
         }
-        let window = RemotePreparationWindow::collect(
-            NativeJointBridgePhaseKindV1::Release,
-            data,
-            client,
-            &own,
-            business,
-            &phase,
-        )?;
+        // The local and foreign proofs are independent, but both must be
+        // fresh after the release and still live when we compare them.
+        let collect = || {
+            RemotePreparationWindow::collect(
+                NativeJointBridgePhaseKindV1::Release,
+                data,
+                client,
+                &own,
+                business,
+                &phase,
+            )
+        };
+        let (window, after) = std::thread::scope(|scope| -> Result<_> {
+            let worker = std::thread::Builder::new()
+                .name("joint-release-remote-confirmation".into())
+                .spawn_scoped(scope, collect);
+            let after = self.acquire_and_observe(client, metadata_leader, &phase, false);
+            let window = match worker {
+                Ok(worker) => worker.join().unwrap_or_else(|_| {
+                    Err(invalid("the release remote confirmation worker panicked"))
+                }),
+                Err(_) => collect(),
+            }?;
+            Ok((window, after?))
+        })?;
         #[allow(unused_mut)]
         let mut identities = window.identities.clone();
         #[cfg(test)]
@@ -714,8 +898,12 @@ impl NativeJointMemberRelease {
                 "remote release second window: a NEW member's identity/activation/release changed across the release",
             ));
         }
-        for frame in window.frames.values() {
-            let (term, index, context) = frame.metadata_anchor();
+        for (term, index, context) in window
+            .frames
+            .values()
+            .map(|frame| frame.metadata_anchor())
+            .chain(std::iter::once(after.committed().metadata_anchor()))
+        {
             if term < released.post_quorum.0
                 || index < released.post_quorum.1
                 || context == released.post_quorum.2
@@ -726,13 +914,18 @@ impl NativeJointMemberRelease {
                 ));
             }
         }
-        // This member's own state, re-observed under its own lock.
-        let after = self.acquire_and_observe(client, metadata_leader, &phase)?;
         let generation = self
             .facts_of(&after)?
             .released_generation
             .ok_or_else(|| invalid("remote release second window: own owner is not released"))?;
+        if let Some(local_check) = local_check {
+            // A resumed writer policy must prove its durable local record
+            // while these fresh observations are still live.
+            local_check(generation, after.activation(), &phase)?;
+            after.require_live()?;
+        }
         window.require_live()?;
+        after.require_live()?;
         own.require_live_request(business)?;
         phase.check()?;
         Ok(generation)
@@ -825,7 +1018,7 @@ impl NativeJointMemberRelease {
         self.require_actor(client)?;
         let data = self.data();
         let phase = request.child_with_deadline(Instant::now() + REMOTE_PHASE_BUDGET);
-        let local_phase = self.acquire_and_observe(client, metadata_leader, &phase)?;
+        let local_phase = self.acquire_and_observe(client, metadata_leader, &phase, false)?;
         let facts = self.facts_of(&local_phase)?;
         local_phase.require_released_open()?;
         let phase = phase.child_with_deadline(local_phase.committed().deadline());

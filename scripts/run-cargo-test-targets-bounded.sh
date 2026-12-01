@@ -8,12 +8,19 @@ for required in cargo rg sort; do
   }
 done
 
-if [[ $# -ne 1 ]]; then
-  echo "usage: $0 <workspace-package>" >&2
+if [[ $# -ne 1 && $# -ne 3 ]]; then
+  echo "usage: $0 <workspace-package> [<zero-based-shard-index> <shard-count>]" >&2
   exit 2
 fi
 
 package=$1
+shard_index=${2:-0}
+shard_count=${3:-1}
+if [[ ! $shard_index =~ ^(0|[1-9][0-9]{0,2})$ || ! $shard_count =~ ^[1-9][0-9]{0,2}$ ]] ||
+   (( shard_index >= shard_count )); then
+  echo "invalid test shard index or count" >&2
+  exit 2
+fi
 test_dir="crates/${package}/tests"
 target_root=${CARGO_TARGET_DIR:-target}
 deps_dir="${target_root}/debug/deps"
@@ -45,18 +52,22 @@ prune_test_executable() {
   done
 }
 
-unit_target=${package//-/_}
-cargo test -p "${package}" --lib --locked -- --test-threads="${test_threads}"
-prune_test_executable "${unit_target}"
+if (( shard_index == 0 )); then
+  unit_target=${package//-/_}
+  cargo test -p "${package}" --lib --locked -- --test-threads="${test_threads}"
+  prune_test_executable "${unit_target}"
 
-# `cargo test -p` also runs doctests. Keep that coverage explicit while avoiding
-# the all-integration-target link fan-out that exhausts hosted-runner storage.
-cargo test -p "${package}" --doc --locked -- --test-threads="${test_threads}"
+  # `cargo test -p` also runs doctests. Keep that coverage explicit while avoiding
+  # the all-integration-target link fan-out that exhausts hosted-runner storage.
+  cargo test -p "${package}" --doc --locked -- --test-threads="${test_threads}"
+fi
 
 # Capture discovery in the main shell: process substitution would hide a
 # failed/missing scanner and report success after silently skipping all tests.
 test_paths=$(rg --files "${test_dir}" -g '*.rs' | LC_ALL=C sort)
 [[ -n $test_paths ]] || { echo "no integration tests discovered" >&2; exit 2; }
+target_index=0
+executed_targets=0
 while IFS= read -r test_path; do
   relative=${test_path#"${test_dir}/"}
   if [[ ${relative} == */main.rs ]]; then
@@ -69,7 +80,17 @@ while IFS= read -r test_path; do
   else
     test_target=${relative%.rs}
   fi
-  cargo test -p "${package}" --test "${test_target}" --locked -- \
-    --test-threads="${test_threads}"
-  prune_test_executable "${test_target}"
+  if (( target_index % shard_count == shard_index )); then
+    cargo test -p "${package}" --test "${test_target}" --locked -- \
+      --test-threads="${test_threads}"
+    prune_test_executable "${test_target}"
+    executed_targets=$((executed_targets + 1))
+  fi
+  target_index=$((target_index + 1))
 done <<< "$test_paths"
+if (( executed_targets == 0 )); then
+  echo "no integration tests selected for shard ${shard_index}/${shard_count}" >&2
+  exit 2
+fi
+printf 'Shard %s/%s ran %s of %s integration targets\n' \
+  "$shard_index" "$shard_count" "$executed_targets" "$target_index"

@@ -250,3 +250,35 @@ impl std::fmt::Debug for DeferredMaterializerHandle {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{BicDb, DbConfig, Record, StorageMode};
+
+    #[test]
+    fn checkpoint_resume_cuts_markers_written_by_its_materialization_barrier() {
+        let root = tempfile::tempdir().unwrap();
+        let config = DbConfig::default()
+            .with_storage_mode(StorageMode::ServerPaged)
+            .with_transaction_log_commit_durability(true);
+        let mut db = BicDb::open_with_config(root.path(), config).unwrap();
+        db.create_collection("items").unwrap();
+
+        // Leave the marker queued until the checkpoint's own barrier runs.
+        let handle = db.deferred_materializer.as_mut().unwrap();
+        *handle.materializer.stop.lock() = true;
+        handle.materializer.wake.notify_all();
+        if let Some(worker) = handle.thread.take() {
+            worker.join().unwrap();
+        }
+        handle.materializer.barrier().unwrap();
+        let mut tx = db.begin_transaction().unwrap();
+        tx.insert("items", Record::new("row")).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(db.deferred_materialize_stats().unwrap().queued, 1);
+
+        db.checkpoint_for_resume().unwrap();
+        assert_eq!(db.deferred_materialize_stats().unwrap().queued, 0);
+        assert_eq!(db.wal_bytes(), 0);
+    }
+}

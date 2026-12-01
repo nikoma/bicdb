@@ -72,6 +72,7 @@ struct Driver {
     config: NativeMetadataSupervisorConfig,
     contact: u64,
     observed_term: u64,
+    observed_role: MetadataConsensusRole,
     election_at: Instant,
     peer_cursor: usize,
 }
@@ -140,6 +141,7 @@ impl NativeMetadataSupervisor {
             config,
             contact: snapshot.contact,
             observed_term: snapshot.status.current_term,
+            observed_role: snapshot.status.role,
             election_at: Instant::now() + election_delay(&snapshot, config),
             peer_cursor: 0,
         };
@@ -221,17 +223,22 @@ fn election_delay(
     config.election + Duration::from_millis(hash % (config.election.as_millis() as u64 / 2).max(1))
 }
 impl Driver {
-    fn snapshot(&self) -> Result<NativeMetadataSupervisorSnapshot> {
+    fn snapshot(&self, round: &CancellationToken) -> Result<NativeMetadataSupervisorSnapshot> {
         Ok(self
-            .metadata
-            .try_lock()
-            .ok_or_else(|| invalid("native metadata tick store busy"))?
+            .lock_for_round(round, "native metadata tick store busy")?
             .native_supervisor_snapshot(&self.actual, Some(self.store_id))?
             .1)
     }
+    fn lock_for_round(
+        &self,
+        round: &CancellationToken,
+        busy: &'static str,
+    ) -> Result<parking_lot::MutexGuard<'_, MetadataConsensusStore>> {
+        lock_metadata_for_round(&self.metadata, round, busy)
+    }
     fn tick(&mut self, parent: &CancellationToken) -> Result<()> {
         parent.check()?;
-        let snapshot = self.snapshot()?;
+        let snapshot = self.snapshot(parent)?;
         // Republish a successfully durable backend C even after restart or a
         // previous cache-publication failure. This is configuration DATA only.
         self.transport.install_topology(snapshot.topology.clone())?;
@@ -250,6 +257,22 @@ impl Driver {
             return Err(invalid(
                 "native metadata scheduler paused: actual owned ingress unavailable",
             ));
+        }
+        if snapshot.status.current_term != self.observed_term
+            || snapshot.status.role != self.observed_role
+        {
+            super::range_move_trace(Instant::now(), || {
+                format!(
+                    "metadata supervisor node={} term={} role={:?} leader={:?} commit={} anchored={}",
+                    snapshot.status.node_id,
+                    snapshot.status.current_term,
+                    snapshot.status.role,
+                    snapshot.status.leader_id,
+                    snapshot.status.commit_index,
+                    snapshot.anchored,
+                )
+            });
+            self.observed_role = snapshot.status.role;
         }
         if snapshot.contact != self.contact || snapshot.status.current_term != self.observed_term {
             self.contact = snapshot.contact;
@@ -340,7 +363,7 @@ impl Driver {
                 &votes,
             )?;
         }
-        let elected = self.snapshot()?;
+        let elected = self.snapshot(parent)?;
         self.replicate(&elected, parent)
     }
     fn replicate(
@@ -367,10 +390,7 @@ impl Driver {
         for (position, peer) in peers.iter().enumerate() {
             parent.check()?;
             let request = {
-                let store = self
-                    .metadata
-                    .try_lock()
-                    .ok_or_else(|| invalid("native heartbeat builder busy"))?;
+                let store = self.lock_for_round(parent, "native heartbeat builder busy")?;
                 let (_, current) =
                     store.native_supervisor_snapshot(&self.actual, Some(self.store_id))?;
                 if current.status.role != MetadataConsensusRole::Leader
@@ -399,23 +419,62 @@ impl Driver {
             };
             parent.check()?;
             {
-                let mut store = self
-                    .metadata
-                    .try_lock()
-                    .ok_or_else(|| invalid("native heartbeat response store busy"))?;
+                let mut store =
+                    self.lock_for_round(parent, "native heartbeat response store busy")?;
                 store.native_supervisor_snapshot(&self.actual, Some(self.store_id))?;
                 store.record_append_response(peer, &reply)?;
             }
-            let current = self.snapshot()?;
+            let current = self.snapshot(parent)?;
             self.transport.install_topology(current.topology)?;
         }
         Ok(())
     }
 }
+/// Briefly queue behind ordinary metadata readers within the original round.
+/// Callers acquire one store guard at a time and release it before network I/O.
+fn lock_metadata_for_round<'a, T>(
+    metadata: &'a Mutex<T>,
+    round: &CancellationToken,
+    busy: &'static str,
+) -> Result<parking_lot::MutexGuard<'a, T>> {
+    round.check()?;
+    let end = Instant::now() + Duration::from_millis(10);
+    let deadline = round.deadline().map_or(end, |deadline| end.min(deadline));
+    let guard = metadata.try_lock_until(deadline);
+    round.check()?;
+    guard.ok_or_else(|| invalid(busy))
+}
+
 fn rpc_budget(parent: &CancellationToken, remaining: usize) -> CancellationToken {
     let now = Instant::now();
     let left = parent.deadline().map_or(Duration::from_millis(200), |end| {
         end.saturating_duration_since(now)
     });
     parent.child_with_deadline(now + left / remaining.max(1).min(u32::MAX as usize) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_lock_respects_round_deadline_and_cancellation() {
+        let metadata = Mutex::new(());
+        let parent = CancellationToken::uncancelable();
+        let held = metadata.lock();
+        let round = parent.child_with_deadline(Instant::now() + Duration::from_millis(1));
+        assert!(matches!(
+            lock_metadata_for_round(&metadata, &round, "store busy"),
+            Err(crate::BicDbError::QueryTimedOut)
+        ));
+        drop(held);
+        assert!(lock_metadata_for_round(&metadata, &parent, "store busy").is_ok());
+
+        let round = parent.child();
+        parent.cancel();
+        assert!(matches!(
+            lock_metadata_for_round(&metadata, &round, "store busy"),
+            Err(crate::BicDbError::QueryCanceled)
+        ));
+    }
 }

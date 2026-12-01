@@ -543,6 +543,17 @@ pub(super) fn exercise_actual_new_domain_prepare_only_recovery(
         .expect("actual new leader RawPrepare3");
     assert_eq!(command.range_epoch, range.epoch);
     assert_eq!(command.leader_node_id, range.leader);
+    let origin_no_effect = {
+        let service = fixture.native.services[&range.leader].lock();
+        let db = fixture.native.databases[&range.leader].read();
+        service
+            .observe_native_abort_no_effect(&db, range, &command)
+            .unwrap()
+    };
+    assert!(
+        origin_no_effect.is_some(),
+        "the live scheduler can observe actual Core cleanup without another write"
+    );
     for id in &new_members {
         let actual = snapshot(fixture, range, id);
         assert_eq!(actual["r"], before[id]["r"]);

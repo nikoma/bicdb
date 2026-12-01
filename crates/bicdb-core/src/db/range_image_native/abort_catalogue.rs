@@ -190,6 +190,16 @@ impl BicDb {
         Ok(())
     }
     pub(crate) fn native_abort_catalogue_store_id(&self) -> Result<Option<Uuid>> {
+        Ok(self
+            .observe_native_abort_catalogue_identity()?
+            .map(|(_, store_id)| store_id))
+    }
+
+    /// The actual birth and StoreID validated together against the protected
+    /// registration and full on-disk catalogue during this call.
+    pub(super) fn observe_native_abort_catalogue_identity(
+        &self,
+    ) -> Result<Option<(NativeDatabaseBirth, Uuid)>> {
         self.check_recovery_state()?;
         let Some(birth) = self.read_native_birth()? else {
             return Ok(None);
@@ -214,6 +224,6 @@ impl BicDb {
             &birth.spec.node_id,
             record.store_id,
         )?;
-        Ok(Some(record.store_id))
+        Ok(Some((birth, record.store_id)))
     }
 }

@@ -360,7 +360,7 @@ mod tests {
             .observe_recovery_resolved_prefix(&role, &native, &scope)
             .is_err());
         let observed = store
-            .observe_native_ready_resolved_prefix(&role, &native, &scope)
+            .observe_native_ready_resolved_prefix(&role, &native, &scope, None)
             .unwrap();
         let local = fixture
             .db
@@ -457,7 +457,7 @@ mod tests {
             let scope = RecoveryFenceScope::from_role(&fresh).unwrap();
             let native = fixture.native();
             assert!(store
-                .observe_native_ready_resolved_prefix(&fresh, &native, &scope)
+                .observe_native_ready_resolved_prefix(&fresh, &native, &scope, None)
                 .is_err());
             let wrong = fixture.role(Uuid::now_v7());
             assert!(store
@@ -486,7 +486,7 @@ mod tests {
                 .require_recovery_scope(&fresh, &native, &scope)
                 .is_err());
             let observed = store
-                .observe_native_ready_resolved_prefix(&fresh, &native, &scope)
+                .observe_native_ready_resolved_prefix(&fresh, &native, &scope, None)
                 .unwrap();
             let local = fixture
                 .db
@@ -1849,13 +1849,16 @@ impl LocalNativeRecoveryReady {
             .validate_source_capture_read_pin(range_id, &self.pin)?;
         Ok(())
     }
+    pub(crate) fn actual_frozen(&self) -> &FrozenRangeMutationPermit {
+        &self.frozen
+    }
     pub(crate) fn require_current(&self, db: &BicDb, store: &RangeWriteStore) -> Result<()> {
         self.require_physical_current(db)?;
         if matches!(
             self.role.purpose(),
             MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
         ) {
-            store.require_current_joint_recovery_domain(db, &self.role)?;
+            store.require_fenced_current_joint_recovery_domain(db, &self.role, &self.frozen)?;
         }
         store.require_actual_abort_controls_covered(
             db,
@@ -1868,6 +1871,7 @@ impl LocalNativeRecoveryReady {
                     observed,
                     &self.role,
                     &self.native,
+                    Some((db, self.actual_frozen())),
                 )?;
             }
             LocalNativeRecoveryCatalogue::FinalizedImage(image) => {
@@ -1969,7 +1973,7 @@ impl BicDb {
             role.purpose(),
             MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
         ) {
-            Some(store.require_current_joint_recovery_domain(self, &role)?)
+            Some(store.require_fenced_current_joint_recovery_domain(self, &role, &frozen)?)
         } else {
             None
         };
@@ -2028,6 +2032,7 @@ impl BicDb {
                     &role,
                     &native,
                     self.data_path(),
+                    Some((self, &frozen)),
                     |entry| {
                         cancellation.check()?;
                         let step = self.export_native_logical_history_step_with_source_pin(
@@ -2062,7 +2067,7 @@ impl BicDb {
                         Ok(())
                     },
                 )?;
-                store.verify_native_ready_historical_markers(observed, &role, &native, |index, checksum| {
+                store.verify_native_ready_historical_markers(observed, &role, &native, Some((self, &frozen)), |index, checksum| {
             cancellation.check()?;
             let step = self.export_native_logical_history_step_with_source_pin(
                 &lineage, &frozen, &pin, index, 1, &cancellation)?;

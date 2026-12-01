@@ -202,15 +202,59 @@ impl NativeJointCatalogueActivationReceipt {
         database: &crate::BicDb,
         store: &RangeWriteStore,
     ) -> Result<()> {
+        self.require_original_writer_current_with(|domain| {
+            domain.require_current(database, store, &self.activated.range)
+        })
+    }
+    fn require_original_writer_current_with(
+        &self,
+        require_domain: impl FnOnce(&crate::db::NativeJointWriterDomain) -> Result<()>,
+    ) -> Result<()> {
         self.require_live()?;
         if !self.writer.same_actual(&self.writer_domain.phase_owner()) {
             return Err(range_write_error(
                 "original joint activation writer registration changed",
             ));
         }
-        self.writer_domain
-            .require_current(database, store, &self.activated.range)?;
+        require_domain(&self.writer_domain)?;
         self.require_live()
+    }
+    /// The certain protected remote installer keeps both independent
+    /// writer checks. Its terminal CLOSED read can borrow the original
+    /// decision and physical lineage just proved by this same bridge scope.
+    pub(crate) fn with_current_open_install<R>(
+        &self,
+        database: &crate::BicDb,
+        store: &RangeWriteStore,
+        reuse_protected_closed_lineage: bool,
+        install: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        #[cfg(feature = "tls-replication")]
+        if reuse_protected_closed_lineage
+            && matches!(
+                &self.writer_domain,
+                crate::db::NativeJointWriterDomain::Closed(_)
+            )
+        {
+            self.require_original_writer_current(database, store)?;
+            let scope = self.native.current_read_scope(database)?;
+            let fact = NativeJointCatalogueActivationFact {
+                store_open_id: self.store_open_id,
+                activated: self.activated.clone(),
+                native: self.native.clone(),
+            };
+            fact.require_current_with_scope(&scope, store)?;
+            self.require_original_writer_current_with(|domain| {
+                domain.require_current_in_open_scope(&scope, store, &self.activated.range)
+            })?;
+            // Keep the journal through the frozen generation operation. The
+            // callback constructs an unarmed guard or verifies an existing one.
+            return install();
+        }
+        #[cfg(not(feature = "tls-replication"))]
+        let _ = reuse_protected_closed_lineage;
+        self.require_current(database, store)?;
+        install()
     }
     #[cfg(test)]
     pub(crate) fn test_original_request_live(&self) -> Result<()> {
@@ -248,6 +292,10 @@ impl NativeJointCatalogueActivationReceipt {
     }
 }
 impl RangeWriteStore {
+    pub(crate) fn needs_native_joint_activation_refsync(&self) -> bool {
+        self.recovery_persistence_uncertain
+    }
+
     /// Reconcile ONLY an already installed exact activation after fsync
     /// ambiguity. This cannot create a new activation or discard obligations.
     pub(crate) fn refsync_joint_activation_from_actual_host(
@@ -260,7 +308,7 @@ impl RangeWriteStore {
         frozen: &FrozenRangeMutationPermit,
         parent: &CancellationToken,
     ) -> Result<()> {
-        if !self.recovery_persistence_uncertain {
+        if !self.needs_native_joint_activation_refsync() {
             return Ok(());
         }
         parent.check()?;
@@ -448,7 +496,7 @@ impl RangeWriteStore {
     ) -> Result<()> {
         // Nothing to re-fsync: the activation or recovery that follows runs
         // the writer and domain proofs itself before anything is written.
-        if !self.recovery_persistence_uncertain {
+        if !self.needs_native_joint_activation_refsync() {
             return Ok(());
         }
         let (writer, writer_root) =
@@ -801,15 +849,25 @@ impl RangeWriteStore {
         database: &crate::BicDb,
         receipt: &NativeJointCatalogueActivationReceipt,
         frozen: &FrozenRangeMutationPermit,
+        reuse_protected_closed_lineage: bool,
     ) -> Result<()> {
         database
             .range_mutation_gate()
             .validate_quiescent_frozen(receipt.range().id, frozen)?;
         if let Some(guard) = self.native_joint_activated_opens.get(&receipt.range().id) {
-            receipt.require_current(database, self)?;
-            return guard.require_not_armed(self.open_id, &receipt.activation_sha256()?);
+            return receipt.with_current_open_install(
+                database,
+                self,
+                reuse_protected_closed_lineage,
+                || guard.require_not_armed(self.open_id, &receipt.activation_sha256()?),
+            );
         }
-        let guard = database.native_joint_activated_open_guard(self, receipt, frozen)?;
+        let guard = database.native_joint_activated_open_guard(
+            self,
+            receipt,
+            frozen,
+            reuse_protected_closed_lineage,
+        )?;
         self.native_joint_activated_opens
             .insert(receipt.range().id, Arc::new(guard));
         Ok(())

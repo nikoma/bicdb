@@ -42,9 +42,9 @@ impl ReplicaDebt {
     pub(super) fn converged(&self) -> bool {
         self.pending.is_empty() && self.semantic_veto.is_empty()
     }
-    pub(super) fn from_published(job: Job) -> Self {
+    pub(super) fn from_activated(job: Job) -> Self {
         // A follower that actually acknowledged every phase through Activate
-        // inside the published session owes nothing: it is settled from the
+        // inside the activated session owes nothing: it is settled from the
         // start. Only followers with a retained next phase are pending.
         let pending = job
             .members
@@ -65,7 +65,7 @@ impl ReplicaDebt {
             range: job.range,
             members: job.members,
             next: job.recipient_next,
-            binding: job.replica_binding.expect("captured before actual Publish"),
+            binding: job.replica_binding.expect("captured before tracking"),
             cursor: 0,
             pending,
             progress: BTreeMap::new(),
@@ -107,7 +107,7 @@ impl NativeHotRecoveryMaintenance {
         let members = debt
             .members
             .iter()
-            .filter(|n| **n != self.initial.seed.spec.node_id)
+            .filter(|n| **n != self.source.node_id)
             .cloned()
             .collect::<Vec<_>>();
         if members.is_empty() {
@@ -151,8 +151,7 @@ impl NativeHotRecoveryMaintenance {
             // leader active_ranges reservation or engine latch crosses IO.
             for _ in 0..8 {
                 self.live(parent)?;
-                let role = self.fresh_role(&debt.range, debt.scope.recovery_nonce, parent)?;
-                debt.scope.require_role(&role)?;
+                let role = self.fresh_role_for_scope(&debt.range, &debt.scope, parent)?;
                 let phase_parent = parent.child_with_deadline(role.deadline());
                 self.coordinator.require_hot_replica_binding(
                     &self.runtime,
@@ -174,7 +173,7 @@ impl NativeHotRecoveryMaintenance {
                             },
                             activate: phase == Phase::Activate,
                         };
-                        let actual = self.initial.transport.hot_recovery_phase_observation(
+                        let actual = self.source.transport.hot_recovery_phase_observation(
                             &node,
                             request,
                             debt.command.index,
@@ -208,7 +207,7 @@ impl NativeHotRecoveryMaintenance {
                     }
                     None => {
                         let budget_ms = Self::remaining(&phase_parent)?.saturating_sub(250).max(1);
-                        let open = self.initial.transport.hot_recovery_phase_observation(
+                        let open = self.source.transport.hot_recovery_phase_observation(
                             &node,
                             HotRecoveryPhaseRequest::Complete {
                                 request: NativeCompletionRequest {
@@ -237,9 +236,7 @@ impl NativeHotRecoveryMaintenance {
                             &phase_parent,
                         )?;
                         self.live(&phase_parent)?;
-                        let fresh =
-                            self.fresh_role(&debt.range, debt.scope.recovery_nonce, parent)?;
-                        debt.scope.require_role(&fresh)?;
+                        let fresh = self.fresh_role_for_scope(&debt.range, &debt.scope, parent)?;
                         self.coordinator.require_hot_replica_binding(
                             &self.runtime,
                             &self.host,
@@ -251,7 +248,7 @@ impl NativeHotRecoveryMaintenance {
                         // materialization too; a captured birth/UUID is not a
                         // current slot or a cold-open serving grant.
                         let budget_ms = Self::remaining(&phase_parent)?.saturating_sub(250).max(1);
-                        let current = self.initial.transport.hot_recovery_phase_observation(
+                        let current = self.source.transport.hot_recovery_phase_observation(
                             &node,
                             HotRecoveryPhaseRequest::Complete {
                                 request: NativeCompletionRequest {
@@ -298,7 +295,7 @@ impl NativeHotRecoveryMaintenance {
                                 },
                                 challenge: Uuid::now_v7(),
                             };
-                        let actual = self.initial.transport.hot_recovery_phase_observation(
+                        let actual = self.source.transport.hot_recovery_phase_observation(
                             &node,
                             HotRecoveryPhaseRequest::MaterializeCompleted(request),
                             debt.command.index,

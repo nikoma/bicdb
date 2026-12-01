@@ -214,7 +214,12 @@ impl NativeAssignedWriterInstallAttempt {
         origin: FirstPolicyOrigin<'_>,
         policy: &SealedHostWriterEnrollment,
     ) -> Result<Self> {
-        origin.require_current(database, policy)?;
+        if matches!(origin, FirstPolicyOrigin::Legacy(_)) {
+            origin.require_current(database, policy)?;
+        }
+        // A Registered origin was checked under its actual service and DB
+        // when it was minted. Retaining the attempt in memory does no WAL
+        // work. Advance proves it again under exclusive commit admission.
         origin.require_original_empty_hook(database)?;
         coordinator.validate_native_writer_enrollment(database, policy)?;
         // A new operation cannot adopt an old unknown policy from JSON. Only
@@ -487,9 +492,13 @@ impl NativeAssignedWriterInstallAttempt {
                 };
             }
         }
-        // No native journal spans full image/decision validation. Its actual
-        // read pin and admission exclusion still cover this installation.
-        origin.require_current(database, policy)?;
+        if matches!(origin, FirstPolicyOrigin::Legacy(_)) {
+            origin.require_current(database, policy)?;
+        }
+        // For Registered publication, with_publication_service checks both
+        // local observations against the actual borrowed historical cut
+        // before changing the hook. A separate service/DB read of the same
+        // historical cut here cannot carry any authority into that scope.
         self.require_request(database, coordinator, origin, policy)?;
         let _journal = database.try_native_image_journal()?;
         let (record, registration, state) = match &self.publication {

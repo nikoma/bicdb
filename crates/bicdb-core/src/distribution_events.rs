@@ -1,5 +1,6 @@
 //! Range-local, idempotent application events over the member-authenticated
 //! data plane. Events are immutable; reads are bounded and eventually consistent.
+pub(crate) mod append_trace;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -1240,45 +1241,34 @@ pub(crate) fn execute_cluster_event(
                 return Err(invalid("event write admission is not ready"));
             }
             let id = cluster_event_record_id(&namespace, &key)?;
-            // A matching local row is not an acknowledged cluster decision:
-            // an earlier call may have applied locally but failed certificate
-            // quorum. Re-admit an identical mutation before acknowledging a
-            // retry, including after process reopen. Reserve the exact current
-            // row/version instead of inventing a global snapshot floor; a
-            // contiguous snapshot may lag this range's already-applied row.
-            if db.get(CLUSTER_EVENTS_COLLECTION, &id)?.is_some() {
-                let mut tx = db.begin_transaction()?;
-                tx.set_snapshot_isolation(false, 0)?;
-                let reserved =
-                    tx.read_committed_update_record_nowait(CLUSTER_EVENTS_COLLECTION, &id)?;
-                let (previous, statement_snapshot) = match reserved {
-                    Some((Some(previous), sequence)) => (previous, sequence),
-                    Some((None, _)) => return Err(invalid("event changed while reserving retry")),
+            // Lock the exact key before deciding whether this is an insert or
+            // a retry. A sibling APP can otherwise see absence, wait behind the
+            // first APP's row lock, and commit against its stale snapshot.
+            let mut tx = db.begin_transaction()?;
+            tx.set_snapshot_isolation(false, 0)?;
+            let (previous, statement_snapshot) =
+                match tx.read_committed_update_record_nowait(CLUSTER_EVENTS_COLLECTION, &id)? {
+                    Some((previous, sequence)) => (previous, sequence),
                     None => (
                         tx.get(CLUSTER_EVENTS_COLLECTION, &id)?
-                            .ok_or_else(|| invalid("event changed while reserving retry"))?
-                            .as_ref()
-                            .clone(),
+                            .map(|record| record.as_ref().clone()),
                         0,
                     ),
                 };
-                if previous.metadata != value {
-                    return Err(invalid("event key already exists with a different value"));
-                }
-                tx.write_upserts_with_statement_snapshots(
-                    CLUSTER_EVENTS_COLLECTION,
-                    [(previous, statement_snapshot)],
-                )?;
-                tx.commit()?;
-                return Ok(ClusterEventResponse::Appended { inserted: false });
-            }
-            let mut tx = db.begin_transaction()?;
-            tx.insert(
+            let inserted = previous.is_none();
+            // A matching row still needs fresh commit admission: its earlier
+            // write may have applied locally without a certificate quorum.
+            let record = match previous {
+                Some(record) if record.metadata == value => record,
+                Some(_) => return Err(invalid("event key already exists with a different value")),
+                None => Record::new(id).with_metadata(value),
+            };
+            tx.write_upserts_with_statement_snapshots(
                 CLUSTER_EVENTS_COLLECTION,
-                Record::new(id).with_metadata(value),
+                [(record, statement_snapshot)],
             )?;
             tx.commit()?;
-            Ok(ClusterEventResponse::Appended { inserted: true })
+            Ok(ClusterEventResponse::Appended { inserted })
         }
         ClusterEventOperation::Get { namespace, key } => {
             if db.actual_native_writer_enforcement_version()? == 1 {

@@ -99,6 +99,9 @@ jobs:
               raise SystemExit('DB custody requires explicit manual native_metadata_operator_cli target')
           print('Selected: ' + (selected[0] if selected else 'all broad suites'))
           PYCODE
+      - uses: actions/checkout@v4
+      - name: Check workspace test partitioning before starting Cargo jobs
+        run: python3 -m unittest discover -s scripts/platform -p test_workspace_test_shards.py
 
   architecture:
     name: Public repository has no private dependencies
@@ -194,23 +197,177 @@ jobs:
         suite:
           - name: bicdb-core
             args: -p bicdb-core
-          # Multi-node native fixtures start three to five TLS nodes each and
-          # assert the product's real-time protocol budgets. Four of them at
-          # once on one runner measure runner contention, not the protocol,
-          # so they run one at a time in their own job. Nothing is skipped:
-          # this job and the parallel job together cover every Core test.
-          - name: bicdb-core native multi-node (serial)
-            args: -p bicdb-core --lib
-          - name: bicdb-sql
-            args: -p bicdb-sql
+            cache-key: core-opt-dependencies
           - name: bicdb-pgwire
             args: -p bicdb-pgwire
-          - name: rest of workspace
-            args: >-
-              --workspace
-              --exclude bicdb-core
-              --exclude bicdb-sql
-              --exclude bicdb-pgwire
+            cache-key: pgwire-default
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install test-target scanner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.suite.cache-key }}
+      # bicdb-core's projection chaos test deliberately refuses to run unless
+      # its out-of-process crash helper exists. No other suite needs the full
+      # workspace's examples, so build exactly that helper in the core job.
+      - name: Build projection chaos helper
+        if: matrix.suite.name == 'bicdb-core'
+        run: python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/helper.jsonl" -- cargo build --config 'profile.dev.package."*".opt-level=2' -p bicdb-core --example chaos_child --locked
+      - name: cargo test ${{ matrix.suite.args }}
+        if: matrix.suite.name == 'bicdb-pgwire'
+        run: python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/pgwire.jsonl" -- cargo test ${{ matrix.suite.args }} --locked --no-fail-fast -- --test-threads=4
+      - name: cargo test bicdb-core without the serial native multi-node fixtures
+        if: matrix.suite.name == 'bicdb-core'
+        run: >-
+          python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/core.jsonl" -- cargo test --config 'profile.dev.package."*".opt-level=2' ${{ matrix.suite.args }} --locked --no-fail-fast -- --test-threads=4
+          --skip distribution_native_host::
+          --skip range_image_native::rf3_fixture::
+      - name: Retain required CI memory pressure evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: required-ci-pressure-${{ strategy.job-index }}-${{ github.sha }}-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/required-ci-pressure/
+
+  native-core-shards:
+    needs: validate-selectors
+    if: github.event_name != 'workflow_dispatch' || (inputs.core_filter == '' && inputs.cli_target == '' && inputs.pgwire_filter == '' && inputs.core_target == '')
+    name: bicdb-core native shard ${{ matrix.shard }} (serial)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native-core-serial
+      # Each fixture starts several TLS nodes and asserts real-time budgets.
+      # Run only one fixture per runner and verify both shards cover the old suite.
+      - name: Run native Core library fixtures serially
+        env:
+          NATIVE_CORE_TEST_SHARD: ${{ matrix.shard }}
+        run: >-
+          python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/native.jsonl" -- python3 scripts/platform/run_native_core_test_shard.py "$NATIVE_CORE_TEST_SHARD"
+      - name: Retain required CI memory pressure evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: required-ci-pressure-native-${{ matrix.shard }}-${{ github.sha }}-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/required-ci-pressure/
+
+  native-core:
+    name: bicdb-core native multi-node (serial)
+    needs: [validate-selectors, native-core-shards]
+    if: always() && (github.event_name != 'workflow_dispatch' || (inputs.core_filter == '' && inputs.cli_target == '' && inputs.pgwire_filter == '' && inputs.core_target == ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require both native Core shards to pass
+        env:
+          SELECTORS_RESULT: ${{ needs.validate-selectors.result }}
+          SHARDS_RESULT: ${{ needs.native-core-shards.result }}
+        shell: bash
+        run: |
+          if [[ "$SELECTORS_RESULT" != success || "$SHARDS_RESULT" != success ]]; then
+            printf 'Native Core checks failed (selectors: %s, shards: %s)\n' "$SELECTORS_RESULT" "$SHARDS_RESULT" >&2
+            exit 1
+          fi
+
+  sql-shards:
+    needs: validate-selectors
+    if: github.event_name != 'workflow_dispatch' || (inputs.core_filter == '' && inputs.cli_target == '' && inputs.pgwire_filter == '' && inputs.core_target == '')
+    name: bicdb-sql shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install test-target scanner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sql-${{ matrix.shard }}
+          cache-on-failure: true
+      - name: cargo test bicdb-sql with bounded linked artifacts
+        env:
+          SQL_TEST_SHARD: ${{ matrix.shard }}
+        run: python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/sql.jsonl" -- ./scripts/run-cargo-test-targets-bounded.sh bicdb-sql "$SQL_TEST_SHARD" 2
+      - name: Retain required CI memory pressure evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: required-ci-pressure-sql-${{ matrix.shard }}-${{ github.sha }}-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/required-ci-pressure/
+
+  sql:
+    name: bicdb-sql
+    needs: [validate-selectors, sql-shards]
+    if: always() && (github.event_name != 'workflow_dispatch' || (inputs.core_filter == '' && inputs.cli_target == '' && inputs.pgwire_filter == '' && inputs.core_target == ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require both SQL shards to pass
+        env:
+          SELECTORS_RESULT: ${{ needs.validate-selectors.result }}
+          SHARDS_RESULT: ${{ needs.sql-shards.result }}
+        shell: bash
+        run: |
+          if [[ "$SELECTORS_RESULT" != success || "$SHARDS_RESULT" != success ]]; then
+            printf 'SQL checks failed (selectors: %s, shards: %s)\n' "$SELECTORS_RESULT" "$SHARDS_RESULT" >&2
+            exit 1
+          fi
+
+  workspace-shards:
+    needs: validate-selectors
+    if: github.event_name != 'workflow_dispatch' || (inputs.core_filter == '' && inputs.cli_target == '' && inputs.pgwire_filter == '' && inputs.core_target == '')
+    name: Workspace shard (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [cli, engine-consumers, app-runtime, remaining]
+    # Preserve the broker-backed test environment from the unsharded job.
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+      rabbitmq:
+        image: rabbitmq:3-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: bicdb
+          RABBITMQ_DEFAULT_PASS: bicdb-ci
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 20
+    env:
+      BICDB_TEST_REDIS_URL: redis://127.0.0.1:6379
+      BICDB_TEST_AMQP_URL: amqp://bicdb:bicdb-ci@127.0.0.1:5672/%2f
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -219,36 +376,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ripgrep
       - uses: actions/setup-node@v4
-        if: matrix.suite.name == 'rest of workspace'
         with:
           node-version: '22'
       - uses: Swatinem/rust-cache@v2
-      # bicdb-core's projection chaos test deliberately refuses to run unless
-      # its out-of-process crash helper exists. No other suite needs the full
-      # workspace's examples, so build exactly that helper in the core job.
-      - name: Build projection chaos helper
-        if: startsWith(matrix.suite.name, 'bicdb-core')
-        run: python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/helper.jsonl" -- cargo build --config 'profile.dev.package."*".opt-level=2' -p bicdb-core --example chaos_child --locked
-      - name: cargo test ${{ matrix.suite.args }}
-        if: matrix.suite.name == 'bicdb-pgwire'
-        run: python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/pgwire.jsonl" -- cargo test ${{ matrix.suite.args }} --locked -- --test-threads=4
-      - name: cargo test bicdb-core without the serial native multi-node fixtures
-        if: matrix.suite.name == 'bicdb-core'
-        run: >-
-          python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/core.jsonl" -- cargo test --config 'profile.dev.package."*".opt-level=2' ${{ matrix.suite.args }} --locked -- --test-threads=4
-          --skip distribution_native_host::
-          --skip range_image_native::rf3_fixture::
-      - name: cargo test bicdb-core native multi-node fixtures one at a time
-        if: matrix.suite.name == 'bicdb-core native multi-node (serial)'
-        run: >-
-          python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/native.jsonl" -- cargo test --config 'profile.dev.package."*".opt-level=2' --config profile.dev.opt-level=1 ${{ matrix.suite.args }} --locked --
-          distribution_native_host:: range_image_native::rf3_fixture::
-          --test-threads=1
-      - name: cargo test bicdb-sql with bounded linked artifacts
-        if: matrix.suite.name == 'bicdb-sql'
-        run: python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/sql.jsonl" -- ./scripts/run-cargo-test-targets-bounded.sh bicdb-sql
+        with:
+          key: workspace-${{ matrix.shard }}
+          cache-on-failure: true
       - name: cargo test remaining workspace with bounded linked artifacts
-        if: matrix.suite.name == 'rest of workspace'
         env:
           # Actual workflow checkout identity, including PR merge checkouts.
           BICDB_TEST_SOURCE_SHA: ${{ github.sha }}
@@ -256,11 +390,17 @@ jobs:
           # Do not set DB custody or a wholesale fixture evidence root here.
           BICDB_TEST_CLI_RPC_EVIDENCE_ROOT: ${{ runner.temp }}/rest-cli-evidence/rpc-journals
           BICDB_TEST_CLI_EVIDENCE_ROOT: ${{ runner.temp }}/rest-cli-evidence/failure-diagnostics
-        run: >-
-          python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/workspace.jsonl" -- python3 scripts/platform/run_workspace_tests_bounded.py
-          --exclude bicdb-core --exclude bicdb-sql --exclude bicdb-pgwire
+          WORKSPACE_TEST_SHARD: ${{ matrix.shard }}
+        shell: bash
+        run: |
+          options=()
+          if [[ "$WORKSPACE_TEST_SHARD" == cli || "$WORKSPACE_TEST_SHARD" == app-runtime ]]; then
+            options+=(--keep-going)
+          fi
+          python3 scripts/qualification/guard-build-memory.py --log "$RUNNER_TEMP/required-ci-pressure/workspace.jsonl" -- python3 scripts/platform/run_workspace_tests_bounded.py \
+            --exclude bicdb-core --exclude bicdb-sql --exclude bicdb-pgwire --shard "$WORKSPACE_TEST_SHARD" "${options[@]}"
       - name: Cluster harness and offline queue contracts
-        if: matrix.suite.name == 'rest of workspace'
+        if: matrix.shard == 'remaining'
         run: |
           python3 -m unittest discover -s scripts/platform -p 'test_*.py'
           python3 -m unittest discover -s examples/oracle/hr -p 'test_*.py'
@@ -268,10 +408,10 @@ jobs:
           python3 examples/oracle/hr/prepare.py --check
           node --test examples/platform/notebook/*.test.mjs
       - name: Retain broad REST existing CLI journals and allowlisted diagnostics
-        if: always() && matrix.suite.name == 'rest of workspace'
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rest-cli-evidence-${{ github.sha }}-${{ github.run_attempt }}
+          name: ${{ matrix.shard == 'cli' && 'rest-cli-evidence' || format('rest-cli-evidence-{0}', matrix.shard) }}-${{ github.sha }}-${{ github.run_attempt }}
           retention-days: 3
           include-hidden-files: true
           if-no-files-found: warn
@@ -286,10 +426,29 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: required-ci-pressure-${{ strategy.job-index }}-${{ github.sha }}-${{ github.run_attempt }}
+          name: required-ci-pressure-workspace-${{ matrix.shard }}-${{ github.sha }}-${{ github.run_attempt }}
           retention-days: 3
           if-no-files-found: warn
           path: ${{ runner.temp }}/required-ci-pressure/
+
+  workspace:
+    name: rest of workspace
+    needs: [validate-selectors, workspace-shards]
+    # Keep the required check name and fail when any shard fails or is cancelled.
+    if: always() && (github.event_name != 'workflow_dispatch' || (inputs.core_filter == '' && inputs.cli_target == '' && inputs.pgwire_filter == '' && inputs.core_target == ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all workspace shards to pass
+        env:
+          SELECTORS_RESULT: ${{ needs.validate-selectors.result }}
+          SHARDS_RESULT: ${{ needs.workspace-shards.result }}
+        shell: bash
+        run: |
+          if [[ "$SELECTORS_RESULT" != success || "$SHARDS_RESULT" != success ]]; then
+            printf 'Workspace checks failed (selectors: %s, shards: %s)\n' "$SELECTORS_RESULT" "$SHARDS_RESULT" >&2
+            exit 1
+          fi
 
   focused-core:
     needs: validate-selectors
@@ -423,6 +582,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Save reusable dependencies when the selected fixture fails after linking.
+          cache-on-failure: true
       - name: Record exact source and list CLI integration tests
         shell: bash
         run: |

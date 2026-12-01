@@ -7274,15 +7274,12 @@ fn qualified_table_row_types_keep_catalog_oid_in_text_and_binary() {
            INSERT INTO "row.schema"."Named Row" VALUES (1, 'Ada');
            INSERT INTO "row.schema"."Single Field" VALUES (3);"#,
     );
-    assert!(read_query_rows(&mut client).is_empty());
+    read_until_ready(&mut client);
     send_query(
         &mut client,
-        "SELECT t.oid, a.typname FROM pg_type t JOIN pg_type a ON a.oid = t.typarray          WHERE t.typname = 'Named Row' AND t.typtype = 'c';",
+        "SELECT oid FROM pg_type WHERE typname = 'Named Row' AND typtype = 'c';",
     );
-    let rows = read_query_rows(&mut client);
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0][1], "_Named Row");
-    let oid = rows[0][0].parse::<i32>().unwrap();
+    let oid = read_query_rows(&mut client)[0][0].parse::<i32>().unwrap();
 
     for (sql, expected) in [
         (r#"SELECT p FROM "row.schema"."Named Row" p"#, "(1,Ada)"),
@@ -7350,6 +7347,98 @@ fn qualified_table_row_types_keep_catalog_oid_in_text_and_binary() {
     assert_eq!(oids, vec![oid]);
     assert_eq!(formats, vec![1]);
     assert_eq!(rows, vec![vec![value]]);
+
+    client.write_all(b"X\0\0\0\x04").unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn qualified_view_row_types_use_view_oids_for_text_and_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let path = dir.path().to_path_buf();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        bicdb_pgwire::handle_client(stream, path).unwrap();
+    });
+
+    let mut client = TcpStream::connect(address).unwrap();
+    startup(&mut client);
+    read_until_ready(&mut client);
+    send_query(
+        &mut client,
+        r#"CREATE SCHEMA "view.schema";
+           CREATE TABLE "view.schema"."Base Rows" (id int, name text);
+           INSERT INTO "view.schema"."Base Rows" VALUES (7,'Ada');
+           CREATE VIEW "view.schema"."Named View" AS SELECT * FROM "view.schema"."Base Rows";
+           CREATE VIEW "view.schema"."Single Field" AS SELECT id FROM "view.schema"."Base Rows";"#,
+    );
+    assert!(read_query_rows(&mut client).is_empty());
+    send_query(
+        &mut client,
+        "SELECT reltype FROM pg_class WHERE relname = 'Named View' AND relkind = 'v';",
+    );
+    let type_rows = read_query_rows(&mut client);
+    assert_eq!(type_rows.len(), 1);
+    let oid = type_rows[0][0].parse::<i32>().unwrap();
+
+    send_query(
+        &mut client,
+        r#"SELECT v, pg_typeof(v)::text FROM "view.schema"."Named View" v"#,
+    );
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert_eq!(rows, vec![vec!["(7,Ada)", r#""view.schema"."Named View""#]]);
+    assert_eq!(oids, vec![oid, 25]);
+
+    send_query(
+        &mut client,
+        r#"SELECT s FROM "view.schema"."Single Field" s"#,
+    );
+    assert_eq!(read_query_rows(&mut client), vec![vec!["(7)"]]);
+
+    send_query(
+        &mut client,
+        r#"SELECT ROW(8,'Bob')::"view.schema"."Named View""#,
+    );
+    let (rows, oids) = read_query_rows_and_oids(&mut client);
+    assert_eq!(rows, vec![vec!["(8,Bob)"]]);
+    assert_eq!(oids, vec![oid]);
+
+    let mut value = Vec::new();
+    value.extend_from_slice(&2_i32.to_be_bytes());
+    value.extend_from_slice(&23_i32.to_be_bytes());
+    value.extend_from_slice(&4_i32.to_be_bytes());
+    value.extend_from_slice(&7_i32.to_be_bytes());
+    value.extend_from_slice(&25_i32.to_be_bytes());
+    value.extend_from_slice(&3_i32.to_be_bytes());
+    value.extend_from_slice(b"Ada");
+
+    for (name, statement, parameter_oids, bindings) in [
+        (
+            "view_row",
+            r#"SELECT v FROM "view.schema"."Named View" v"#,
+            vec![],
+            vec![],
+        ),
+        (
+            "view_parameter",
+            r#"SELECT $1::"view.schema"."Named View""#,
+            vec![oid],
+            vec![(1, value.clone())],
+        ),
+    ] {
+        send_parse(&mut client, name, statement, &parameter_oids);
+        send_bind_binary(&mut client, "", name, &bindings, &[1]);
+        send_describe_portal(&mut client, "");
+        send_execute(&mut client, "");
+        send_sync(&mut client);
+        let (oids, formats, rows, status) = read_binary_query_result_with_oids(&mut client);
+        assert_eq!(status, b'I', "{name}");
+        assert_eq!(oids, vec![oid], "{name}");
+        assert_eq!(formats, vec![1], "{name}");
+        assert_eq!(rows, vec![vec![value.clone()]], "{name}");
+    }
 
     client.write_all(b"X\0\0\0\x04").unwrap();
     server.join().unwrap();

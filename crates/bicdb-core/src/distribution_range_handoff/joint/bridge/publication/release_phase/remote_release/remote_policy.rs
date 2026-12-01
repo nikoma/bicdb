@@ -135,19 +135,24 @@ impl RemotePolicyBacking {
             &self.window,
         )
     }
-    /// The final foreign boundary before the local durable policy: the local
-    /// member re-read under its own lock, complete member set, every frame
-    /// unchanged, released and still inside its own window.
-    pub(in super::super) fn require_external_current(&self, local: &ClusterNodeId) -> Result<()> {
+    /// Re-prove the entire foreign window. Protected publication performs
+    /// the local read under its definitive native/service/Store guards.
+    pub(in super::super) fn require_external_current(
+        &self,
+        local: &ClusterNodeId,
+        require_separate_local: bool,
+    ) -> Result<()> {
         require_policy_window(&self.window, local, self.release.data())?;
-        self.release
-            .continuation
-            .with_owner(&self.release.local, |service, owner| {
-                let actual = service
-                    .try_lock()
-                    .ok_or_else(|| invalid("remote writer policy current service busy"))?;
-                self.local_phase.require_current(&actual, owner)
-            })?;
+        if require_separate_local {
+            self.release
+                .continuation
+                .with_owner(&self.release.local, |service, owner| {
+                    let actual = service
+                        .try_lock()
+                        .ok_or_else(|| invalid("remote writer policy current service busy"))?;
+                    self.local_phase.require_current(&actual, owner)
+                })?;
+        }
         self.window.require_complete(self.release.data())?;
         require_window_open(&self.window, true)
     }
@@ -215,8 +220,12 @@ impl NativeJointMemberRelease {
         // host before the durable policy. The window's exchanges are bound
         // to `collector`; the phase is bounded by the local observation once
         // both are in.
+        let started = Instant::now();
         let (local, window) = std::thread::scope(|scope| {
-            let observe_local = || self.acquire_and_observe(client, metadata_leader, &phase);
+            // Take the strict activation point under the journal already
+            // held by the protected local observation. The legacy path
+            // still re-reads that point in facts_of.
+            let observe_local = || self.acquire_and_observe(client, metadata_leader, &phase, true);
             let local = std::thread::Builder::new()
                 .name("joint-policy-local-phase".into())
                 .spawn_scoped(scope, observe_local);
@@ -251,8 +260,11 @@ impl NativeJointMemberRelease {
             );
         }
         require_window_open(&window, true)?;
+        crate::distribution_native_host::range_move_trace(started, || {
+            "remote writer policy: first audit window".into()
+        });
         // (3) Distinct post-quorum observation, no guard across the I/O.
-        let post = self.acquire_and_observe(client, metadata_leader, &phase)?;
+        let post = self.acquire_and_observe(client, metadata_leader, &phase, false)?;
         post.require_released_open()?;
         let post_quorum = post.committed().metadata_anchor();
         require_post_all(

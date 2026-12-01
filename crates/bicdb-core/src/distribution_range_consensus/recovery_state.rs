@@ -1,14 +1,25 @@
 //! Durable recovery refusals and non-serializable observations of actual local
 //! catalogue state. No record/number here grants native visibility or readiness.
 use super::*;
-use crate::db::NativeRecoveryAdmission;
+use crate::db::{
+    NativeCurrentJointBinding, NativeCurrentJointRecoveryDomain, NativeRecoveryAdmission,
+};
 use crate::distribution_consensus::MetadataRecoveryRolePurpose;
+use crate::distribution_range_mutation::{
+    ControlledFrozenMutationPermit, FrozenRangeMutationPermit,
+};
 use crate::distribution_range_recovery::RecoveryRoleAdmission;
 
 #[cfg(feature = "tls-replication")]
 mod registered_closed;
 
 pub(super) const MAX_RECOVERY_FENCES: usize = 65_536;
+
+pub(crate) struct FencedRecoveryHistory {
+    pub(crate) entry: Option<RangeWriteLogEntry>,
+    pub(crate) sparse: Option<SparseHistoricalDecisionProjection>,
+    pub(crate) certification: Option<HistoricalRangeCertification>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -324,6 +335,266 @@ pub(crate) struct RecoveryImageInstallSessionObservation {
     range_catalog_sha256: String,
 }
 
+/// Receiver-local proof of the protected NEW domain and exact predecessor.
+/// A subsequent physical mutation must independently prove the current native
+/// point and its exact history leaf under Controlled.
+pub(crate) struct FencedJointHistorical<'a> {
+    database: &'a crate::BicDb,
+    frozen: &'a FrozenRangeMutationPermit,
+    scope: &'a RecoveryFenceScope,
+    command: &'a RangeWriteCommand,
+    context_id: Uuid,
+    store_open_id: Uuid,
+    fact: NativeCurrentJointRecoveryDomain,
+    predecessor_history_sha256: String,
+}
+impl FencedJointHistorical<'_> {
+    pub(crate) fn binding(&self) -> &NativeCurrentJointBinding {
+        self.fact.binding()
+    }
+    pub(crate) fn predecessor_index(&self) -> u64 {
+        self.command.index - 1
+    }
+    pub(crate) fn predecessor_history_sha256(&self) -> &str {
+        &self.predecessor_history_sha256
+    }
+    pub(crate) fn materialized_at_entry(&self) -> bool {
+        self.binding().point_index == self.command.index
+    }
+    pub(crate) fn require_mutation(
+        &self,
+        db: &crate::BicDb,
+        role: &RecoveryRoleAdmission,
+        scope: &RecoveryFenceScope,
+        command: &RangeWriteCommand,
+        controlled: &ControlledFrozenMutationPermit,
+    ) -> Result<()> {
+        if !std::ptr::eq(db, self.database)
+            || self.context_id != role.context_id()
+            || self.scope != scope
+            || self.command != command
+            || self.frozen.owner() != scope.freeze_owner()?
+        {
+            return Err(range_write_error(
+                "fenced joint historical mutation changed DB/role/scope/command",
+            ));
+        }
+        self.fact.require_role(role)?;
+        let gate = db.range_mutation_gate();
+        gate.validate_frozen(scope.range_id, self.frozen)?;
+        gate.validate_controlled(scope.range_id, controlled)?;
+        let writer =
+            self.fact.original_writer().upgrade().ok_or_else(|| {
+                range_write_error("fenced joint historical original writer ended")
+            })?;
+        writer.require_store(db.data_path(), self.store_open_id)?;
+        #[cfg(feature = "tls-replication")]
+        db.borrow_original_native_writer_identity(writer)?;
+        #[cfg(not(feature = "tls-replication"))]
+        writer.require_database(db, role.current_range())?;
+        Ok(())
+    }
+}
+
+// Certify does not launch a native write. Match its pinned physical point
+// before and after Store persistence. Physical Apply owns the corresponding
+// rechecks as the native point advances from the predecessor to the leaf.
+fn require_fenced_historical_native_point(
+    db: &crate::BicDb,
+    binding: &NativeCurrentJointBinding,
+    command: &RangeWriteCommand,
+    predecessor: u64,
+) -> Result<()> {
+    let prefix = db.native_range_prefix_observation(command.range_id)?;
+    if prefix.invalidated
+        || prefix.native_applied_index != Some(binding.point_index)
+        || prefix.native_receipt_sha256.as_deref()
+            != Some(binding.point_native_receipt_sha256.as_str())
+        || prefix.materialized_pending_index.is_some()
+    {
+        return Err(range_write_error(
+            "joint historical actual native point changed",
+        ));
+    }
+    if let Some(index) = prefix.pending_command_index {
+        if binding.point_index != predecessor
+            || index != command.index
+            || prefix.pending_command_id.as_deref() != Some(command.command_id.as_str())
+            || db
+                .native_abort_slot_command(command.range_id, index)?
+                .as_ref()
+                != Some(command)
+        {
+            return Err(range_write_error(
+                "joint historical command differs from actual own Pending",
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl RangeWriteStore {
+    pub(crate) fn prepare_joint_historical_mutation<'a>(
+        &self,
+        db: &'a crate::BicDb,
+        native: &NativeRecoveryAdmission,
+        role: &RecoveryRoleAdmission,
+        scope: &'a RecoveryFenceScope,
+        command: &'a RangeWriteCommand,
+        frozen: &'a FrozenRangeMutationPermit,
+        parent: &CancellationToken,
+    ) -> Result<Option<FencedJointHistorical<'a>>> {
+        if !matches!(
+            scope.purpose,
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            return Ok(None);
+        }
+        parent.check()?;
+        scope.require_role(role)?;
+        role.require_historical_command_scope(command)?;
+        native.require_current(db)?;
+        self.require_fenced_joint_historical_catalogue(db, native, role, scope)?;
+        let fact =
+            self.require_fenced_current_joint_historical_domain(db, role, scope, frozen, parent)?;
+        if command.range_epoch != scope.range_epoch
+            || command.leader_node_id != scope.initiator_node_id
+            || command.index <= fact.data().range_index()
+        {
+            return Err(range_write_error(
+                "joint historical command must be in the protected NEW epoch above its original cut",
+            ));
+        }
+        let predecessor = command.index - 1;
+        let binding = fact.binding();
+        require_fenced_historical_native_point(db, binding, command, predecessor)?;
+        let predecessor_history_sha256 = if binding.point_index == predecessor {
+            binding.point_history_sha256.clone()
+        } else if binding.point_index == command.index {
+            let lineage = db.current_native_range_source_lineage(scope.range_id)?;
+            db.require_native_command_materialized(&lineage, command)?;
+            let history =
+                db.export_native_logical_history_step(&lineage, frozen, command.index, 1, parent)?;
+            let entry = &history.entries[0];
+            if history.source_range_index != command.index
+                || history.source_native_receipt_sha256 != binding.point_native_receipt_sha256
+                || entry.index != command.index
+                || entry.commitment_sha256 != binding.point_history_sha256
+            {
+                return Err(range_write_error(
+                    "joint historical retry differs from exact materialized history",
+                ));
+            }
+            entry.previous_sha256.clone()
+        } else {
+            return Err(range_write_error(
+                "joint historical mutation requires the exact local predecessor or materialized command",
+            ));
+        };
+        let proof = FencedJointHistorical {
+            database: db,
+            frozen,
+            scope,
+            command,
+            context_id: role.context_id(),
+            store_open_id: self.open_id,
+            fact,
+            predecessor_history_sha256,
+        };
+        self.require_fenced_joint_historical_log(&proof)?;
+        db.range_mutation_gate()
+            .validate_quiescent_frozen(scope.range_id, frozen)?;
+        parent.check()?;
+        Ok(Some(proof))
+    }
+
+    fn require_fenced_joint_historical_catalogue(
+        &self,
+        db: &crate::BicDb,
+        native: &NativeRecoveryAdmission,
+        role: &RecoveryRoleAdmission,
+        scope: &RecoveryFenceScope,
+    ) -> Result<()> {
+        self.require_native_catalog_durability(db.data_path())?;
+        self.require_native_writer_host_base()?;
+        self.require_no_catalogue_image_install(scope.range_id)?;
+        self.require_native_recovery_identity(role, native)?;
+        self.require_active_recovery_scope_record(scope)?;
+        if self
+            .selected_current_joint_scope(scope.range_id)?
+            .is_none_or(|saved| !saved.same_session(scope))
+            || self.catalog.recovery_fences[&scope.range_id].native_database_incarnation
+                != native.database_incarnation()
+            || self.catalog.backup_fences.contains_key(&scope.range_id)
+        {
+            return Err(range_write_error(
+                "fenced joint historical mutation changed actual Store/active scope",
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_fenced_joint_historical_log(&self, proof: &FencedJointHistorical<'_>) -> Result<()> {
+        let command = proof.command;
+        let log = self
+            .catalog
+            .ranges
+            .get(&command.range_id)
+            .ok_or_else(|| range_write_error("joint historical raw range is absent"))?;
+        let entry = log.entries.get(&command.index);
+        if log.current_epoch != proof.scope.range_epoch
+            || log.resolved_through < proof.predecessor_index()
+            || log.last_index > command.index
+            || entry.is_some_and(|entry| {
+                entry.command != *command || entry.state == RangeWriteState::Aborted
+            })
+            || (log.resolved_through >= command.index
+                && entry.is_none_or(|entry| entry.state != RangeWriteState::Applied))
+        {
+            return Err(range_write_error(
+                "joint historical command lacks the exact current local catalogue predecessor",
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_historical_mutation_scope(
+        &self,
+        db: &crate::BicDb,
+        native: &NativeRecoveryAdmission,
+        role: &RecoveryRoleAdmission,
+        scope: &RecoveryFenceScope,
+        command: &RangeWriteCommand,
+        controlled: &ControlledFrozenMutationPermit,
+        joint: Option<&FencedJointHistorical<'_>>,
+    ) -> Result<bool> {
+        if !matches!(
+            scope.purpose,
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            self.require_recovery_scope(role, native, scope)?;
+            return Ok(false);
+        }
+        let joint = joint.ok_or_else(|| {
+            range_write_error("joint historical mutation lost its same-call fenced proof")
+        })?;
+        joint.require_mutation(db, role, scope, command, controlled)?;
+        native.require_current(db)?;
+        self.require_fenced_joint_historical_catalogue(db, native, role, scope)?;
+        let writer = self.native_writer_host_state()?;
+        joint
+            .fact
+            .require_original_writer(&Arc::downgrade(&writer))?;
+        if self.open_id != joint.store_open_id {
+            return Err(range_write_error(
+                "joint historical mutation changed Store open",
+            ));
+        }
+        self.require_fenced_joint_historical_log(joint)?;
+        Ok(true)
+    }
+}
+
 /// Exact actual local catalogue preflight for a physical historical Apply.
 /// It carries no native floor and cannot be constructed from remote cert DTOs.
 #[derive(Debug)]
@@ -370,10 +641,13 @@ impl RecoveryLocalHistoricalApplyObservation {
         native: &NativeRecoveryAdmission,
         role: &RecoveryRoleAdmission,
         admission: &crate::distribution_range_recovery::RecoveryApplyAdmission,
+        controlled: &ControlledFrozenMutationPermit,
+        joint: Option<&FencedJointHistorical<'_>>,
     ) -> Result<()> {
         native.require_current(db)?;
         admission.require_recipient_role(role)?;
-        store.require_local_historical_apply_state(role, native, admission)?;
+        store
+            .require_local_historical_apply_state(db, role, native, admission, controlled, joint)?;
         if self.store_open_id != store.open_id
             || self.native_database_incarnation != native.database_incarnation()
             || self.native_birth_id != native.birth_id()
@@ -523,9 +797,11 @@ impl RangeWriteStore {
         role: &RecoveryRoleAdmission,
         admission: &crate::distribution_range_recovery::RecoveryApplyAdmission,
         receipt: &crate::db::NativeRecoveryAppliedReceipt,
+        controlled: &ControlledFrozenMutationPermit,
+        joint: Option<&FencedJointHistorical<'_>>,
     ) -> Result<RangeWriteProgress> {
         receipt.require_current(db, native, role, admission)?;
-        self.require_local_historical_apply_state(role, native, admission)?;
+        self.require_local_historical_apply_state(db, role, native, admission, controlled, joint)?;
         let command = admission.command();
         if receipt.range_id() != command.range_id
             || receipt.range_index() != command.index
@@ -560,25 +836,44 @@ impl RangeWriteStore {
         }
         // Even exact already-covered retries re-fsync before acknowledgment.
         self.persist_recovery_catalog()?;
+        if joint.is_some() {
+            self.require_local_historical_apply_state(
+                db, role, native, admission, controlled, joint,
+            )?;
+        }
         receipt.require_current(db, native, role, admission)?;
         Ok(self.progress(command.range_id))
     }
     fn require_local_historical_apply_state(
         &self,
+        db: &crate::BicDb,
         role: &RecoveryRoleAdmission,
         native: &NativeRecoveryAdmission,
         admission: &crate::distribution_range_recovery::RecoveryApplyAdmission,
+        controlled: &ControlledFrozenMutationPermit,
+        joint: Option<&FencedJointHistorical<'_>>,
     ) -> Result<()> {
         admission.require_recipient_role(role)?;
         let scope = admission.scope();
-        self.require_recovery_scope(role, native, scope)?;
         let command = admission.command();
+        let current_joint = self.require_historical_mutation_scope(
+            db, native, role, scope, command, controlled, joint,
+        )?;
+        if current_joint {
+            if admission.completed_decision().is_some() {
+                return Err(range_write_error(
+                    "joint historical Apply requires an active current-session certification",
+                ));
+            }
+            self.require_no_native_abort_promise(command.range_id, command.index)?;
+        }
         role.require_historical_command_scope(command)?;
-        if self
-            .catalog
-            .handoff_promises
-            .get(&scope.range_id)
-            .is_some_and(|promise| command.index > promise.resolved_through)
+        if !current_joint
+            && self
+                .catalog
+                .handoff_promises
+                .get(&scope.range_id)
+                .is_some_and(|promise| command.index > promise.resolved_through)
         {
             return Err(range_write_error(
                 "physical historical Apply exceeds permanent promised prefix",
@@ -645,9 +940,11 @@ impl RangeWriteStore {
         native: &NativeRecoveryAdmission,
         role: &RecoveryRoleAdmission,
         admission: &crate::distribution_range_recovery::RecoveryApplyAdmission,
+        controlled: &ControlledFrozenMutationPermit,
+        joint: Option<&FencedJointHistorical<'_>>,
     ) -> Result<RecoveryLocalHistoricalApplyObservation> {
         native.require_current(db)?;
-        self.require_local_historical_apply_state(role, native, admission)?;
+        self.require_local_historical_apply_state(db, role, native, admission, controlled, joint)?;
         let command = admission.command();
         let observed = RecoveryLocalHistoricalApplyObservation {
             store_open_id: self.open_id,
@@ -660,7 +957,7 @@ impl RangeWriteStore {
             index: command.index,
             catalog_sha256: self.recovery_range_catalog_sha256(command.range_id)?,
         };
-        observed.require_current(self, db, native, role, admission)?;
+        observed.require_current(self, db, native, role, admission, controlled, joint)?;
         Ok(observed)
     }
     pub(crate) fn observe_image_install_recovery_session(
@@ -985,25 +1282,39 @@ impl RangeWriteStore {
     /// historical decision can install the current-session certify marker.
     pub(crate) fn certify_historical_command(
         &mut self,
+        db: &crate::BicDb,
         role: &RecoveryRoleAdmission,
         native: &NativeRecoveryAdmission,
         decision: &crate::distribution_range_recovery::HistoricalCommandDecision,
+        controlled: &ControlledFrozenMutationPermit,
+        joint: Option<&FencedJointHistorical<'_>>,
     ) -> Result<HistoricalRangeCertification> {
         decision.require_recipient_role(role)?;
         let scope = decision.scope();
-        self.require_recovery_scope(role, native, scope)?;
         let command = decision.command();
+        let current_joint = self.require_historical_mutation_scope(
+            db, native, role, scope, command, controlled, joint,
+        )?;
         self.require_no_native_abort_promise(command.range_id, command.index)?;
         role.require_historical_command_scope(command)?;
-        if self
-            .catalog
-            .handoff_promises
-            .get(&scope.range_id)
-            .is_some_and(|promise| command.index > promise.resolved_through)
+        if !current_joint
+            && self
+                .catalog
+                .handoff_promises
+                .get(&scope.range_id)
+                .is_some_and(|promise| command.index > promise.resolved_through)
         {
             return Err(range_write_error(
                 "historical certification exceeds permanent promised prefix",
             ));
+        }
+        if let Some(joint) = joint {
+            require_fenced_historical_native_point(
+                db,
+                joint.binding(),
+                command,
+                joint.predecessor_index(),
+            )?;
         }
         // Validate the complete operation before changing the catalogue. A
         // rejected out-of-order request has not attempted persistence and
@@ -1089,6 +1400,17 @@ impl RangeWriteStore {
         // Retain ambiguous decisions/refusals but never expose them as synced
         // observations until a subsequent successful whole-catalog fsync.
         self.persist_recovery_catalog()?;
+        if let Some(proof) = joint {
+            self.require_historical_mutation_scope(
+                db, native, role, scope, command, controlled, joint,
+            )?;
+            require_fenced_historical_native_point(
+                db,
+                proof.binding(),
+                command,
+                proof.predecessor_index(),
+            )?;
+        }
         Ok(marker)
     }
     pub(crate) fn recovery_observation_phase(
@@ -1118,7 +1440,7 @@ impl RangeWriteStore {
         self.require_no_image_install(scope.range_id)?;
         self.preflight_recovery_nonce_fields(scope)
     }
-    fn preflight_recovery_nonce_fields(&self, scope: &RecoveryFenceScope) -> Result<()> {
+    pub(super) fn preflight_recovery_nonce_fields(&self, scope: &RecoveryFenceScope) -> Result<()> {
         scope.validate()?;
         if let Some(old) = self.catalog.recovery_fences.get(&scope.range_id) {
             if scope.range_epoch < old.scope.range_epoch
@@ -1260,8 +1582,60 @@ impl RangeWriteStore {
         scope: &RecoveryFenceScope,
         index: Option<u64>,
     ) -> Result<Option<RangeWriteLogEntry>> {
-        self.require_durable_recovery_catalog()?;
         self.require_no_image_install(scope.range_id)?;
+        self.read_active_recovery_history(role, native, scope, index)
+    }
+
+    pub(crate) fn observe_fenced_history_with_freeze(
+        &self,
+        db: &crate::BicDb,
+        role: &crate::distribution_range_recovery::RecoveryObservationRoleAdmission,
+        native: &NativeRecoveryAdmission,
+        scope: &RecoveryFenceScope,
+        frozen: &crate::distribution_range_mutation::FrozenRangeMutationPermit,
+        index: Option<u64>,
+    ) -> Result<FencedRecoveryHistory> {
+        self.require_recovery_scope_image_idle(scope, Some((db, frozen)))?;
+        if matches!(
+            scope.purpose,
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) && self
+            .selected_current_joint_scope(scope.range_id)?
+            .is_none_or(|current| !current.same_session(scope))
+        {
+            return Err(range_write_error(
+                "joint history observation changed the selected fence",
+            ));
+        }
+        let entry = self.read_active_recovery_history(role, native, scope, index)?;
+        let (sparse, certification) = if let Some(index) = index {
+            (
+                self.sparse_historical_projection_in_active_scope(scope, index, native)?,
+                self.catalog.recovery_fences[&scope.range_id]
+                    .historical_certifications
+                    .get(&index)
+                    .cloned(),
+            )
+        } else {
+            (None, None)
+        };
+        role.require_scope(scope)?;
+        self.require_recovery_scope_image_idle(scope, Some((db, frozen)))?;
+        Ok(FencedRecoveryHistory {
+            entry,
+            sparse,
+            certification,
+        })
+    }
+
+    fn read_active_recovery_history(
+        &self,
+        role: &crate::distribution_range_recovery::RecoveryObservationRoleAdmission,
+        native: &NativeRecoveryAdmission,
+        scope: &RecoveryFenceScope,
+        index: Option<u64>,
+    ) -> Result<Option<RangeWriteLogEntry>> {
+        self.require_durable_recovery_catalog()?;
         role.require_scope(scope)?;
         role.require_native_identity(native)?;
         if !self.fsync
@@ -1639,7 +2013,7 @@ impl RangeWriteStore {
         scope: &RecoveryFenceScope,
     ) -> Result<RecoveryResolvedCatalogObservation> {
         self.require_recovery_scope(role, native, scope)?;
-        self.observe_native_ready_resolved_prefix(role, native, scope)
+        self.observe_native_ready_resolved_prefix(role, native, scope, None)
     }
     /// Read-only re-attestation may inspect a prepared point. It grants no
     /// historical mutation permission and cannot reset the preparation promise.
@@ -1648,8 +2022,12 @@ impl RangeWriteStore {
         role: &RecoveryRoleAdmission,
         native: &NativeRecoveryAdmission,
         scope: &RecoveryFenceScope,
+        actual: Option<(
+            &crate::BicDb,
+            &crate::distribution_range_mutation::FrozenRangeMutationPermit,
+        )>,
     ) -> Result<RecoveryResolvedCatalogObservation> {
-        self.require_native_ready_scope(role, native, scope)?;
+        self.require_native_ready_scope(role, native, scope, actual)?;
         let log = self
             .catalog
             .ranges
@@ -1685,9 +2063,13 @@ impl RangeWriteStore {
         observation: &RecoveryResolvedCatalogObservation,
         role: &RecoveryRoleAdmission,
         native: &NativeRecoveryAdmission,
+        actual: Option<(
+            &crate::BicDb,
+            &crate::distribution_range_mutation::FrozenRangeMutationPermit,
+        )>,
     ) -> Result<()> {
         observation.require_role(role)?;
-        self.require_native_ready_scope(role, native, &observation.scope)?;
+        self.require_native_ready_scope(role, native, &observation.scope, actual)?;
         if observation.store_open_id != self.open_id
             || observation.catalog_sha256
                 != self.recovery_range_catalog_sha256(observation.range_id())?
@@ -1950,7 +2332,12 @@ mod tests {
         fixture.store.mark_applied(&command).unwrap();
         fixture
             .store
-            .revalidate_recovery_resolved_observation(&observation, &fixture.role, &fixture.native)
+            .revalidate_recovery_resolved_observation(
+                &observation,
+                &fixture.role,
+                &fixture.native,
+                None,
+            )
             .unwrap();
         let renewed = test_role_admission(
             &fixture.root.path().join("metadata"),
@@ -1976,7 +2363,12 @@ mod tests {
             .unwrap();
         fixture
             .store
-            .revalidate_recovery_resolved_observation(&observation, &fixture.role, &fixture.native)
+            .revalidate_recovery_resolved_observation(
+                &observation,
+                &fixture.role,
+                &fixture.native,
+                None,
+            )
             .unwrap();
         assert!(
             observation.require_role(&renewed).is_err(),
@@ -2146,7 +2538,12 @@ mod tests {
         assert_eq!(observed.resolved_index(), 0);
         fixture
             .store
-            .revalidate_recovery_resolved_observation(&observed, &fixture.role, &fixture.native)
+            .revalidate_recovery_resolved_observation(
+                &observed,
+                &fixture.role,
+                &fixture.native,
+                None,
+            )
             .unwrap();
         let renewed = test_role_admission(
             &fixture.root.path().join("metadata"),
@@ -2186,7 +2583,12 @@ mod tests {
         )
         .unwrap();
         assert!(reopened
-            .revalidate_recovery_resolved_observation(&observed, &fixture.role, &fixture.native)
+            .revalidate_recovery_resolved_observation(
+                &observed,
+                &fixture.role,
+                &fixture.native,
+                None
+            )
             .is_err());
         assert_eq!(
             fixture

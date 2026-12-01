@@ -3,6 +3,8 @@
 use super::*;
 mod replica_debt;
 use crate::db::InstalledNativeWriterHostGuard;
+use crate::distribution_consensus::MetadataRecoveryRolePurpose;
+use crate::distribution_range_mutation::FrozenRangeMutationPermit;
 use crate::distribution_range_recovery::{RangeRecoveryRuntime, RecoveryRoleAdmission};
 use crate::TcpClusterRelocationTransport;
 pub(crate) use replica_debt::{NativeHotReplicaBinding, NativeHotReplicaProgress};
@@ -12,6 +14,7 @@ pub(crate) struct NativeHotRangeReservation<'a> {
     range: RangeDescriptor,
     store_open: Uuid,
     store_slot: crate::distribution_data::RangeWriteServiceSlotGuard,
+    current_joint: Option<RecoveryFenceScope>,
     _waiter: NativeHotWaiter<'a>,
 }
 impl NativeHotRangeReservation<'_> {
@@ -51,6 +54,51 @@ impl RangeWriteCoordinator<TcpClusterRelocationTransport> {
         range: &RangeDescriptor,
         parent: &CancellationToken,
     ) -> Result<NativeHotRangeReservation<'a>> {
+        self.reserve_hot_range(runtime, host, range, None, parent)
+    }
+
+    /// Scheduler only. Each phase must acquire its own protected producer
+    /// and no retained freeze is shared across phase RPCs.
+    pub(crate) fn reserve_hot_current_joint_recovery<'a>(
+        self: &'a Arc<Self>,
+        runtime: &Arc<RangeRecoveryRuntime>,
+        host: &Arc<InstalledNativeWriterHostGuard>,
+        role: &RecoveryRoleAdmission,
+        scope: &RecoveryFenceScope,
+        parent: &CancellationToken,
+    ) -> Result<NativeHotRangeReservation<'a>> {
+        scope.require_role(role)?;
+        if !matches!(
+            scope.purpose,
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) || role.local_node_id() != &self.local_node_id
+            || role.initiator_node_id() != &self.local_node_id
+        {
+            return Err(range_write_error(
+                "hot joint reservation requires the original actual leader",
+            ));
+        }
+        let token = parent.child_with_deadline(role.deadline());
+        let held = self.reserve_hot_range(
+            runtime,
+            host,
+            role.current_range(),
+            Some((role, scope)),
+            &token,
+        )?;
+        self.require_hot_reservation(&held, role)?;
+        token.check()?;
+        Ok(held)
+    }
+
+    fn reserve_hot_range<'a>(
+        self: &'a Arc<Self>,
+        runtime: &Arc<RangeRecoveryRuntime>,
+        host: &Arc<InstalledNativeWriterHostGuard>,
+        range: &RangeDescriptor,
+        joint: Option<(&RecoveryRoleAdmission, &RecoveryFenceScope)>,
+        parent: &CancellationToken,
+    ) -> Result<NativeHotRangeReservation<'a>> {
         parent.check()?;
         if !self.native_image_mode || range.leader != self.local_node_id {
             return Err(range_write_error(
@@ -58,6 +106,7 @@ impl RangeWriteCoordinator<TcpClusterRelocationTransport> {
             ));
         }
         runtime.require_point_read_service(&self.local_service, &self.local_node_id)?;
+        let frozen = joint.and_then(|(_, scope)| runtime.source_capture_freeze(scope).ok());
         let service = loop {
             parent.check()?;
             if let Some(s) = self.local_service.try_lock_for(Duration::from_millis(5)) {
@@ -68,8 +117,21 @@ impl RangeWriteCoordinator<TcpClusterRelocationTransport> {
         let db = db
             .try_read()
             .ok_or_else(|| range_write_error("hot recovery actual DB busy"))?;
-        host.require_for_coordinator(&db, range, self)?;
-        service.require_native_writer_host_for_range(&db, range)?;
+        if let Some((role, scope)) = joint {
+            service.with_writer_data_domain_store(&db, |store| {
+                self.require_hot_joint_reservation_domain(
+                    &db,
+                    store,
+                    host,
+                    role,
+                    scope,
+                    frozen.as_deref(),
+                )
+            })?;
+        } else {
+            host.require_for_coordinator(&db, range, self)?;
+            service.require_native_writer_host_for_range(&db, range)?;
+        }
         let store_slot = service.native_replica_listener_store_open_guard();
         let store_open = service.native_initial_listener_store_open_id();
         store_slot.require_live()?;
@@ -81,6 +143,7 @@ impl RangeWriteCoordinator<TcpClusterRelocationTransport> {
         parent.check()?;
         drop(db);
         drop(service);
+        drop(frozen);
         let deadline = parent.deadline().ok_or_else(|| {
             range_write_error("hot recovery reservation requires original deadline")
         })?;
@@ -133,15 +196,127 @@ impl RangeWriteCoordinator<TcpClusterRelocationTransport> {
             range: crate::distribution_native_read::canonical_range(range),
             store_open,
             store_slot,
+            current_joint: joint.map(|(_, scope)| scope.clone()),
             _waiter: waiter,
         })
     }
+
+    fn require_hot_joint_reservation_domain(
+        self: &Arc<Self>,
+        db: &crate::BicDb,
+        store: &RangeWriteStore,
+        host: &Arc<InstalledNativeWriterHostGuard>,
+        role: &RecoveryRoleAdmission,
+        scope: &RecoveryFenceScope,
+        frozen: Option<&FrozenRangeMutationPermit>,
+    ) -> Result<()> {
+        scope.require_role(role)?;
+        let MetadataRecoveryRolePurpose::CurrentJointRecovery {
+            joint_decision_sha256,
+        } = &scope.purpose
+        else {
+            return Err(range_write_error(
+                "missing protected joint reservation purpose",
+            ));
+        };
+        let writer = store.native_writer_host_state()?;
+        host.require_data_domain_origin(db, self, &writer)?;
+        let installed = self
+            .native_writer_host
+            .lock()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        if db.incarnation_id() != self.local_incarnation
+            || installed.is_none_or(|actual| !Arc::ptr_eq(&writer, &actual))
+        {
+            return Err(range_write_error(
+                "hot joint reservation changed installed writer/coordinator",
+            ));
+        }
+        let topology = self
+            .topology
+            .try_read()
+            .ok_or_else(|| range_write_error("hot joint reservation topology busy"))?;
+        let range = crate::distribution_native_read::canonical_range(role.current_range());
+        if topology
+            .range_by_id(scope.range_id)
+            .is_none_or(|actual| crate::distribution_native_read::canonical_range(actual) != range)
+        {
+            return Err(range_write_error(
+                "hot joint reservation changed routed range",
+            ));
+        }
+        writer.require_topology(&topology)?;
+        drop(topology);
+
+        let native = db.native_recovery_admission(
+            role.cluster_id(),
+            role.bootstrap_id(),
+            role.local_node_id(),
+            role.local_member_incarnation(),
+        )?;
+        store.require_native_recovery_identity(role, &native)?;
+        let decision =
+            db.read_native_joint_decision(&native, scope.range_id, joint_decision_sha256)?;
+        let decision = decision.data();
+        if crate::distribution_native_read::canonical_range(decision.activation_range()) != range {
+            return Err(range_write_error(
+                "hot joint reservation changed protected activation range",
+            ));
+        }
+        for node in decision.new_members().keys() {
+            if decision.new_member_birth(node) != Some(role.native_store_birth(node)?) {
+                return Err(range_write_error(
+                    "hot joint reservation changed protected voter birth",
+                ));
+            }
+        }
+        store.current_joint_local_handoff_promise(
+            decision,
+            frozen.map(|frozen| (db, scope, frozen)),
+        )?;
+        // The selected catalogue slot, when present, also verifies its
+        // actual retained original writer. A still-open predecessor may
+        // have another nonce while we are reserving for its successor.
+        let selected = store
+            .selected_current_joint_scope(scope.range_id)?
+            .is_some_and(|saved| saved.same_session(scope));
+        if frozen.is_none() {
+            if selected {
+                store.require_hot_open_for_scope(db, scope)?;
+            } else {
+                // Only an actually released existing joint open can precede
+                // the next operation. Ordinary full writer materialization
+                // may be unresolved here; the phase producer validates it.
+                if !store.native_joint_open_allowed(scope.range_id)? {
+                    return Err(range_write_error(
+                        "hot joint reservation has no actual preceding open",
+                    ));
+                }
+                db.range_mutation_gate()
+                    .observe_native_read_stamp(scope.range_id)?
+                    .require_current()?;
+            }
+        }
+        scope.require_role(role)
+    }
+
     fn require_hot_reservation(
         &self,
         held: &NativeHotRangeReservation<'_>,
         role: &RecoveryRoleAdmission,
     ) -> Result<()> {
         held.require_actual_store_slot()?;
+        if let Some(scope) = held.current_joint.as_ref() {
+            scope.require_role(role)?;
+        } else if matches!(
+            role.purpose(),
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            return Err(range_write_error(
+                "hot joint role requires its own protected reservation",
+            ));
+        }
         if !std::ptr::eq(held.actual.coordinator, self)
             || held.actual.range_id != role.current_range().id
             || held.range != crate::distribution_native_read::canonical_range(role.current_range())

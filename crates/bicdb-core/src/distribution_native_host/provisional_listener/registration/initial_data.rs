@@ -8,7 +8,7 @@ use crate::RangeWriteCoordinator;
 use std::sync::Weak;
 
 mod cleanup;
-mod hot_recovery;
+pub(super) mod hot_recovery;
 mod old_step;
 mod writer_data_domain;
 use cleanup::{NativeInitialDataCleanup, NativeInitialDataCleanupSender};

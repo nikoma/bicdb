@@ -1253,6 +1253,16 @@ impl ClusterDataNodeService {
         scope: &crate::distribution_range_consensus::RecoveryFenceScope,
         cancellation: &crate::CancellationToken,
     ) -> Result<()> {
+        self.preflight_native_recovery_with_frozen(role, scope, None, cancellation)
+    }
+
+    pub(crate) fn preflight_native_recovery_with_frozen(
+        &self,
+        role: &crate::distribution_range_recovery::RecoveryRoleAdmission,
+        scope: &crate::distribution_range_consensus::RecoveryFenceScope,
+        frozen: Option<&crate::distribution_range_mutation::FrozenRangeMutationPermit>,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<()> {
         cancellation.check()?;
 
         // FENCE_TRACE_BEGIN
@@ -1300,11 +1310,30 @@ impl ClusterDataNodeService {
             #[cfg(test)]
             crate::distribution_range_recovery::fence_trace::mark("preflight-joint-domain-begin");
             // FENCE_TRACE_END
-            let fact = db.observe_current_joint_recovery_domain(
-                &self.range_writes,
-                scope.range_id,
-                cancellation,
-            )?;
+            let fact = if let Some(frozen) = frozen {
+                db.observe_current_joint_recovery_domain_for_fence(
+                    &self.range_writes,
+                    role,
+                    scope,
+                    frozen,
+                    cancellation,
+                )?
+            } else {
+                if self.preflight_native_pending_joint_drain(
+                    &db,
+                    role,
+                    &native,
+                    scope,
+                    cancellation,
+                )? {
+                    return Ok(());
+                }
+                db.observe_current_joint_recovery_domain(
+                    &self.range_writes,
+                    scope.range_id,
+                    cancellation,
+                )?
+            };
 
             // FENCE_TRACE_BEGIN
             #[cfg(test)]
@@ -1315,12 +1344,70 @@ impl ClusterDataNodeService {
             #[cfg(test)]
             crate::distribution_range_recovery::fence_trace::mark("preflight-joint-store-begin");
             // FENCE_TRACE_END
-            self.range_writes
-                .preflight_current_joint_recovery(&db, role, &native, scope, &fact)
+            self.range_writes.preflight_current_joint_recovery(
+                &db,
+                role,
+                &native,
+                scope,
+                &fact,
+                frozen,
+                cancellation,
+            )
         } else {
             self.range_writes
                 .preflight_recovery_fence(role, &native, scope)
         }
+    }
+
+    fn preflight_native_pending_joint_drain(
+        &self,
+        db: &crate::BicDb,
+        role: &crate::distribution_range_recovery::RecoveryRoleAdmission,
+        native: &crate::db::NativeRecoveryAdmission,
+        scope: &crate::distribution_range_consensus::RecoveryFenceScope,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<bool> {
+        if role.local_node_id() != &role.current_range().leader {
+            return Ok(false);
+        }
+        let prefix = db.native_range_prefix_observation(scope.range_id)?;
+        let Some(index) = prefix
+            .pending_command_index
+            .filter(|_| prefix.materialized_pending_index.is_none() && !prefix.invalidated)
+        else {
+            return Ok(false);
+        };
+        let command = db
+            .native_abort_slot_command(scope.range_id, index)?
+            .ok_or_else(|| data_error("joint Pending drain lacks the original local slot"))?;
+        let probe = self
+            .range_writes
+            .probe(scope.range_id, scope.range_epoch, index)?;
+        if !probe.entry.is_some_and(|entry| {
+            entry.command == command
+                && matches!(
+                    entry.state,
+                    RangeWriteState::QuorumCommitted | RangeWriteState::Applied
+                )
+        }) || !self.range_writes.has_native_abort_attempt(&command)?
+        {
+            return Err(data_error(
+                "joint Pending drain lacks the original committed command",
+            ));
+        }
+        let decision = db
+            .observe_hot_joint_recovery_intent(
+                &self.range_writes,
+                role.current_range(),
+                &command,
+                None,
+                cancellation,
+            )?
+            .ok_or_else(|| data_error("joint Pending drain lacks the protected activation"))?;
+        self.range_writes
+            .preflight_current_joint_pending_drain(role, native, scope, &decision)?;
+        cancellation.check()?;
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1535,9 +1622,11 @@ impl ClusterDataNodeService {
             #[cfg(test)]
             crate::distribution_range_recovery::fence_trace::mark("fence-joint-domain-begin");
             // FENCE_TRACE_END
-            let fact = db.observe_current_joint_recovery_domain(
+            let fact = db.observe_current_joint_recovery_domain_for_fence(
                 &self.range_writes,
-                scope.range_id,
+                role,
+                scope,
+                frozen,
                 cancellation,
             )?;
 
@@ -1552,7 +1641,15 @@ impl ClusterDataNodeService {
             // FENCE_TRACE_END
             self.range_writes
                 .current_mut()
-                .fence_current_joint_recovery(&db, role, &native, scope, &fact, frozen)?;
+                .fence_current_joint_recovery(
+                    &db,
+                    role,
+                    &native,
+                    scope,
+                    &fact,
+                    frozen,
+                    cancellation,
+                )?;
         } else {
             self.range_writes
                 .current_mut()
@@ -1617,24 +1714,18 @@ impl ClusterDataNodeService {
             role.local_member_incarnation(),
         )?;
         native.require_current(&db)?;
-        let entry = self.range_writes.observe_fenced_recovery_history(
+        let history = self.range_writes.observe_fenced_history_with_freeze(
+            &db,
             role,
             &native,
             scope,
+            frozen,
             request.index,
         )?;
-        let sparse_decision = request
-            .index
-            .map(|index| {
-                self.range_writes
-                    .sparse_historical_projection(scope, index, &native)
-            })
-            .transpose()?
-            .flatten();
         // One complete body per bounded response. A raw irreversible entry is
         // already a durable decision; otherwise retain the independent sparse
         // decision instead of presenting a mere raw Prepared state.
-        let (entry, sparse_decision) = match (entry, sparse_decision) {
+        let (entry, sparse_decision) = match (history.entry, history.sparse) {
             (Some(entry), Some(sparse)) => {
                 if entry.command != *sparse.command() || entry.state == RangeWriteState::Aborted {
                     return Err(data_error(
@@ -1652,12 +1743,27 @@ impl ClusterDataNodeService {
             }
             values => values,
         };
+        let image_history = self
+            .range_writes
+            .observe_recovery_image_obligations(&db, &native, scope, frozen)?;
+        let joint_applied_head = match (entry.as_ref(), image_history.native_point.as_ref()) {
+            (Some(entry), Some(point))
+                if matches!(scope.purpose, crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. })
+                    && role.local_node_id() == &scope.initiator_node_id
+                    && image_history.pending_native.is_none()
+                    && request.index == Some(point.range_index)
+                    && matches!(entry.state, RangeWriteState::QuorumCommitted | RangeWriteState::Applied) =>
+            {
+                Some(db.observe_frozen_joint_applied_head(
+                    role, scope, frozen, point, &entry.command, cancellation,
+                )?)
+            }
+            _ => None,
+        };
         let reply = crate::distribution_range_recovery::RecoveryFencedProbeReply {
             fence: crate::distribution_range_recovery::RecoveryEpochFenceReply {
                 phase: self.range_writes.recovery_observation_phase(scope)?,
-                image_history: self
-                    .range_writes
-                    .observe_recovery_image_obligations(&db, &native, scope, frozen)?,
+                image_history,
                 scope: scope.clone(),
                 node_id: self.node_id.clone(),
                 member_incarnation: role.local_member_incarnation(),
@@ -1670,14 +1776,8 @@ impl ClusterDataNodeService {
             index: request.index,
             entry,
             sparse_decision,
-            current_certification: request
-                .index
-                .map(|index| {
-                    self.range_writes
-                        .historical_certification_observation(scope, index)
-                })
-                .transpose()?
-                .flatten(),
+            current_certification: history.certification,
+            joint_applied_head,
         };
         cancellation.check()?;
         role.require_scope(scope)?;
@@ -1697,7 +1797,9 @@ impl ClusterDataNodeService {
             decision,
             frozen,
             cancellation,
-            |store, native| store.certify_historical_command(role, native, decision),
+            |store, db, native, controlled, joint| {
+                store.certify_historical_command(db, role, native, decision, controlled, joint)
+            },
         )
     }
     pub(crate) fn certify_sparse_native_historical_command(
@@ -1707,12 +1809,22 @@ impl ClusterDataNodeService {
         frozen: &crate::distribution_range_mutation::FrozenRangeMutationPermit,
         cancellation: &crate::CancellationToken,
     ) -> Result<crate::distribution_range_consensus::HistoricalRangeCertification> {
+        if matches!(
+            decision.scope().purpose,
+            crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            return Err(data_error(
+                "sparse CurrentJoint historical Certify is unsupported",
+            ));
+        }
         self.certify_native_historical_command_inner(
             role,
             decision,
             frozen,
             cancellation,
-            |store, native| store.certify_sparse_historical_command(role, native, decision),
+            |store, _, native, _, _| {
+                store.certify_sparse_historical_command(role, native, decision)
+            },
         )
     }
     #[cfg(test)]
@@ -1724,12 +1836,20 @@ impl ClusterDataNodeService {
         cancellation: &crate::CancellationToken,
         write: impl FnOnce(&std::path::Path, &[u8], bool) -> Result<()>,
     ) -> Result<crate::distribution_range_consensus::HistoricalRangeCertification> {
+        if matches!(
+            decision.scope().purpose,
+            crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            return Err(data_error(
+                "sparse CurrentJoint historical Certify is unsupported",
+            ));
+        }
         self.certify_native_historical_command_inner(
             role,
             decision,
             frozen,
             cancellation,
-            |store, native| {
+            |store, _, native, _, _| {
                 store.test_certify_sparse_historical_command_with(role, native, decision, write)
             },
         )
@@ -1742,15 +1862,16 @@ impl ClusterDataNodeService {
         cancellation: &crate::CancellationToken,
         certify: impl FnOnce(
             &mut RangeWriteStore,
+            &crate::BicDb,
             &crate::db::NativeRecoveryAdmission,
+            &crate::distribution_range_mutation::ControlledFrozenMutationPermit,
+            Option<&crate::distribution_range_consensus::FencedJointHistorical<'_>>,
         ) -> Result<
             crate::distribution_range_consensus::HistoricalRangeCertification,
         >,
     ) -> Result<crate::distribution_range_consensus::HistoricalRangeCertification> {
         cancellation.check()?;
         decision.require_recipient_role(role)?;
-        let controlled = self.range_mutations.try_controlled_mutation(frozen)?;
-        cancellation.check()?;
         let db = checked_database_read(&self.db, &self.storage_policy)?;
         let native = db.native_recovery_admission(
             role.cluster_id(),
@@ -1759,12 +1880,30 @@ impl ClusterDataNodeService {
             role.local_member_incarnation(),
         )?;
         native.require_current(&db)?;
+        let joint = self.range_writes.prepare_joint_historical_mutation(
+            &db,
+            &native,
+            role,
+            decision.scope(),
+            decision.command(),
+            frozen,
+            cancellation,
+        )?;
+        let controlled = self.range_mutations.try_controlled_mutation(frozen)?;
+        cancellation.check()?;
         self.range_mutations
             .validate_controlled(role.current_range().id, &controlled)?;
-        let marker = certify(self.range_writes.current_mut(), &native)?;
+        let marker = certify(
+            self.range_writes.current_mut(),
+            &db,
+            &native,
+            &controlled,
+            joint.as_ref(),
+        )?;
         native.require_current(&db)?;
         role.require_live_request()?;
         cancellation.check()?;
+        drop(joint);
         drop(db);
         drop(controlled);
         Ok(marker)
@@ -1782,8 +1921,6 @@ impl ClusterDataNodeService {
     ) -> Result<crate::db::NativeRecoveryAppliedReceipt> {
         cancellation.check()?;
         admission.require_recipient_role(role)?;
-        let controlled = self.range_mutations.try_controlled_mutation(frozen)?;
-        cancellation.check()?;
         let db = checked_database_read(&self.db, &self.storage_policy)?;
         let native = db.native_recovery_admission(
             role.cluster_id(),
@@ -1792,6 +1929,17 @@ impl ClusterDataNodeService {
             role.local_member_incarnation(),
         )?;
         native.require_current(&db)?;
+        let joint = self.range_writes.prepare_joint_historical_mutation(
+            &db,
+            &native,
+            role,
+            admission.scope(),
+            admission.command(),
+            frozen,
+            cancellation,
+        )?;
+        let controlled = self.range_mutations.try_controlled_mutation(frozen)?;
+        cancellation.check()?;
         self.range_mutations
             .validate_controlled(admission.command().range_id, &controlled)?;
         if admission.completed_decision().is_some() {
@@ -1804,16 +1952,24 @@ impl ClusterDataNodeService {
             admission,
             frozen,
             &controlled,
+            joint.as_ref(),
             cancellation,
         )?;
         if admission.completed_decision().is_some() {
             self.require_native_writer_host_for_range(&db, role.current_range())?;
         }
-        self.range_writes
-            .current_mut()
-            .mark_historical_applied(&db, &native, role, admission, &receipt)?;
+        self.range_writes.current_mut().mark_historical_applied(
+            &db,
+            &native,
+            role,
+            admission,
+            &receipt,
+            &controlled,
+            joint.as_ref(),
+        )?;
         receipt.require_current(&db, &native, role, admission)?;
         cancellation.check()?;
+        drop(joint);
         drop(db);
         drop(controlled);
         Ok(receipt)

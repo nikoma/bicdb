@@ -2136,6 +2136,15 @@ impl BoundExprScope {
                 _ if bound_expr_supports_binary_operator(op) => {
                     let left_type = self.known_expr_type(left);
                     let right_type = self.known_expr_type(right);
+                    if *op == BinaryOperator::StringConcat
+                        && crate::pg_operators::numeric_concat_error(
+                            left_type.as_deref(),
+                            right_type.as_deref(),
+                        )
+                        .is_some()
+                    {
+                        return None;
+                    }
                     // Geometric arithmetic (point + point, box * point) is the
                     // typed evaluator's.
                     if is_geometric_type(left_type.as_deref())

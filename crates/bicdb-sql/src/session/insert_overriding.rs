@@ -196,7 +196,7 @@ impl<'a> SqlSession<'a> {
                 let Some(schema) = load_schema(self.db_ref(), &table)? else {
                     return self.execute_inner(&stripped.sql).map(Some);
                 };
-                let rewritten = discard_identity_values(insert, &schema)?;
+                let rewritten = discard_identity_values(self.db_ref(), insert, &schema)?;
                 self.execute_inner(&rewritten.to_string()).map(Some)
             }
         }
@@ -205,15 +205,13 @@ impl<'a> SqlSession<'a> {
 
 /// `insert` with the values written for identity columns replaced by their
 /// defaults (OVERRIDING USER VALUE).
-fn discard_identity_values(insert: &Insert, schema: &TableSchema) -> Result<Insert> {
+fn discard_identity_values(db: &BicDb, insert: &Insert, schema: &TableSchema) -> Result<Insert> {
     let mut insert = insert.clone();
+    let Some(source) = insert.source.as_mut() else {
+        return Ok(insert);
+    };
     let targets: Vec<String> = if insert.columns.is_empty() {
-        schema
-            .columns
-            .iter()
-            .filter(|column| !column.hidden && column.generated_expr.is_none())
-            .map(|column| column.name.clone())
-            .collect()
+        super::functions_insert::implicit_insert_columns(db, schema, source)?
     } else {
         insert
             .columns
@@ -232,9 +230,6 @@ fn discard_identity_values(insert: &Insert, schema: &TableSchema) -> Result<Inse
     if !identity.contains(&true) {
         return Ok(insert);
     }
-    let Some(source) = insert.source.as_mut() else {
-        return Ok(insert);
-    };
     if let SetExpr::Values(values) = source.body.as_mut() {
         if source.with.is_none() && source.order_by.is_none() && source.limit_clause.is_none() {
             for row in &mut values.rows {

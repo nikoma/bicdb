@@ -1391,8 +1391,8 @@ const MAX_SERVED_BUDGET: Duration = Duration::from_millis(5000);
 pub(crate) const SERVED_REPLY_MARGIN: Duration = Duration::from_millis(500);
 
 /// The own budget of a request that a receiver serves for that budget
-/// instead of the network deadline: a joint decision request, a joint
-/// handoff step and a host metadata acquisition. A member performs several
+/// instead of the network deadline. A joint decision, a joint handoff step,
+/// a host metadata acquisition, or an enforced native Strong read can perform several
 /// bounded parts inside one such request (its own metadata reading, its
 /// callbacks to the other members, its local work); on a slow host they need
 /// longer than the network deadline, and a member cut off by it repeats the
@@ -1412,11 +1412,22 @@ pub(crate) const SERVED_REPLY_MARGIN: Duration = Duration::from_millis(500);
 /// the default 30 s network deadline always granted that. This makes the
 /// requested budget, not the connection's I/O timeout, the bound; nothing a
 /// receiver checks changes.
-fn served_budget(request: &ClusterDataRequest) -> Option<Duration> {
+fn served_budget(
+    request: &ClusterDataRequest,
+    enforced_metadata_destination: bool,
+) -> Option<Duration> {
     let budget_ms = match request {
         ClusterDataRequest::NativeRemoteNew { request } => request.budget_ms,
         ClusterDataRequest::NativeJointHandoffStep { request } => request.budget_ms,
         ClusterDataRequest::HostMetadataReadAcquire { request } => request.budget_ms,
+        ClusterDataRequest::MetadataReadAcquire { request } if enforced_metadata_destination => {
+            request.budget_ms
+        }
+        ClusterDataRequest::NativeEventGet(request)
+            if request.mode == crate::distribution_native_read::NativeEventReadMode::Strong =>
+        {
+            request.budget_ms
+        }
         _ => return None,
     };
     Some(Duration::from_millis(budget_ms).min(MAX_SERVED_BUDGET))
@@ -1427,9 +1438,9 @@ fn served_budget(request: &ClusterDataRequest) -> Option<Duration> {
 /// less `SERVED_REPLY_MARGIN`. The caller's budget began when it sent the
 /// request, so the receiver ends its work while the caller still waits and
 /// its reply, a completed outcome or its own refusal, is heard.
-fn served_deadline(network: Instant, budget_ms: u64) -> Instant {
+fn served_deadline(network: Instant, budget_ms: u64, now: Instant) -> Instant {
     let budget = Duration::from_millis(budget_ms).min(MAX_SERVED_BUDGET);
-    network.max(Instant::now() + budget.saturating_sub(SERVED_REPLY_MARGIN))
+    network.max(now + budget.saturating_sub(SERVED_REPLY_MARGIN))
 }
 
 fn handle_cluster_data_connection(
@@ -1847,7 +1858,11 @@ fn handle_cluster_data_connection(
             })?;
             let parent = CancellationToken::new(
                 Arc::new(AtomicBool::new(false)),
-                Some(served_deadline(request_deadline, request.budget_ms)),
+                Some(served_deadline(
+                    request_deadline,
+                    request.budget_ms,
+                    Instant::now(),
+                )),
             );
             let reply = if let Some(source) = initial_data {
                 source.observe_remote_new(peer, &request, &parent)?
@@ -1866,7 +1881,11 @@ fn handle_cluster_data_connection(
             })?;
             let parent = CancellationToken::new(
                 Arc::new(AtomicBool::new(false)),
-                Some(served_deadline(request_deadline, request.budget_ms)),
+                Some(served_deadline(
+                    request_deadline,
+                    request.budget_ms,
+                    Instant::now(),
+                )),
             );
             // An original Registered receiver whose host became a DATA owner
             // and rebound this socket keeps serving its own bridge
@@ -1937,7 +1956,11 @@ fn handle_cluster_data_connection(
             // Served for the caller's own (capped) budget: see `served_budget`.
             let cancellation = CancellationToken::new(
                 Arc::new(AtomicBool::new(false)),
-                Some(served_deadline(request_deadline, request.budget_ms)),
+                Some(served_deadline(
+                    request_deadline,
+                    request.budget_ms,
+                    Instant::now(),
+                )),
             );
             return provider
                 .acquire_host_metadata(caller, request, &cancellation)
@@ -2056,8 +2079,18 @@ fn handle_cluster_data_connection(
                     ),
                 ));
             }
-            let token =
-                CancellationToken::new(Arc::new(AtomicBool::new(false)), Some(request_deadline));
+            // Legacy application-event syntax is synthesized with DeploymentDefault
+            // and keeps the connection deadline. Strong is served only after
+            // the actual enforced-store and listener checks above.
+            let now = Instant::now();
+            let deadline = if now < request_deadline
+                && get.mode == crate::distribution_native_read::NativeEventReadMode::Strong
+            {
+                served_deadline(request_deadline, get.budget_ms, now)
+            } else {
+                request_deadline
+            };
+            let token = CancellationToken::new(Arc::new(AtomicBool::new(false)), Some(deadline));
             let reply=match recovery_runtime.and_then(|runtime|runtime.native_event_dispatcher()) {
                 Some(dispatcher)=>dispatcher.dispatch(get.clone(),&token),
                 None=>NativeEventGetReply::unavailable(&get,NativeEventGetUnavailableCode::MissingDispatcher,None,
@@ -2072,8 +2105,21 @@ fn handle_cluster_data_connection(
             let caller = authenticated_caller.as_ref().ok_or_else(|| {
                 transport_error("metadata acquisition requires an authenticated member")
             })?;
+            // Strong's first and final range metadata proofs each have a
+            // finite request budget. Only the actual enforced metadata owner
+            // can serve that budget beyond the generic listener deadline.
+            let now = Instant::now();
+            let deadline = if now < request_deadline
+                && local_open
+                    .native_destination_birth()
+                    .is_some_and(|birth| birth.writer_enforcement_version() == 1)
+            {
+                served_deadline(request_deadline, request.budget_ms, now)
+            } else {
+                request_deadline
+            };
             let cancellation =
-                CancellationToken::new(Arc::new(AtomicBool::new(false)), Some(request_deadline));
+                CancellationToken::new(Arc::new(AtomicBool::new(false)), Some(deadline));
             return provider
                 .acquire(caller, request, &cancellation)
                 .map(ClusterDataResponse::MetadataReadAcquire);
@@ -2305,17 +2351,36 @@ fn handle_cluster_data_connection(
                 });
         }
         if let ClusterDataRequest::ObserveCurrentNativeRange { request } = request.request {
-            let runtime = recovery_runtime
-                .ok_or_else(|| transport_error("native read observation runtime is not active"))?;
-            let caller = authenticated_caller.as_ref().ok_or_else(|| {
-                transport_error("native read observation requires authenticated peer")
-            })?;
-            let token =
-                CancellationToken::new(Arc::new(AtomicBool::new(false)), Some(request_deadline));
-            return runtime
-                .observe_current_native_range(caller, &request, &token)
-                .and_then(|o| o.into_reply())
-                .map(ClusterDataResponse::NativeRangeRead);
+            let dispatched = Instant::now();
+            let result = (|| {
+                let runtime = recovery_runtime.ok_or_else(|| {
+                    transport_error("native read observation runtime is not active")
+                })?;
+                let caller = authenticated_caller.as_ref().ok_or_else(|| {
+                    transport_error("native read observation requires authenticated peer")
+                })?;
+                let token = CancellationToken::new(
+                    Arc::new(AtomicBool::new(false)),
+                    Some(request_deadline),
+                );
+                runtime
+                    .observe_current_native_range(caller, &request, &token)
+                    .and_then(|o| o.into_reply())
+                    .map(ClusterDataResponse::NativeRangeRead)
+            })();
+            if result.is_err() || dispatched.elapsed() >= Duration::from_millis(100) {
+                crate::distribution_native_host::range_move_trace(dispatched, || {
+                    format!(
+                        "native read inbound dispatch node={} caller={} range={} epoch={} challenge={} budget_ms={} ok={} error={}",
+                        local_node_id, caller_node_id, request.scope.range.id,
+                        request.scope.range.epoch, request.challenge, request.budget_ms,
+                        result.is_ok(), result.as_ref().err().map_or_else(String::new, |error| {
+                            error.to_string().lines().next().unwrap_or_default().chars().take(140).collect()
+                        }),
+                    )
+                });
+            }
+            return result;
         }
         if let ClusterDataRequest::ObserveNativeCompletion { request } = request.request {
             let runtime = recovery_runtime
@@ -2329,16 +2394,41 @@ fn handle_cluster_data_connection(
                 .observe_native_completion(caller, &request, &token)
                 .map(|o| ClusterDataResponse::NativeCompletion(o.into_reply()));
         }
-        dispatch_cluster_data_request(
-            service,
-            control_store,
-            metadata_consensus,
-            metadata_distribution_store,
-            topology,
-            &caller_node_id,
-            request.request,
-            Some(&local_open),
-        )
+        let native_append_route = match &request.request {
+            ClusterDataRequest::ApplicationEvent(event)
+                if local_writer_enforcement_version == 1
+                    && matches!(
+                        &event.operation,
+                        crate::ClusterEventOperation::Append { .. }
+                    ) =>
+            {
+                Some((event.range_id, event.range_epoch))
+            }
+            _ => None,
+        };
+        let dispatch = || {
+            dispatch_cluster_data_request(
+                service,
+                control_store,
+                metadata_consensus,
+                metadata_distribution_store,
+                topology,
+                &caller_node_id,
+                request.request,
+                Some(&local_open),
+            )
+        };
+        if let Some((range, epoch)) = native_append_route {
+            crate::distribution_events::append_trace::observe(
+                &caller_node_id,
+                request_id,
+                range,
+                epoch,
+                dispatch,
+            )
+        } else {
+            dispatch()
+        }
     })();
     #[cfg(test)]
     if suppress_actual_completion_reply.get() {
@@ -2504,6 +2594,7 @@ fn require_local_schema_compatibility(
             return Ok(());
         };
         let node_id = service.lock().node_id().clone();
+        crate::distribution_events::append_trace::checkpoint("schema_identity_latch");
         let pending_target = topology
             .nodes
             .get(&range.leader)
@@ -2545,6 +2636,7 @@ fn require_local_schema_compatibility(
         )));
     }
     let service = service.lock();
+    crate::distribution_events::append_trace::checkpoint("schema_policy_latch");
     if !service.schema_compatibility_allows(&required, pending_target.as_deref()) {
         return Err(transport_error(format!(
             "range {range_id} schema fence rejected node {node_id}: required active {required}, pending {}, local verified {}",
@@ -2745,6 +2837,7 @@ fn dispatch_cluster_data_request(
 ) -> Result<ClusterDataResponse> {
     if let Some(range_id) = request.range_id_for_schema_fence() {
         require_local_schema_compatibility(service, published_topology, range_id)?;
+        crate::distribution_events::append_trace::checkpoint("schema_fence");
     }
     match request {
         ClusterDataRequest::Ping => Ok(ClusterDataResponse::Pong),
@@ -2786,6 +2879,7 @@ fn dispatch_cluster_data_request(
                     service.listener_open_guard(),
                 )
             };
+            crate::distribution_events::append_trace::checkpoint("service_latch");
             let range = {
                 let topology = published_topology.read_recursive();
                 topology
@@ -2798,6 +2892,7 @@ fn dispatch_cluster_data_request(
                         transport_error("event route is stale or this node is not its leader")
                     })?
             };
+            crate::distribution_events::append_trace::checkpoint("route");
             // Test span owns no DB/service guard and is declared BEFORE the
             // actual DB borrow so its Drop observes normal APP cleanup exit.
             #[cfg(test)]
@@ -2805,12 +2900,14 @@ fn dispatch_cluster_data_request(
                 .read()
                 .test_begin_native_origin_app_span(range.id, &request.operation);
             let database = db.read();
+            crate::distribution_events::append_trace::checkpoint("db_latch");
             actual_open.require_database(&database)?;
             let result = crate::distribution_events::execute_cluster_event(
                 &database,
                 &range,
                 request.operation,
             );
+            crate::distribution_events::append_trace::checkpoint("transaction");
             #[cfg(test)]
             if let Some(span) = &native_fault_span {
                 span.note_result(&result);
@@ -5212,7 +5309,7 @@ impl TcpClusterRelocationTransport {
         )?;
         match response {
             ClusterDataResponse::MetadataReadAcquire(response) => {
-                MetadataReadObservation::from_transport(
+                let observation = MetadataReadObservation::from_transport(
                     &request,
                     &self.cluster_id,
                     metadata_leader,
@@ -5220,7 +5317,9 @@ impl TcpClusterRelocationTransport {
                     response,
                     deadline,
                     request_started,
-                )
+                )?;
+                cancellation.check()?;
+                Ok(observation)
             }
             response => Err(unexpected_response("fresh metadata acquisition", response)),
         }
@@ -5640,9 +5739,21 @@ impl TcpClusterRelocationTransport {
     /// deadline, or for a request the receiver serves for its own budget
     /// (see `served_budget`) that budget and a margin for the reply, so a
     /// member that completes its work inside its budget is heard.
-    fn network_wait(&self, request: &ClusterDataRequest) -> Duration {
+    fn network_wait(&self, request: &ClusterDataRequest, destination: &ClusterNodeId) -> Duration {
+        // A committed birth selects the client's wait policy only. The
+        // receiver still independently checks its actual open and birth.
+        let enforced_metadata_destination =
+            matches!(request, ClusterDataRequest::MetadataReadAcquire { .. })
+                && self.topology.try_read().is_some_and(|topology| {
+                    topology
+                        .nodes
+                        .get(destination)
+                        .and_then(|node| node.native_store_birth_v1.as_ref())
+                        .is_some_and(|birth| birth.writer_enforcement_version() == 1)
+                });
         let network = Duration::from_millis(self.config.io_timeout_ms);
-        served_budget(request).map_or(network, |budget| network.max(budget + SERVED_REPLY_MARGIN))
+        served_budget(request, enforced_metadata_destination)
+            .map_or(network, |budget| network.max(budget + SERVED_REPLY_MARGIN))
     }
 
     fn call_with_native_destination_cancellable(
@@ -5712,7 +5823,7 @@ impl TcpClusterRelocationTransport {
         };
         // Diagnostic IO consumes the same network/caller window; it cannot
         // move the original connect/read deadline into the future.
-        let network_deadline = Instant::now() + self.network_wait(&request);
+        let network_deadline = Instant::now() + self.network_wait(&request, destination_node_id);
         let deadline = cancellation
             .deadline()
             .map_or(network_deadline, |parent| parent.min(network_deadline));
@@ -5820,7 +5931,7 @@ impl TcpClusterRelocationTransport {
                     | ClusterDataRequest::RecoveryApplyHistorical { .. }
             );
         let network_deadline = observed_network_deadline
-            .unwrap_or_else(|| Instant::now() + self.network_wait(&request));
+            .unwrap_or_else(|| Instant::now() + self.network_wait(&request, destination_node_id));
         let deadline = cancellation
             .deadline()
             .map_or(network_deadline, |parent| parent.min(network_deadline));
@@ -6918,6 +7029,85 @@ impl ClusterRelocationTransport for TcpClusterRelocationTransport {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn native_read_own_budget_is_limited_to_strong_and_enforced_metadata() {
+        use crate::distribution_native_read::{NativeEventGetRequest, NativeEventReadMode};
+        let mut get = NativeEventGetRequest {
+            version: 1,
+            mode: NativeEventReadMode::Strong,
+            business_request_id: Uuid::new_v4(),
+            challenge: Uuid::new_v4(),
+            range_id: RangeId::new(1).unwrap(),
+            range_epoch: 1,
+            namespace: "items".into(),
+            key: "key".into(),
+            budget_ms: 5_000,
+        };
+        let metadata = ClusterDataRequest::MetadataReadAcquire {
+            request: MetadataReadAcquireRequest {
+                protocol_version: METADATA_READ_ACQUISITION_PROTOCOL_VERSION,
+                acquisition_id: Uuid::new_v4(),
+                read_request_id: get.business_request_id,
+                requester_node_id: ClusterNodeId::new("n1").unwrap(),
+                requester_incarnation: 1,
+                range_id: get.range_id,
+                range_epoch: 1,
+                budget_ms: 4_000,
+            },
+        };
+        assert_eq!(
+            served_budget(&ClusterDataRequest::NativeEventGet(get.clone()), false),
+            Some(Duration::from_secs(5))
+        );
+        get.mode = NativeEventReadMode::DeploymentDefault;
+        assert_eq!(
+            served_budget(&ClusterDataRequest::NativeEventGet(get.clone()), true),
+            None
+        );
+        assert_eq!(
+            served_budget(
+                &ClusterDataRequest::ApplicationEvent(get.legacy_request()),
+                true
+            ),
+            None
+        );
+        assert_eq!(served_budget(&metadata, false), None);
+        assert_eq!(served_budget(&metadata, true), Some(Duration::from_secs(4)));
+        assert_eq!(served_budget(&ClusterDataRequest::Ping, true), None);
+    }
+
+    #[test]
+    fn strong_served_window_reserves_reply_margin_and_obeys_short_parent() {
+        use crate::distribution_native_read::{NativeEventGetRequest, NativeEventReadMode};
+        let now = Instant::now();
+        let network = now + Duration::from_secs(2);
+        let served = served_deadline(network, 5_000, now);
+        let served_work = Duration::from_secs(5) - SERVED_REPLY_MARGIN;
+        assert_eq!(served, now + served_work);
+        assert_eq!(served_deadline(network, 10_000, now), served);
+        assert_eq!(served_deadline(network, 290, now), network);
+        let long_network = now + Duration::from_secs(30);
+        assert_eq!(served_deadline(long_network, 5_000, now), long_network);
+
+        let get = NativeEventGetRequest {
+            version: 1,
+            mode: NativeEventReadMode::Strong,
+            business_request_id: Uuid::new_v4(),
+            challenge: Uuid::new_v4(),
+            range_id: RangeId::new(1).unwrap(),
+            range_epoch: 1,
+            namespace: "items".into(),
+            key: "key".into(),
+            budget_ms: 5_000,
+        };
+        let short = Instant::now() + Duration::from_secs(3);
+        let parent = CancellationToken::new(Arc::new(AtomicBool::new(false)), Some(short));
+        let child = get.cancellation(&parent).unwrap();
+        assert_eq!(child.deadline(), Some(short));
+        parent.cancel();
+        assert!(child.check().is_err());
+    }
 
     #[test]
     fn native_preflight_binds_actual_envelope_and_refuses_small_frame_without_io() {

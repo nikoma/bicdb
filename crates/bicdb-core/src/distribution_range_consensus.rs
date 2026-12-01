@@ -148,9 +148,9 @@ pub(crate) use image_install_fence::{
 };
 use recovery_state::RecoveryFenceRecord;
 pub(crate) use recovery_state::{
-    HistoricalRangeCertification, RecoveryFenceScope, RecoveryImageInstallSessionObservation,
-    RecoveryLocalHistoricalApplyObservation, RecoveryResolvedCatalogObservation,
-    UnfinishedNormalRecoveryV1,
+    FencedJointHistorical, HistoricalRangeCertification, RecoveryFenceScope,
+    RecoveryImageInstallSessionObservation, RecoveryLocalHistoricalApplyObservation,
+    RecoveryResolvedCatalogObservation, UnfinishedNormalRecoveryV1,
 };
 
 mod native_limits;
@@ -889,7 +889,7 @@ pub struct RangeWriteStore {
     catalogue_loaded_at_open: bool,
     #[cfg(test)]
     test_native_commit_write_error_once: bool,
-    native_activated_opens: BTreeMap<RangeId, crate::db::NativeActivatedOpenGuard>,
+    native_activated_opens: BTreeMap<RangeId, Arc<crate::db::NativeActivatedOpenGuard>>,
     native_joint_activated_opens: BTreeMap<RangeId, Arc<crate::db::NativeJointActivatedOpenGuard>>,
     native_writer_host: Option<std::sync::Weak<crate::db::NativeWriterHostState>>,
     #[cfg(feature = "tls-replication")]
@@ -2933,6 +2933,30 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         Ok(completed)
     }
 
+    /// Resume ordinary leadership after the actual native abort session
+    /// activated this exact range. The normal prefix and tail proofs still
+    /// run before the epoch is marked recovered.
+    pub(crate) fn recover_exact_native_leadership(&self, range: &RangeDescriptor) -> Result<()> {
+        self.require_expected_native_recovery_store()?;
+        if !self.native_image_mode || range.leader != self.local_node_id {
+            return Err(range_write_error(
+                "exact recovery requires local native leadership",
+            ));
+        }
+        self.recover_one_range_leadership(range)?;
+        let topology = self.topology.read_recursive();
+        if topology.range_by_id(range.id).is_none_or(|current| {
+            crate::distribution_native_read::canonical_range(current)
+                != crate::distribution_native_read::canonical_range(range)
+        }) {
+            return Err(range_write_error(
+                "exact native leadership changed during recovery",
+            ));
+        }
+        self.recovered_epochs.lock().insert(range.id, range.epoch);
+        Ok(())
+    }
+
     fn recover_one_range_leadership(&self, range: &RangeDescriptor) -> Result<()> {
         self.require_local_schema_compatibility(range)?;
         let mutation = self.range_mutations.try_enter(range.id)?;
@@ -3589,6 +3613,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         admission_rejection: &mut Option<NativeAdmissionRejection>,
     ) -> Result<CommitAdmissionTicket> {
         self.require_expected_native_database(database)?;
+        crate::distribution_events::append_trace::checkpoint("admission");
         let native_database = match (self.native_image_mode, database) {
             (false, None) => None,
             (false, Some(database)) if !database.native_range_image_birth_present() => None,
@@ -3613,6 +3638,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         if let Some(database) = native_database {
             self.require_native_writer_host_context(database, &range)?;
         }
+        crate::distribution_events::append_trace::checkpoint("writer_policy");
         self.require_recovered_epoch(&range)?;
         let mut reservation = if native_database.is_some() {
             // Native callbacks may borrow an actual outer DB.write guard.
@@ -3634,7 +3660,14 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         };
         // A waiting writer must not enter native mutation admission while an
         // actual point read holds this same logical range reservation.
-        let mutation = self.range_mutations.try_enter(range.id)?;
+        let native_app = native_database.is_some()
+            && matches!(intent.mutations.as_slice(), [mutation]
+                if mutation.collection == crate::distribution_events::CLUSTER_EVENTS_COLLECTION);
+        let mutation = if native_app {
+            self.range_mutations.try_enter_native_origin(range.id)?
+        } else {
+            self.range_mutations.try_enter(range.id)?
+        };
         let authority = &RangeMutationAuthority::Mutation(&mutation);
         let voters = range
             .replicas
@@ -3664,7 +3697,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
                 intent,
             )?
         };
-        let native_plan = if let Some(database) = native_database {
+        let native_admission = if let Some(database) = native_database {
             let topology = self.topology.read_recursive();
             let bootstrap = topology.range_image_bootstrap_id.ok_or_else(|| {
                 range_write_error("native admission has no committed bootstrap domain")
@@ -3686,40 +3719,46 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
             plan.validate_native_base(&lineage)?;
             self.transport
                 .validate_native_origin_pre_admission(&voters, &command, &plan)?;
-            Some(plan)
+            Some((database, plan, lineage))
         } else {
             None
         };
-        let native_abort_attempt = if let Some(database) = native_database {
+        crate::distribution_events::append_trace::checkpoint("origin_plan");
+        let (native_abort_attempt, prefetched_status) = if let Some((database, _, lineage)) =
+            &native_admission
+        {
             if database.native_abort_catalogue_store_id()?.is_some() {
-                let started = self
-                    .local_service
-                    .lock()
-                    .begin_native_abort_attempt(database, &range, &command, authority);
+                let (started, status) =
+                    self.with_prefetched_native_origin_status(&range, &voters, lineage, || {
+                        self.local_service
+                            .lock()
+                            .begin_native_abort_attempt(database, &range, &command, authority)
+                    });
                 match started {
-                    Ok(attempt) => Some(attempt),
+                    Ok(attempt) => (Some(attempt), status),
                     Err(error) => {
                         // The protected writer-start may already be durable.
                         // Hold the actual lease through Core cleanup, without
                         // inventing a prepare-only/no-effect receipt.
                         self.recovered_epochs.lock().remove(&range.id);
                         return Err(self.retain_native_uncertain_admission(
-                            &command, mutation, admission_rejection,
-                            BicDbError::CommitOutcomeUnknown {
-                                sequence: None,
-                                transaction_id: Some(command.transaction_id),
-                                incarnation: self.local_incarnation.clone(),
-                                detail: format!("range {} command {} writer-start publication is uncertain before Prepare: {error}; protected controls require recovery", range.id, command.command_id),
-                            },
-                        ));
+                                &command, mutation, admission_rejection,
+                                BicDbError::CommitOutcomeUnknown {
+                                    sequence: None,
+                                    transaction_id: Some(command.transaction_id),
+                                    incarnation: self.local_incarnation.clone(),
+                                    detail: format!("range {} command {} writer-start publication is uncertain before Prepare: {error}; protected controls require recovery", range.id, command.command_id),
+                                },
+                            ));
                     }
                 }
             } else {
-                None
+                (None, BTreeMap::new())
             }
         } else {
-            None
+            (None, BTreeMap::new())
         };
+        let prefetched_status = Mutex::new(prefetched_status);
         #[cfg(test)]
         if native_database.is_some()
             && native_abort::test_take_native_admission_stop(
@@ -3740,6 +3779,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
                 },
             ));
         }
+        crate::distribution_events::append_trace::checkpoint("writer_start");
         let local_prepare = self.local_service.lock().prepare_range_write_with_mutation(
             &range,
             &self.local_node_id,
@@ -3776,6 +3816,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
             ));
         }
 
+        crate::distribution_events::append_trace::checkpoint("local_prepare");
         let quorum = voters.len() / 2 + 1;
         let mut prepared = 1usize;
         let mut prepared_nodes = Vec::new();
@@ -3800,8 +3841,9 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         // its actual Prepare. Nothing is counted here.
         let contact = |voter: &ClusterNodeId| -> (Result<()>, Option<Result<RangeWriteAck>>) {
             let repair_started = Instant::now();
-            let repaired = if let Some(database) = native_database {
-                self.repair_native_voter(database, &range, voter, authority)
+            let repaired = if let Some((database, _, lineage)) = &native_admission {
+                let prefetched = prefetched_status.lock().remove(voter);
+                self.repair_native_voter(database, &range, voter, authority, lineage, prefetched)
             } else {
                 self.repair_voter(&range, voter)
             };
@@ -3826,9 +3868,20 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
                     }
                 }
             }
+            let prepare_started = Instant::now();
             let prepare = repaired
                 .is_ok()
                 .then(|| transport.prepare_range_write(voter, &command));
+            if native_database.is_some() && repair_started.elapsed() >= Duration::from_millis(100) {
+                crate::distribution_native_host::range_move_trace(repair_started, || {
+                    format!(
+                        "native append voter={} range={} epoch={} index={} repair_ms={} repair_ok={} prepare_ms={} prepare_ok={:?}",
+                        voter, range.id, range.epoch, command.index,
+                        prepare_started.duration_since(repair_started).as_millis(), repaired.is_ok(),
+                        prepare_started.elapsed().as_millis(), prepare.as_ref().map(Result::is_ok),
+                    )
+                });
+            }
             (repaired, prepare)
         };
         let mut outcomes = voter_fan_out(&prompt_voters, concurrent_voters, &contact);
@@ -3869,6 +3922,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
             let outcome = contact(&voter);
             outcomes.push((voter, Some(outcome)));
         }
+        crate::distribution_events::append_trace::checkpoint("peer_repair_prepare");
         if prepared < quorum {
             if let Some(attempt) = native_abort_attempt {
                 self.recovered_epochs.lock().remove(&range.id);
@@ -3951,6 +4005,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
                     )
             }
         })();
+        crate::distribution_events::append_trace::checkpoint("local_commit");
         if let Err(error) = local_commit {
             if native_database.is_some() {
                 self.recovered_epochs.lock().remove(&range.id);
@@ -4005,6 +4060,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
                 }
             }
         }
+        crate::distribution_events::append_trace::checkpoint("peer_commit");
         if committed < quorum {
             if native_database.is_some() {
                 self.recovered_epochs.lock().remove(&range.id);
@@ -4056,6 +4112,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
             &command,
             authority,
         );
+        crate::distribution_events::append_trace::checkpoint("local_certify");
         if let Err(error) = local_certificate {
             if native_database.is_some() {
                 self.recovered_epochs.lock().remove(&range.id);
@@ -4087,7 +4144,8 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
                 certified_nodes.insert(voter);
             }
         }
-        let native = if let (Some(database), Some(plan)) = (native_database, native_plan) {
+        crate::distribution_events::append_trace::checkpoint("peer_certify");
+        let native = if let Some((database, plan, _)) = native_admission {
             let certificate = plan.certify(&certified_nodes).ok();
             let pending = match database.prepare_native_range_command(
                 &plan,
@@ -4108,6 +4166,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
                     }));
                 }
             };
+            crate::distribution_events::append_trace::checkpoint("native_pending");
             // A native Apply instruction is never emitted by an early ACK.
             // Actual distinct certificate quorum must already be established.
             if let Some(certificate) = &certificate {
@@ -4164,6 +4223,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         } else {
             None
         };
+        crate::distribution_events::append_trace::checkpoint("peer_apply");
         // An irrevocable certificate already exists. Continue through the
         // ordinary local WAL/receipt boundary even if certificate replies were
         // lost; the callback must report uncertainty rather than a rollback.
@@ -4190,6 +4250,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         commit_seq: u64,
         native_context: Option<(&crate::db::NativeWalApplyReceipt, &crate::BicDb)>,
     ) -> Result<()> {
+        crate::distribution_events::append_trace::checkpoint("wal_callback");
         if !ticket
             .authority
             .starts_with(&format!("range-quorum-v{RANGE_WRITE_PROTOCOL_VERSION}:"))
@@ -4270,6 +4331,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
         } else if self.native_image_mode {
             problems.push("native callback has no admitted native command journal".to_string());
         }
+        crate::distribution_events::append_trace::checkpoint("native_completion");
         if actual_native_apply_verified && !injected_stop {
             if let Err(error) = self
                 .local_service
@@ -4299,6 +4361,7 @@ impl<Transport: RangeWriteTransport> RangeWriteCoordinator<Transport> {
                 problems.push(format!("native host policy changed before ACK: {error}"));
             }
         }
+        crate::distribution_events::append_trace::checkpoint("ack_validation");
         let uncertainty = (!problems.is_empty()).then(|| problems.join("; "));
         if uncertainty.is_some() {
             // Local WAL is durable and the range decision is irrevocable. Do

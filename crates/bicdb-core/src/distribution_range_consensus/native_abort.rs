@@ -1,8 +1,11 @@
 //! Monotone writer-start/ever-Commit facts. Format alone grants no abort vote.
 use super::*;
 use crate::db::{NativeRecoveryAdmission, RangeImageBirthMember, SourceRangeImageLineage};
-use crate::distribution_consensus::MetadataRestoreActivation;
-use crate::distribution_range_recovery::RecoveryRoleAdmission;
+use crate::distribution_consensus::{MetadataRecoveryRolePurpose, MetadataRestoreActivation};
+use crate::distribution_range_mutation::{
+    ControlledFrozenMutationPermit, FrozenRangeMutationPermit,
+};
+use crate::distribution_range_recovery::{RecoveryObservationRoleAdmission, RecoveryRoleAdmission};
 
 pub(super) const NATIVE_ABORT_CATALOG_FORMAT: u32 = 15;
 const MAX_ABORT_SLOTS: usize = 4096;
@@ -662,16 +665,13 @@ impl RangeWriteStore {
         actual_native_r: u64,
         read: AbortReadValidation<'_, '_>,
     ) -> Result<()> {
-        self.require_actual_abort_catalogue(db)?;
-        if db.native_abort_catalogue_store_id()?.is_none() {
+        // Compare the Store against the very observation used to read the
+        // slots and promises. Entry and exit each take their own observation.
+        let identity = db.observe_native_abort_slot_identity()?;
+        self.require_actual_abort_store_id(identity.as_ref().map(|identity| identity.store_id()))?;
+        let Some(identity) = identity else {
             return Ok(());
-        }
-        // Read and check the slot identity (birth, StoreID against the whole
-        // on-disk range catalogue) ONCE for this check: each slot and promise
-        // record below is still read and validated against it. Re-reading the
-        // catalogue per slot made every Strong read probe quadratic in the
-        // writes this node ever prepared.
-        let identity = db.native_abort_slot_identity()?;
+        };
         let actual = db.native_abort_slot_inventory_for(&identity)?;
         let actual = actual
             .iter()
@@ -741,7 +741,9 @@ impl RangeWriteStore {
         Ok(())
     }
     pub(crate) fn require_actual_abort_catalogue(&self, database: &crate::BicDb) -> Result<()> {
-        let actual = database.native_abort_catalogue_store_id()?;
+        self.require_actual_abort_store_id(database.native_abort_catalogue_store_id()?)
+    }
+    fn require_actual_abort_store_id(&self, actual: Option<Uuid>) -> Result<()> {
         if actual
             != self
                 .catalog
@@ -800,6 +802,7 @@ impl RangeWriteStore {
         &mut self,
         database: &crate::BicDb,
         native: &NativeRecoveryAdmission,
+        source: &SourceRangeImageLineage,
         range: &RangeDescriptor,
         command: &RangeWriteCommand,
         authority: &RangeMutationAuthority<'_>,
@@ -829,8 +832,10 @@ impl RangeWriteStore {
                 "native abort start actual identity/command differs",
             ));
         }
-        let source = database.current_native_range_source_lineage(range.id)?;
-        let domain = NativeAbortDomain::from_source(&source, range)?;
+        // The same service prepared this actual no-Pending lineage. The
+        // protected writer-start revalidates the full contract and directly
+        // checks for Pending under the journal before it publishes.
+        let domain = NativeAbortDomain::from_source(source, range)?;
         let progress = self.progress(range.id);
         if progress.last_index != source.range_index()
             || progress.resolved_through != source.range_index()
@@ -844,10 +849,6 @@ impl RangeWriteStore {
                 "untracked/unfinished slots cannot acquire an abort writer-start fence",
             ));
         }
-        database.validate_native_abort_start_history(
-            &source,
-            self.catalog.ranges.get(&range.id).map(|r| &r.entries),
-        )?;
         if let Some(existing) = self
             .catalog
             .native_abort_protocol
@@ -876,7 +877,14 @@ impl RangeWriteStore {
                 "abort format upgrade cannot invalidate another legacy image intent",
             ));
         }
-        database.start_native_abort_slot(command, &domain, &source, range, authority)?;
+        database.start_native_abort_slot(
+            command,
+            &domain,
+            source,
+            range,
+            self.catalog.ranges.get(&range.id).map(|r| &r.entries),
+            authority,
+        )?;
         crate::format::enable_native_abort_history(&self.root)?;
         self.catalog.format_version = self.catalog.format_version.max(NATIVE_ABORT_CATALOG_FORMAT);
         self.catalog
@@ -1178,27 +1186,251 @@ impl LocalAbortPromise {
         (self.reply, self.cancellation)
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JointAbortRole {
+    Observer(Uuid),
+    Mutation(Uuid),
+}
+
+/// Same-call protected abort fact. Minted only from an actual Active fence,
+/// live role, original writer and runtime-owned freeze before Controlled work.
+pub(crate) struct FencedNativeJointAbort<'a> {
+    database: &'a crate::BicDb,
+    frozen: &'a FrozenRangeMutationPermit,
+    scope: &'a RecoveryFenceScope,
+    index: u64,
+    role: JointAbortRole,
+    store_open: Uuid,
+    fact: crate::db::NativeCurrentJointRecoveryDomain,
+}
+impl FencedNativeJointAbort<'_> {
+    pub(crate) fn data(&self) -> &crate::distribution_range_handoff::NativeJointDecisionData {
+        self.fact.data()
+    }
+
+    fn require_identity(
+        &self,
+        db: &crate::BicDb,
+        scope: &RecoveryFenceScope,
+        index: u64,
+        role: JointAbortRole,
+        range: &RangeDescriptor,
+    ) -> Result<()> {
+        if !std::ptr::eq(self.database, db)
+            || self.scope != scope
+            || self.index != index
+            || self.role != role
+            || scope.freeze_owner()? != self.frozen.owner()
+        {
+            return Err(range_write_error(
+                "fenced joint Abort proof changed DB/role/scope/slot",
+            ));
+        }
+        let writer = self
+            .fact
+            .original_writer()
+            .upgrade()
+            .ok_or_else(|| range_write_error("fenced joint Abort original writer ended"))?;
+        writer.require_store(db.data_path(), self.store_open)?;
+        #[cfg(feature = "tls-replication")]
+        {
+            let _ = range;
+            db.borrow_original_native_writer_identity(writer)?;
+        }
+        #[cfg(not(feature = "tls-replication"))]
+        writer.require_database(db, range)?;
+        Ok(())
+    }
+
+    pub(crate) fn require_observer(
+        &self,
+        db: &crate::BicDb,
+        role: &RecoveryObservationRoleAdmission,
+        request: &crate::distribution_range_recovery::NativeAbortRequest,
+    ) -> Result<()> {
+        role.require_scope(&request.scope)?;
+        self.require_identity(
+            db,
+            &request.scope,
+            request.range_index,
+            JointAbortRole::Observer(role.metadata_context_id()),
+            role.current_range(),
+        )?;
+        db.range_mutation_gate()
+            .validate_quiescent_frozen(request.scope.range_id, self.frozen)
+    }
+
+    pub(crate) fn require_mutation(
+        &self,
+        db: &crate::BicDb,
+        role: &RecoveryRoleAdmission,
+        scope: &RecoveryFenceScope,
+        index: u64,
+        authority: &RangeMutationAuthority<'_>,
+    ) -> Result<()> {
+        scope.require_role(role)?;
+        self.require_identity(
+            db,
+            scope,
+            index,
+            JointAbortRole::Mutation(role.context_id()),
+            role.current_range(),
+        )?;
+        let RangeMutationAuthority::Controlled(controlled) = authority else {
+            return Err(range_write_error(
+                "fenced joint Abort requires its actual Controlled lease",
+            ));
+        };
+        let gate = db.range_mutation_gate();
+        gate.validate_frozen(scope.range_id, self.frozen)?;
+        gate.validate_controlled(scope.range_id, controlled)
+    }
+}
+
 impl RangeWriteStore {
+    fn observe_fenced_joint_abort<'a>(
+        &self,
+        db: &'a crate::BicDb,
+        scope: &'a RecoveryFenceScope,
+        frozen: &'a FrozenRangeMutationPermit,
+        index: u64,
+        role: JointAbortRole,
+        parent: &CancellationToken,
+    ) -> Result<FencedNativeJointAbort<'a>> {
+        self.require_durable_recovery_catalog()?;
+        self.require_active_recovery_scope_record(scope)?;
+        let fact = self.require_fenced_current_joint_scope_domain(db, scope, frozen, parent)?;
+        if index <= fact.data().range_index() {
+            return Err(range_write_error(
+                "new joint NoData cannot reinterpret original closed slots",
+            ));
+        }
+        Ok(FencedNativeJointAbort {
+            database: db,
+            frozen,
+            scope,
+            index,
+            role,
+            store_open: self.open_id,
+            fact,
+        })
+    }
+
+    pub(crate) fn prepare_joint_abort_mutation<'a>(
+        &self,
+        db: &'a crate::BicDb,
+        role: &RecoveryRoleAdmission,
+        request: &'a crate::distribution_range_recovery::NativeAbortRequest,
+        frozen: &'a FrozenRangeMutationPermit,
+        parent: &CancellationToken,
+    ) -> Result<Option<FencedNativeJointAbort<'a>>> {
+        if !matches!(
+            request.scope.purpose,
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            return Ok(None);
+        }
+        request.scope.require_role(role)?;
+        let fact = self.observe_fenced_joint_abort(
+            db,
+            &request.scope,
+            frozen,
+            request.range_index,
+            JointAbortRole::Mutation(role.context_id()),
+            parent,
+        )?;
+        fact.fact.require_role(role)?;
+        parent.check()?;
+        Ok(Some(fact))
+    }
+
+    fn require_abort_mutation_scope(
+        &self,
+        db: &crate::BicDb,
+        native: &NativeRecoveryAdmission,
+        role: &RecoveryRoleAdmission,
+        request: &crate::distribution_range_recovery::NativeAbortRequest,
+        joint: Option<&FencedNativeJointAbort<'_>>,
+        authority: &RangeMutationAuthority<'_>,
+    ) -> Result<()> {
+        let scope = &request.scope;
+        if !matches!(
+            scope.purpose,
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            return self.require_recovery_scope(role, native, scope);
+        }
+        let joint = joint
+            .ok_or_else(|| range_write_error("joint Abort lost its same-call fenced proof"))?;
+        joint.require_mutation(db, role, scope, request.range_index, authority)?;
+        self.require_durable_recovery_catalog()?;
+        self.require_native_catalog_durability(db.data_path())?;
+        self.require_native_writer_host_base()?;
+        self.require_no_catalogue_image_install(scope.range_id)?;
+        self.require_native_recovery_identity(role, native)?;
+        self.require_active_recovery_scope_record(scope)?;
+        if joint.store_open != self.open_id
+            || self
+                .selected_current_joint_scope(scope.range_id)?
+                .is_none_or(|saved| !saved.same_session(scope))
+            || self.catalog.recovery_fences[&scope.range_id].native_database_incarnation
+                != native.database_incarnation()
+            || self.catalog.backup_fences.contains_key(&scope.range_id)
+        {
+            return Err(range_write_error(
+                "fenced joint Abort changed actual Store/active scope",
+            ));
+        }
+        Ok(())
+    }
+
+    fn observe_abort_read_scope<'a>(
+        &self,
+        db: &'a crate::BicDb,
+        native: &NativeRecoveryAdmission,
+        role: &RecoveryObservationRoleAdmission,
+        request: &'a crate::distribution_range_recovery::NativeAbortRequest,
+        frozen: Option<&'a FrozenRangeMutationPermit>,
+        parent: &CancellationToken,
+    ) -> Result<Option<FencedNativeJointAbort<'a>>> {
+        if !matches!(
+            request.scope.purpose,
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            self.observe_fenced_recovery_history(role, native, &request.scope, None)?;
+            return Ok(None);
+        }
+        let frozen = frozen.ok_or_else(|| {
+            range_write_error("joint Abort observation requires its actual retained freeze")
+        })?;
+        self.observe_fenced_history_with_freeze(db, role, native, &request.scope, frozen, None)?;
+        self.observe_fenced_joint_abort(
+            db,
+            &request.scope,
+            frozen,
+            request.range_index,
+            JointAbortRole::Observer(role.metadata_context_id()),
+            parent,
+        )
+        .map(Some)
+    }
+
     pub(crate) fn observe_actual_abort_candidate(
         &self,
         db: &crate::BicDb,
         native: &NativeRecoveryAdmission,
         role: &crate::distribution_range_recovery::RecoveryObservationRoleAdmission,
         request: &crate::distribution_range_recovery::NativeAbortRequest,
+        frozen: Option<&FrozenRangeMutationPermit>,
         parent: &CancellationToken,
     ) -> Result<LocalAbortCandidate> {
         let cancellation = request
             .cancellation(parent)?
             .child_with_deadline(role.deadline());
-        self.observe_fenced_recovery_history(role, native, &request.scope, None)?;
-        if matches!(
-            request.scope.purpose,
-            crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
-        ) {
-            self.require_current_joint_scope_domain(db, &request.scope, &cancellation)?;
-        }
+        let joint =
+            self.observe_abort_read_scope(db, native, role, request, frozen, &cancellation)?;
         self.require_actual_abort_catalogue(db)?;
-        let record = db.observe_actual_native_no_effect(native, role, request)?;
+        let record = db.observe_actual_native_no_effect(native, role, request, joint.as_ref())?;
         let slot = self
             .catalog
             .native_abort_protocol
@@ -1215,6 +1447,9 @@ impl RangeWriteStore {
             return Err(range_write_error(
                 "actual candidate/current catalogue disagree",
             ));
+        }
+        if let Some(joint) = joint.as_ref() {
+            joint.require_observer(db, role, request)?;
         }
         cancellation.check()?;
         Ok(LocalAbortCandidate {
@@ -1242,7 +1477,8 @@ impl RangeWriteStore {
         role: &RecoveryRoleAdmission,
         request: &crate::distribution_range_recovery::NativeAbortRequest,
         candidate: &crate::distribution_range_recovery::NativeAbortCandidateObservation,
-        authority: &RangeMutationAuthority<'_>,
+        controlled: &ControlledFrozenMutationPermit,
+        joint: Option<&FencedNativeJointAbort<'_>>,
         parent: &CancellationToken,
     ) -> Result<LocalAbortPromise> {
         use crate::distribution_range_recovery::native_abort::{
@@ -1251,19 +1487,16 @@ impl RangeWriteStore {
         let cancellation = request
             .cancellation(parent)?
             .child_with_deadline(role.deadline());
-        self.require_recovery_scope(role, native, &request.scope)?;
+        let authority = &RangeMutationAuthority::Controlled(controlled);
+        self.require_abort_mutation_scope(db, native, role, request, joint, authority)?;
         self.require_actual_abort_catalogue(db)?;
         candidate.require_for_role(role, request)?;
-        if matches!(
-            role.purpose(),
-            crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
-        ) {
-            let fact = self.require_current_joint_recovery_domain(db, role)?;
-            if request.range_index <= fact.data().range_index() {
-                return Err(range_write_error(
-                    "new joint NoData cannot reinterpret original closed slots",
-                ));
-            }
+        if let Some(joint) = joint {
+            candidate.record().domain.require_protected_joint_data(
+                joint.data(),
+                &request.scope,
+                request.range_index,
+            )?;
         }
         let command = &candidate.record().command;
         let actual_slots = db.native_abort_slot_inventory()?;
@@ -1276,7 +1509,7 @@ impl RangeWriteStore {
             .get(&request.scope.range_id)
             .and_then(|r| r.entries.get(&request.range_index));
         let actual_committed =
-            db.actual_native_abort_committed_command(native, role, request.range_index)?;
+            db.actual_native_abort_committed_command(native, role, request, joint, authority)?;
         let irreversible = actual_committed.or_else(|| {
             old.filter(|s| s.ever_commit)
                 .map(|s| s.command.checksum_sha256.clone())
@@ -1311,19 +1544,27 @@ impl RangeWriteStore {
                         "absent abort slot lacks actual admitted complete writer-start history",
                     ));
                 }
-                db.start_native_abort_slot(
-                    command,
-                    &domain,
-                    &source,
-                    role.current_range(),
-                    authority,
-                )?;
+                if let Some(joint) = joint {
+                    db.start_fenced_native_abort_slot(
+                        command, &domain, &source, role, request, joint, authority,
+                    )?;
+                } else {
+                    db.start_native_abort_slot(
+                        command,
+                        &domain,
+                        &source,
+                        role.current_range(),
+                        None,
+                        authority,
+                    )?;
+                }
                 // Import the actual newly protected restrictive start. It
                 // changes neither resolved/last counters nor data rows.
                 self.reconcile_actual_abort_control(db)?;
             }
-            let promise = db
-                .persist_actual_native_abort_promise(native, role, request, candidate, authority)?;
+            let promise = db.persist_actual_native_abort_promise(
+                native, role, request, candidate, joint, authority,
+            )?;
             let slot = self
                 .catalog
                 .native_abort_protocol
@@ -1348,6 +1589,9 @@ impl RangeWriteStore {
                 original_command_sha256: promise.command_sha256,
             }
         };
+        if joint.is_some() {
+            self.require_abort_mutation_scope(db, native, role, request, joint, authority)?;
+        }
         cancellation.check()?;
         Ok(LocalAbortPromise {
             reply: NativeAbortPromiseReply {
@@ -1379,6 +1623,7 @@ impl RangeWriteStore {
         native: &NativeRecoveryAdmission,
         role: &crate::distribution_range_recovery::RecoveryObservationRoleAdmission,
         request: &crate::distribution_range_recovery::NativeAbortRequest,
+        frozen: Option<&FrozenRangeMutationPermit>,
         parent: &CancellationToken,
     ) -> Result<LocalAbortPromise> {
         use crate::distribution_range_recovery::native_abort::{
@@ -1387,13 +1632,8 @@ impl RangeWriteStore {
         let cancellation = request
             .cancellation(parent)?
             .child_with_deadline(role.deadline());
-        self.observe_fenced_recovery_history(role, native, &request.scope, None)?;
-        if matches!(
-            request.scope.purpose,
-            crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
-        ) {
-            self.require_current_joint_scope_domain(db, &request.scope, &cancellation)?;
-        }
+        let joint =
+            self.observe_abort_read_scope(db, native, role, request, frozen, &cancellation)?;
         self.require_actual_abort_catalogue(db)?;
         if native.abort_protocol_version() != 1 || native.writer_enforcement_version() != 1 {
             return Err(range_write_error(
@@ -1406,7 +1646,7 @@ impl RangeWriteStore {
             )
         })?;
         let (promise, actual_slot) =
-            db.observe_native_abort_promise_for_observer(native, role, request)?;
+            db.observe_native_abort_promise_for_observer(native, role, request, joint.as_ref())?;
         let slot = self
             .catalog
             .native_abort_protocol
@@ -1456,6 +1696,9 @@ impl RangeWriteStore {
                 "readonly abort vote contradicts a retained irreversible decision",
             ));
         }
+        if let Some(joint) = joint.as_ref() {
+            joint.require_observer(db, role, request)?;
+        }
         cancellation.check()?;
         Ok(LocalAbortPromise {
             reply: NativeAbortPromiseReply {
@@ -1488,28 +1731,29 @@ impl RangeWriteStore {
         native: &NativeRecoveryAdmission,
         role: &RecoveryRoleAdmission,
         quorum: &crate::distribution_range_recovery::NativeAbortQuorum,
+        joint: Option<&FencedNativeJointAbort<'_>>,
+        authority: &RangeMutationAuthority<'_>,
     ) -> Result<()> {
         quorum.require_recipient_role(role)?;
-        self.require_recovery_scope(role, native, &quorum.request().scope)?;
+        self.require_abort_mutation_scope(db, native, role, quorum.request(), joint, authority)?;
         self.require_actual_abort_catalogue(db)?;
         quorum.candidate().record().domain.require_role(role)?;
-        let current_joint = matches!(
-            role.purpose(),
-            crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
-        );
-        if current_joint {
-            let fact = self.require_current_joint_recovery_domain(db, role)?;
-            if quorum.request().range_index <= fact.data().range_index() {
-                return Err(range_write_error(
-                    "new joint NoData cannot resolve an original-domain slot",
-                ));
-            }
+        if let Some(joint) = joint {
+            quorum
+                .candidate()
+                .record()
+                .domain
+                .require_protected_joint_data(
+                    joint.data(),
+                    &quorum.request().scope,
+                    quorum.request().range_index,
+                )?;
         }
         if self
             .catalog
             .handoff_promises
             .contains_key(&role.current_range().id)
-            && !current_joint
+            && joint.is_none()
             || self
                 .catalog
                 .backup_fences
@@ -1543,8 +1787,11 @@ impl RangeWriteStore {
         role: &RecoveryRoleAdmission,
         quorum: &crate::distribution_range_recovery::NativeAbortQuorum,
         receipt: &crate::db::NativeRecoveryAbortedReceipt,
+        joint: Option<&FencedNativeJointAbort<'_>>,
+        controlled: &ControlledFrozenMutationPermit,
     ) -> Result<()> {
-        self.preflight_native_abort_publication(db, native, role, quorum)?;
+        let authority = &RangeMutationAuthority::Controlled(controlled);
+        self.preflight_native_abort_publication(db, native, role, quorum, joint, authority)?;
         receipt.require_current(db, role)?;
         let command = &quorum.candidate().record().command;
         if receipt.range_id() != command.range_id || receipt.range_index() != command.index {
@@ -1608,7 +1855,19 @@ impl RangeWriteStore {
                 range_write_error("actual native abort has no permanent slot control")
             })?;
         slot.resolved_native_receipt_sha256 = Some(receipt.decision_sha256().into());
-        self.persist_recovery_catalog()
+        self.persist_recovery_catalog()?;
+        if joint.is_some() {
+            self.require_abort_mutation_scope(
+                db,
+                native,
+                role,
+                quorum.request(),
+                joint,
+                authority,
+            )?;
+            receipt.require_current(db, role)?;
+        }
+        Ok(())
     }
 }
 
@@ -1675,6 +1934,52 @@ pub(crate) fn test_hot_recovery_frozen(range: RangeId) -> bool {
 pub(crate) fn test_thaw_hot_recovery() {
     *TEST_FREEZE_HOT_RECOVERY_AFTER_STOP.lock().unwrap() = None;
 }
+
+#[cfg(test)]
+static TEST_RETAINED_HOT_PUBLISH: std::sync::Mutex<BTreeMap<(Uuid, RangeId), bool>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) struct TestRetainedHotPublish((Uuid, RangeId));
+
+#[cfg(test)]
+impl TestRetainedHotPublish {
+    pub(crate) fn new(bootstrap: Uuid, range: RangeId) -> Self {
+        let key = (bootstrap, range);
+        assert!(TEST_RETAINED_HOT_PUBLISH
+            .lock()
+            .unwrap()
+            .insert(key, false)
+            .is_none());
+        Self(key)
+    }
+
+    pub(crate) fn reached_fully_activated_publish(&self) -> bool {
+        TEST_RETAINED_HOT_PUBLISH.lock().unwrap()[&self.0]
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestRetainedHotPublish {
+    fn drop(&mut self) {
+        TEST_RETAINED_HOT_PUBLISH.lock().unwrap().remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_hold_retained_hot_publish(
+    bootstrap: Uuid,
+    range: RangeId,
+    fully_activated: bool,
+) -> bool {
+    let mut retained = TEST_RETAINED_HOT_PUBLISH.lock().unwrap();
+    if let Some(reached) = retained.get_mut(&(bootstrap, range)) {
+        *reached |= fully_activated;
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 pub(crate) fn test_native_admission_stop_armed() -> bool {
     TEST_NATIVE_ADMISSION_STOP.lock().unwrap().is_some()

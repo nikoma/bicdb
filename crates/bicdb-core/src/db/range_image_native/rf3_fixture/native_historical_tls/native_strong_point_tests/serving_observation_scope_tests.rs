@@ -259,6 +259,42 @@ fn native_serving_observation_scope_actual_missing_middle_history_refused() {
     negative(Cut::MiddleHistory);
 }
 #[test]
+fn native_serving_observation_scope_refuses_catalogue_removed_after_entry() {
+    let (fixture, range) = seed();
+    let before = snapshot(&fixture, &range);
+    let parent = token();
+    let request = round(&fixture, &range, &parent).request().clone();
+    let path = fixture.native.databases[&node("n0")]
+        .read()
+        .data_path()
+        .join(crate::distribution_range_consensus::DEFAULT_RANGE_WRITE_LOG);
+    let saved = path.with_extension("held-through-read-scope-test");
+    assert!(!saved.exists());
+    let (cut_path, cut_saved) = (path.clone(), saved.clone());
+    let service = fixture.native.services[&node("n0")].lock();
+    let result = BicDb::test_with_native_serving_read_scope_cut(
+        move |_| {
+            std::fs::rename(&cut_path, &cut_saved)?;
+            Ok(())
+        },
+        || service.observe_current_native_range(&request, &parent),
+    );
+    assert!(
+        saved.is_file(),
+        "the completed entry reached the actual scope cut"
+    );
+    std::fs::rename(&saved, &path).unwrap();
+    drop(service);
+    parent.check().unwrap();
+    let error = result.unwrap_err();
+    assert!(
+        matches!(error, crate::BicDbError::NativeRangeCatalogueCustodyMissing),
+        "{error}"
+    );
+    assert_eq!(snapshot(&fixture, &range), before);
+}
+
+#[test]
 fn native_serving_observation_scope_actual_tls_reply_and_fresh_finish() {
     let (fixture, range) = seed();
     let before = snapshot(&fixture, &range);

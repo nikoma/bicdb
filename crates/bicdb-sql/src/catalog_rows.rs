@@ -4379,6 +4379,7 @@ pub(crate) fn filter_catalog_rows_for_role(
     Ok(kept)
 }
 
+/// Generated-column usage is restricted to enabled table owners.
 /// `information_schema.views` and `information_schema.triggers` list only
 /// relations the role can use, as PostgreSQL's views do: a view the role owns
 /// or holds any privilege on (its definition only to the owner), and triggers
@@ -4416,6 +4417,7 @@ pub(crate) fn filter_information_schema_rows_for_role(
             .collect());
     }
     let (schema_column, name_column, privileges): (_, _, &[&str]) = match table {
+        "information_schema.column_column_usage" => ("table_schema", "table_name", &[]),
         "information_schema.views" => (
             "table_schema",
             "table_name",

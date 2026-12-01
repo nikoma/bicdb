@@ -34,7 +34,8 @@ pub(crate) use publication::{
 pub(crate) use publication::{NativeOpenFirstWindow, OPEN_RECOVERY_FOUND_NO_ACTIVATION};
 #[cfg(all(test, feature = "tls-replication"))]
 pub(crate) use remote_publication::{
-    test_arm_bridge_second_window_fault, NativeBridgeSecondWindowFault,
+    test_arm_bridge_second_window_fault, test_take_second_window_fault,
+    NativeBridgeSecondWindowFault,
 };
 #[cfg(feature = "tls-replication")]
 pub(crate) use remote_publication::{NativeBridgeFirstWindow, RECOVERY_ONLY_FOUND_NO_BRIDGE};
@@ -694,6 +695,27 @@ impl NativeJointActivationAdmission {
             ActivationBacking::Remote(_) => true,
         }
     }
+    pub(crate) fn is_protected_remote_publication(&self) -> bool {
+        match &self.backing {
+            #[cfg(feature = "tls-replication")]
+            ActivationBacking::Remote(_) => {
+                self.fresh
+                    .native_receipt()
+                    .native_metadata_initialization_version()
+                    == 1
+            }
+            ActivationBacking::Local { .. } => false,
+        }
+    }
+    pub(crate) fn has_protected_remote_publication_window(&self) -> bool {
+        match &self.backing {
+            #[cfg(feature = "tls-replication")]
+            ActivationBacking::Remote(remote) => {
+                remote.has_first_window() && self.is_protected_remote_publication()
+            }
+            ActivationBacking::Local { .. } => false,
+        }
+    }
     pub(crate) fn require_publication_service_entry(
         &self,
         service: &ClusterDataNodeService,
@@ -730,7 +752,15 @@ impl NativeJointActivationAdmission {
         store: &crate::distribution_range_consensus::RangeWriteStore,
     ) -> Result<()> {
         self.require_live()?;
-        self.fresh.require_current_with_publication_scope(scope)?;
+        if self.has_protected_remote_publication_window() {
+            // The live admission already validated this sealed decision
+            // against the same topology. Check the request, MStore point and
+            // actual journal identity before the local preparation proof.
+            self.fresh.require_metadata_request_and_point()?;
+            scope.require_committed_identity(&self.fresh)?;
+        } else {
+            self.fresh.require_current_with_publication_scope(scope)?;
+        }
         let writer = self
             .local
             .require_local_publication_scope(scope, store, &self.fresh)?;

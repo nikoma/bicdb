@@ -3,8 +3,10 @@
 //! image or serving authority. Original command identity and current recovery
 //! authority are deliberately separate domains.
 use super::*;
+use crate::distribution_consensus::MetadataRecoveryRolePurpose;
 use crate::distribution_range_consensus::{
-    RangeWriteStore, RecoveryLocalHistoricalApplyObservation,
+    FencedJointHistorical, RangeWriteState, RangeWriteStore, RecoveryFenceScope,
+    RecoveryLocalHistoricalApplyObservation,
 };
 use crate::distribution_range_mutation::{
     ControlledFrozenMutationPermit, FrozenRangeMutationPermit,
@@ -20,6 +22,40 @@ pub(crate) struct KnownNativeRecoveryPrefix {
     lineage: SourceRangeImageLineage,
     pending: Option<PendingNativeRangeCommand>,
     catalog: RecoveryLocalHistoricalApplyObservation,
+}
+
+/// Command-bound historical floor borrowed from the frozen local origin.
+/// Unlike KnownNativeRecoveryPrefix, this predates a recovery Apply decision.
+pub(in crate::db::range_image_native) struct FrozenOwnPendingPredecessor<'a> {
+    database: &'a BicDb,
+    _store: &'a RangeWriteStore,
+    role: &'a RecoveryRoleAdmission,
+    frozen: &'a FrozenRangeMutationPermit,
+    journal: &'a NativeImageJournalGuard<'a>,
+    lineage: SourceRangeImageLineage,
+    command: crate::RangeWriteCommand,
+}
+impl FrozenOwnPendingPredecessor<'_> {
+    pub(in crate::db::range_image_native) fn command(&self) -> &crate::RangeWriteCommand {
+        &self.command
+    }
+
+    pub(in crate::db::range_image_native) fn lineage_for(
+        &self,
+        command: &crate::RangeWriteCommand,
+    ) -> Result<&SourceRangeImageLineage> {
+        self.journal.require_database(self.database)?;
+        self.role.require_live_request()?;
+        self.database
+            .range_mutations
+            .validate_quiescent_frozen(self.command.range_id, self.frozen)?;
+        if command != &self.command {
+            return Err(invalid(
+                "frozen pending proof belongs to another actual command",
+            ));
+        }
+        Ok(&self.lineage)
+    }
 }
 impl KnownNativeRecoveryPrefix {
     pub(crate) fn require_completed_decision_link(
@@ -53,6 +89,29 @@ impl KnownNativeRecoveryPrefix {
     pub(crate) fn base_members(&self) -> &BTreeMap<ClusterNodeId, RangeImageBirthMember> {
         self.lineage.base_members()
     }
+    pub(crate) fn require_joint_write_domain(
+        &self,
+        decision_sha256: &str,
+        admission: &RecoveryApplyAdmission,
+    ) -> Result<(
+        &RangeDescriptor,
+        BTreeMap<ClusterNodeId, RangeImageBirthMember>,
+    )> {
+        if self.lineage.current_joint_decision_sha256() != Some(decision_sha256)
+            || self.catalog.command_sha256() != admission.command().checksum_sha256
+            || self.catalog.command_index() != admission.command().index
+            || !self.catalog.scope().same_session(admission.scope())
+            || self.catalog.role_context_id() != admission.context_id()
+        {
+            return Err(invalid(
+                "joint historical Apply changed protected local predecessor or command",
+            ));
+        }
+        Ok((
+            self.lineage.native_write_range()?,
+            self.lineage.native_write_members()?,
+        ))
+    }
     pub(crate) fn schema_sha256(&self) -> &str {
         self.lineage.schema_sha256()
     }
@@ -81,6 +140,7 @@ fn require_current_historical_apply(
     admission: &RecoveryApplyAdmission,
     frozen: &FrozenRangeMutationPermit,
     controlled: &ControlledFrozenMutationPermit,
+    joint: Option<&FencedJointHistorical<'_>>,
 ) -> Result<RecoveryLocalHistoricalApplyObservation> {
     admission.require_live_request()?;
     admission.require_recipient_role(role)?;
@@ -102,8 +162,9 @@ fn require_current_historical_apply(
     database
         .range_mutations
         .validate_controlled(admission.command().range_id, controlled)?;
-    let observation = store.observe_local_historical_apply(database, native, role, admission)?;
-    observation.require_current(store, database, native, role, admission)?;
+    let observation = store
+        .observe_local_historical_apply(database, native, role, admission, controlled, joint)?;
+    observation.require_current(store, database, native, role, admission, controlled, joint)?;
     Ok(observation)
 }
 
@@ -141,6 +202,140 @@ fn require_completed_native_history_link(
     Ok(())
 }
 impl BicDb {
+    fn require_unowned_pending_predecessor(
+        &self,
+        pending: &PendingNativeRangeCommand,
+        lineage: &SourceRangeImageLineage,
+        command: &crate::RangeWriteCommand,
+    ) -> Result<()> {
+        pending.validate()?;
+        if pending.birth_id != lineage.birth.birth_id
+            || pending.range_id != command.range_id
+            || pending.command_id != command.command_id
+            || pending.command_checksum_sha256 != command.checksum_sha256
+            || pending.mutations_sha256
+                != crate::db::admission_mutations_sha256(&command.mutations)?
+            || pending.range_index != command.index
+            || pending.previous_index != lineage.range_index()
+            || pending.previous_receipt_sha256 != lineage.native_receipt_sha256()
+        {
+            return Err(invalid(
+                "historical native pending contradicts actual selected command/prefix",
+            ));
+        }
+        if self
+            .native_range_command_scopes
+            .try_lock()
+            .ok_or_else(|| invalid("historical native scope registry busy"))?
+            .entries
+            .contains_key(&pending.expected_local_transaction_id)
+        {
+            return Err(invalid(
+                "historical native previous local attempt still owns its scope",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Historical predecessor for an original command still pending on its
+    /// own leader. The borrowed journal pins the actual native point while
+    /// the caller compares its protected bridge and activation records.
+    /// Ordinary source, Ready and replay entry points cannot use this scope.
+    pub(in crate::db::range_image_native) fn observe_frozen_own_pending_predecessor<'a>(
+        &'a self,
+        store: &'a RangeWriteStore,
+        role: &'a RecoveryRoleAdmission,
+        scope: &RecoveryFenceScope,
+        frozen: &'a FrozenRangeMutationPermit,
+        journal: &'a NativeImageJournalGuard<'a>,
+    ) -> Result<FrozenOwnPendingPredecessor<'a>> {
+        journal.require_database(self)?;
+        scope.require_role(role)?;
+        let range = role.current_range();
+        if role.local_node_id() != &range.leader || frozen.owner() != scope.freeze_owner()? {
+            return Err(invalid(
+                "own pending predecessor requires the original leader and freeze",
+            ));
+        }
+        self.range_mutations
+            .validate_quiescent_frozen(range.id, frozen)?;
+        let native = self.native_recovery_admission(
+            role.cluster_id(),
+            role.bootstrap_id(),
+            role.local_node_id(),
+            role.local_member_incarnation(),
+        )?;
+        native.require_current(self)?;
+        store.require_native_catalog_durability(self.data_path())?;
+        store.require_actual_abort_catalogue(self)?;
+        store.require_verified_native_catalogue_custody(self.data_path())?;
+        store.require_recovery_scope_image_idle(scope, Some((self, frozen)))?;
+
+        let lineage = self.native_range_source_lineage_contract(range.id)?;
+        if !matches!(
+            role.purpose(),
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { joint_decision_sha256 }
+                if lineage.current_joint_decision_sha256() == Some(joint_decision_sha256.as_str())
+        ) || crate::distribution_native_read::canonical_range(lineage.native_write_range()?)
+            != crate::distribution_native_read::canonical_range(range)
+            || lineage.restore_activation() != role.restore_activation()
+            || Some(lineage.schema_sha256()) != role.expected_schema_sha256()
+        {
+            return Err(invalid(
+                "own pending predecessor changed protected joint domain",
+            ));
+        }
+        let pending: PendingNativeRangeCommand = self
+            .read_native_range_image_record(&pending_key(range.id))?
+            .ok_or_else(|| invalid("own pending predecessor has no native pending record"))?;
+        let probe = store.probe(range.id, range.epoch, pending.range_index)?;
+        let entry = probe
+            .entry
+            .ok_or_else(|| invalid("own pending predecessor has no durable local command"))?;
+        entry.command.validate()?;
+        let command = entry.command;
+        if probe.node_id != *role.local_node_id()
+            || probe.progress.current_epoch != range.epoch
+            || !matches!(
+                entry.state,
+                RangeWriteState::QuorumCommitted | RangeWriteState::Applied
+            )
+            || command.cluster_id != *role.cluster_id()
+            || command.range_epoch != range.epoch
+            || command.leader_node_id != range.leader
+            || pending.expected_local_transaction_id != command.transaction_id
+            || pending.recovery_attempt.is_some()
+            || pending.materialized.is_some()
+            || (
+                pending.global_image_generation,
+                pending.range_image_generation,
+            ) != self.native_range_image_generations(&lineage.birth, range.id)?
+            || !store.has_native_abort_attempt(&command)?
+            || self
+                .native_abort_slot_command(range.id, command.index)?
+                .as_ref()
+                != Some(&command)
+        {
+            return Err(invalid(
+                "own pending predecessor differs from the durable original command",
+            ));
+        }
+        self.require_unowned_pending_predecessor(&pending, &lineage, &command)?;
+        self.check_recovery_state()?;
+        self.range_mutations
+            .validate_quiescent_frozen(range.id, frozen)?;
+        role.require_live_request()?;
+        Ok(FrozenOwnPendingPredecessor {
+            database: self,
+            _store: store,
+            role,
+            frozen,
+            journal,
+            lineage,
+            command,
+        })
+    }
+
     fn require_completed_native_history_point(
         &self,
         admission: &RecoveryApplyAdmission,
@@ -159,45 +354,36 @@ impl BicDb {
         admission: &RecoveryApplyAdmission,
         frozen: &FrozenRangeMutationPermit,
         controlled: &ControlledFrozenMutationPermit,
+        joint: Option<&FencedJointHistorical<'_>>,
     ) -> Result<KnownNativeRecoveryPrefix> {
         let catalog = require_current_historical_apply(
-            self, store, native, role, admission, frozen, controlled,
+            self, store, native, role, admission, frozen, controlled, joint,
         )?;
         let _journal = self.try_native_image_journal()?;
         // This private contract producer checks actual metadata/history/UIDs,
         // but intentionally retains pending for reconciliation. Its result is
         // never returned as a public SourceLineage while pending exists.
         let lineage = self.native_range_source_lineage_contract(admission.command().range_id)?;
+        if let Some(joint) = joint {
+            let protected = joint.binding();
+            if lineage.current_joint_decision_sha256()
+                != Some(protected.joint_decision_sha256.as_str())
+                || lineage.base.checksum_sha256 != protected.physical_base_sha256
+                || lineage.history_generation() != protected.history_generation
+                || lineage.logical_genesis_sha256() != protected.logical_genesis_sha256
+                || lineage.range_index() != protected.point_index
+                || lineage.logical_history_sha256() != protected.point_history_sha256
+                || lineage.native_receipt_sha256() != protected.point_native_receipt_sha256
+            {
+                return Err(invalid(
+                    "joint historical Apply lost its exact observed local native point",
+                ));
+            }
+        }
         let pending: Option<PendingNativeRangeCommand> =
             self.read_native_range_image_record(&pending_key(admission.command().range_id))?;
         if let Some(pending) = &pending {
-            pending.validate()?;
-            let command = admission.command();
-            if pending.birth_id != lineage.birth.birth_id
-                || pending.range_id != command.range_id
-                || pending.command_id != command.command_id
-                || pending.command_checksum_sha256 != command.checksum_sha256
-                || pending.mutations_sha256
-                    != crate::db::admission_mutations_sha256(&command.mutations)?
-                || pending.range_index != command.index
-                || pending.previous_index != lineage.range_index()
-                || pending.previous_receipt_sha256 != lineage.native_receipt_sha256()
-            {
-                return Err(invalid(
-                    "historical native pending contradicts actual selected command/prefix",
-                ));
-            }
-            if self
-                .native_range_command_scopes
-                .try_lock()
-                .ok_or_else(|| invalid("historical native scope registry busy"))?
-                .entries
-                .contains_key(&pending.expected_local_transaction_id)
-            {
-                return Err(invalid(
-                    "historical native previous local attempt still owns its scope",
-                ));
-            }
+            self.require_unowned_pending_predecessor(pending, &lineage, admission.command())?;
         }
         let command = admission.command();
         if command.index
@@ -227,7 +413,7 @@ impl BicDb {
             }
         }
         self.require_completed_native_history_point(admission, &lineage)?;
-        catalog.require_current(store, self, native, role, admission)?;
+        catalog.require_current(store, self, native, role, admission, controlled, joint)?;
         Ok(KnownNativeRecoveryPrefix {
             database_incarnation: self.incarnation.clone(),
             lineage,
@@ -331,6 +517,7 @@ impl KnownNativeRecoveryPrefix {
         admission: &RecoveryApplyAdmission,
         frozen: &FrozenRangeMutationPermit,
         controlled: &ControlledFrozenMutationPermit,
+        joint: Option<&FencedJointHistorical<'_>>,
     ) -> Result<()> {
         if self.database_incarnation != database.incarnation {
             return Err(invalid(
@@ -338,10 +525,10 @@ impl KnownNativeRecoveryPrefix {
             ));
         }
         require_current_historical_apply(
-            database, store, native, role, admission, frozen, controlled,
+            database, store, native, role, admission, frozen, controlled, joint,
         )?;
         self.catalog
-            .require_current(store, database, native, role, admission)?;
+            .require_current(store, database, native, role, admission, controlled, joint)?;
         database.require_completed_native_history_point(admission, &self.lineage)?;
         database.validate_source_range_image_lineage_contract(
             &self.lineage,
@@ -387,9 +574,12 @@ impl BicDb {
         local_transaction_id: u64,
         frozen: &FrozenRangeMutationPermit,
         controlled: &ControlledFrozenMutationPermit,
+        joint: Option<&FencedJointHistorical<'_>>,
     ) -> Result<NativeRangePendingApply> {
         let _journal = self.try_native_image_journal()?;
-        known.require_current(self, store, native, role, admission, frozen, controlled)?;
+        known.require_current(
+            self, store, native, role, admission, frozen, controlled, joint,
+        )?;
         let intent = certificate.intent();
         let command = admission.command();
         if !matches!(
@@ -415,7 +605,9 @@ impl BicDb {
         if admission.completed_decision().is_some() {
             crate::format::enable_native_completed_decision_materialization(&self.path)?;
             admission.require_live_request()?;
-            known.require_current(self, store, native, role, admission, frozen, controlled)?;
+            known.require_current(
+                self, store, native, role, admission, frozen, controlled, joint,
+            )?;
         }
         let previous_attempt = known
             .pending
@@ -611,8 +803,31 @@ impl BicDb {
         native: &NativeRecoveryAdmission,
         role: &RecoveryRoleAdmission,
         admission: &RecoveryApplyAdmission,
+        joint: Option<&FencedJointHistorical<'_>>,
     ) -> Result<NativeRecoveryAppliedReceipt> {
         let lineage = self.current_native_range_source_lineage(admission.command().range_id)?;
+        if let Some(joint) = joint {
+            let protected = joint.binding();
+            let command = admission.command();
+            let leaf = self.read_native_history_entry(
+                command.range_id,
+                protected.history_generation,
+                command.index,
+            )?;
+            if lineage.current_joint_decision_sha256()
+                != Some(protected.joint_decision_sha256.as_str())
+                || lineage.base.checksum_sha256 != protected.physical_base_sha256
+                || lineage.history_generation() != protected.history_generation
+                || lineage.logical_genesis_sha256() != protected.logical_genesis_sha256
+                || lineage.range_index() != command.index
+                || lineage.logical_history_sha256() != leaf.commitment_sha256
+                || leaf.previous_sha256 != joint.predecessor_history_sha256()
+            {
+                return Err(invalid(
+                    "joint historical Apply lost its exact committed native leaf",
+                ));
+            }
+        }
         let receipt = NativeRecoveryAppliedReceipt {
             database_incarnation: self.incarnation.clone(),
             birth_sha256: native.birth_sha256().to_string(),
@@ -639,18 +854,21 @@ impl BicDb {
         admission: &RecoveryApplyAdmission,
         frozen: &FrozenRangeMutationPermit,
         controlled: &ControlledFrozenMutationPermit,
+        joint: Option<&FencedJointHistorical<'_>>,
         cancellation: &CancellationToken,
     ) -> Result<NativeRecoveryAppliedReceipt> {
         cancellation.check()?;
         let known = self.observe_known_native_recovery_prefix(
-            store, native, role, admission, frozen, controlled,
+            store, native, role, admission, frozen, controlled, joint,
         )?;
         let command = admission.command();
         if command.index <= known.range_index() {
             // Actual immutable native history, not raw Applied/row equality,
             // proved coverage. Do not replay old values over later commands.
-            known.require_current(self, store, native, role, admission, frozen, controlled)?;
-            return self.historical_native_applied_receipt(native, role, admission);
+            known.require_current(
+                self, store, native, role, admission, frozen, controlled, joint,
+            )?;
+            return self.historical_native_applied_receipt(native, role, admission, joint);
         }
         let certificate = NativeRangeCommandIntent::for_historical_apply(admission, &known)?;
         let authority = RangeMutationAuthority::Controlled(controlled);
@@ -666,6 +884,7 @@ impl BicDb {
                 transaction.id().0,
                 frozen,
                 controlled,
+                joint,
             )?;
             transaction.bypass_commit_admission = true;
             transaction.imported_projection = true;
@@ -695,7 +914,7 @@ impl BicDb {
             let receipt = transaction.mint_native_wal_apply_receipt()?;
             known
                 .catalog
-                .require_current(store, self, native, role, admission)?;
+                .require_current(store, self, native, role, admission, controlled, joint)?;
             self.record_native_range_materialized(&pending, &receipt, &authority)?;
             transaction.finalize_commit_admission()?;
             transaction.finalize_committed_broker_outbox();
@@ -703,8 +922,8 @@ impl BicDb {
             self.complete_native_range_command(&pending, &certificate, &receipt, &authority)?;
             known
                 .catalog
-                .require_current(store, self, native, role, admission)?;
-            self.historical_native_applied_receipt(native, role, admission)
+                .require_current(store, self, native, role, admission, controlled, joint)?;
+            self.historical_native_applied_receipt(native, role, admission, joint)
         })();
         match result {
             Ok(receipt) => {

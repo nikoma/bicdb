@@ -236,10 +236,19 @@ pub(crate) fn pg_typeof_result_with_db(
     declared_type: Option<&String>,
     value: Option<&SqlValue>,
 ) -> Result<SqlValue> {
+    if let (None, Some(SqlValue::Composite(composite))) = (declared_type, value) {
+        if let Some(oid) = composite.type_oid {
+            if let Some(name) = pg_table_row_regtype_name(db, i64::from(oid))? {
+                return Ok(SqlValue::String(name));
+            }
+        }
+    }
     let result = pg_typeof_result(declared_type, value);
     if let SqlValue::String(name) = &result {
-        if let Some((schema, array)) = stored_table_row_type(db, name)? {
-            return Ok(SqlValue::String(table_row_sql_name(&schema, array)));
+        if let Some((schema, array)) = stored_relation_row_type(db, name)? {
+            return Ok(SqlValue::String(relation_row_regtype_name(
+                db, &schema, array,
+            )?));
         }
     }
     Ok(result)
@@ -1686,6 +1695,19 @@ pub(crate) fn resolve_regtype_oid(db: &BicDb, value: &str) -> Result<Option<u32>
     if alias_schema_is(schema.as_deref(), "pg_catalog") {
         if let Some(pg_type) = pg_type_regtype_name(value) {
             return Ok(u32::try_from(pg_type_oid(&pg_type)).ok());
+        }
+    }
+    if schema.is_none() {
+        if let Some(path) = crate::search_path::active_path() {
+            for namespace in path.iter() {
+                let qualified = format!("{}.{value}", pg_quote_ident(namespace));
+                if let Some(oid) = pg_user_type_oid_by_name(db, &qualified)?
+                    .and_then(|oid| u32::try_from(oid).ok())
+                {
+                    return Ok(Some(oid));
+                }
+            }
+            return Ok(None);
         }
     }
     if let Some(oid) = pg_user_type_oid_by_name(db, value)?.and_then(|oid| u32::try_from(oid).ok())

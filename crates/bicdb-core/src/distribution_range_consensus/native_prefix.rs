@@ -2,7 +2,9 @@
 //! authorities, portable signatures, or source visibility by themselves.
 use super::*;
 use crate::db::{KnownNativeRecoveryPrefix, RangeImageBirthMember, SourceRangeImageLineage};
+use crate::distribution_consensus::MetadataRecoveryRolePurpose;
 use crate::distribution_range_recovery::RecoveryApplyAdmission;
+use std::borrow::Cow;
 
 const MAX_NATIVE_DATA_VOTERS: usize = 64;
 const MAX_NATIVE_SCOPE_BYTES: usize = 64 * 1024;
@@ -21,6 +23,7 @@ pub(crate) struct NativeRangeCommandIntent {
     range: RangeDescriptor,
     expected_base: RangeDescriptor,
     historical_recovery: bool,
+    historical_joint_decision_sha256: Option<String>,
     origin_scope_version: u32,
     restore_activation: Option<crate::distribution_consensus::MetadataRestoreActivation>,
     members: BTreeMap<ClusterNodeId, RangeImageBirthMember>,
@@ -208,6 +211,34 @@ impl NativeRangeCommandIntent {
         command.validate()?;
         let current = admission.current_range();
         let base = known.base_range();
+        let current_joint = match admission.purpose() {
+            MetadataRecoveryRolePurpose::CurrentJointRecovery {
+                joint_decision_sha256,
+            } => {
+                if admission.completed_decision().is_some()
+                    || command.range_epoch != current.epoch
+                    || command.leader_node_id != current.leader
+                {
+                    return Err(range_write_error(
+                        "joint historical Apply requires the exact NEW leader command",
+                    ));
+                }
+                Some(joint_decision_sha256.as_str())
+            }
+            _ => None,
+        };
+        let (write_range, write_members) = if let Some(digest) = current_joint {
+            let (bound_range, bound_members) =
+                known.require_joint_write_domain(digest, admission)?;
+            if !same_range_configuration(bound_range, current) {
+                return Err(range_write_error(
+                    "joint historical Apply changed the enrolled NEW domain",
+                ));
+            }
+            (bound_range, Cow::Owned(bound_members))
+        } else {
+            (base, Cow::Borrowed(known.base_members()))
+        };
         if admission.completed_decision().is_some()
             && (base.epoch != current.epoch || base.leader != current.leader)
         {
@@ -236,7 +267,7 @@ impl NativeRangeCommandIntent {
             || base.placement != current.placement
             || base.epoch > current.epoch
             || command.range_epoch > current.epoch
-            || voter_ids(base) != voter_ids(current)
+            || voter_ids(write_range) != voter_ids(current)
         {
             return Err(range_write_error("historical native physical configuration/history requires an actual transition/image proof"));
         }
@@ -250,7 +281,7 @@ impl NativeRangeCommandIntent {
                 tls_certificate_sha256: member.active_certificate_sha256.clone(),
                 pending_tls_certificate_sha256: member.pending_certificate_sha256.clone(),
             };
-            if known.base_members().get(id) != Some(&actual) {
+            if write_members.get(id) != Some(&actual) {
                 return Err(range_write_error(
                     "historical native current voter incarnation/pins changed",
                 ));
@@ -299,6 +330,16 @@ impl NativeRangeCommandIntent {
                 MAX_NATIVE_SCOPE_BYTES,
             )?;
             hex::encode(Sha256::digest(extended))
+        } else if let Some(digest) = current_joint {
+            let extended = crate::distribution_range_image::bounded_json(
+                &(
+                    "bicdb.native.current-joint-historical-apply.scope.v1",
+                    &scope,
+                    digest,
+                ),
+                MAX_NATIVE_SCOPE_BYTES,
+            )?;
+            hex::encode(Sha256::digest(extended))
         } else {
             hex::encode(Sha256::digest(scope))
         };
@@ -313,6 +354,7 @@ impl NativeRangeCommandIntent {
             range: current.clone(),
             expected_base: base.clone(),
             historical_recovery: true,
+            historical_joint_decision_sha256: current_joint.map(str::to_owned),
             origin_scope_version: 0,
             restore_activation: known.restore_activation().cloned(),
             members,
@@ -455,6 +497,7 @@ impl NativeRangeCommandIntent {
             range: range.clone(),
             expected_base,
             historical_recovery: false,
+            historical_joint_decision_sha256: None,
             origin_scope_version: 1,
             restore_activation: None,
             members,
@@ -474,6 +517,15 @@ impl NativeRangeCommandIntent {
         &self,
         lineage: &SourceRangeImageLineage,
     ) -> Result<()> {
+        if let Some(decision) = self.historical_joint_decision_sha256.as_deref() {
+            if lineage.current_joint_decision_sha256() != Some(decision)
+                || !same_range_configuration(lineage.native_write_range()?, &self.range)
+            {
+                return Err(range_write_error(
+                    "historical command lost its protected current joint configuration",
+                ));
+            }
+        }
         if lineage.cluster_id() != &self.cluster_id
             || lineage.bootstrap_id() != self.bootstrap_id
             || lineage.schema_sha256() != self.schema_sha256
@@ -497,11 +549,12 @@ impl NativeRangeCommandIntent {
                 "native command cannot extend this actual native base/configuration",
             ));
         }
-        let actual_members = if self.historical_recovery {
-            lineage.physical_range_members()?
-        } else {
-            lineage.native_write_members()?
-        };
+        let actual_members =
+            if self.historical_recovery && self.historical_joint_decision_sha256.is_none() {
+                lineage.physical_range_members()?
+            } else {
+                lineage.native_write_members()?
+            };
         for (id, member) in &self.members {
             if actual_members.get(id) != Some(member) {
                 return Err(range_write_error(
@@ -621,6 +674,7 @@ impl NativeRangeCommandIntent {
             range: range.clone(),
             expected_base,
             historical_recovery: false,
+            historical_joint_decision_sha256: None,
             origin_scope_version: crate::distribution_native_apply::NATIVE_ORIGIN_SCOPE_VERSION,
             restore_activation: role.restore_activation().cloned(),
             members,

@@ -96,7 +96,8 @@ impl RangeRecoveryRuntime {
                         break s;
                     }
                 };
-                service.preflight_native_recovery(
+                self.preflight_recovery_with_retained_frozen(
+                    &service,
                     admission.completed_decision().unwrap().role(),
                     scope,
                     &token,

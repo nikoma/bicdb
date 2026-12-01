@@ -4,6 +4,22 @@ use super::*;
 use crate::distribution_range_mutation::FrozenRangeMutationPermit;
 
 impl RangeWriteStore {
+    #[cfg(feature = "tls-replication")]
+    pub(crate) fn reserve_joint_release_observation(
+        &self,
+        original: &NativeJointCatalogueActivationReceipt,
+        token: &CancellationToken,
+    ) -> Result<Option<crate::distribution_range_mutation::NativeReleaseObservationTurn>> {
+        if original.store_open_id() != self.open_id {
+            return Err(range_write_error(
+                "release observation changed actual store open",
+            ));
+        }
+        self.native_joint_activated_opens
+            .get(&original.range().id)
+            .ok_or_else(|| range_write_error("release observation lacks actual open guard"))?
+            .reserve_release_observation(self.open_id, &original.activation_sha256()?, token)
+    }
     pub(crate) fn observe_owned_frozen_joint_generation(
         &self,
         fact: &NativeJointCatalogueActivationFact,

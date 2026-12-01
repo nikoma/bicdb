@@ -8,7 +8,7 @@ use crate::distribution_range_consensus::{
 };
 pub(crate) use slot_journal::{NativeAbortPermanentPromise, NativeAbortSlotRecord};
 
-fn no_effect_key(range: RangeId, index: u64) -> String {
+pub(super) fn no_effect_key(range: RangeId, index: u64) -> String {
     format!("abort-no-effect:{range}:{index:020}")
 }
 const MAX_NO_EFFECT_BYTES: usize = 3 * 1024 * 1024;
@@ -81,22 +81,18 @@ impl NativeNoEffectIntentRecord {
     }
 }
 impl BicDb {
-    pub(crate) fn validate_native_abort_start_history(
+    fn require_native_abort_start_history_under_journal(
         &self,
+        journal: &NativeImageJournalGuard<'_>,
         source: &SourceRangeImageLineage,
+        range: RangeId,
         entries: Option<&BTreeMap<u64, RangeWriteLogEntry>>,
     ) -> Result<()> {
-        self.validate_source_range_image_lineage_contract(
-            source,
-            source.base.range.id,
-            source.range_index(),
-        )?;
+        journal.require_database(self)?;
+        self.validate_source_range_image_lineage(source, range, source.range_index())?;
         for (index, entry) in entries.into_iter().flat_map(|entries| entries.iter()) {
-            let actual = self.read_native_history_entry(
-                source.base.range.id,
-                source.history_generation(),
-                *index,
-            )?;
+            let actual =
+                self.read_native_history_entry(range, source.history_generation(), *index)?;
             let matches = match (entry.state, &actual.outcome) {
                 (
                     RangeWriteState::Applied,
@@ -113,11 +109,7 @@ impl BicDb {
                 ));
             }
         }
-        self.validate_source_range_image_lineage_contract(
-            source,
-            source.base.range.id,
-            source.range_index(),
-        )
+        Ok(())
     }
     pub(crate) fn persist_native_transaction_no_effect(
         &self,
@@ -288,11 +280,18 @@ impl BicDb {
         native: &NativeRecoveryAdmission,
         role: &crate::distribution_range_recovery::RecoveryObservationRoleAdmission,
         request: &crate::distribution_range_recovery::NativeAbortRequest,
+        joint: Option<
+            &crate::distribution_range_consensus::native_abort::FencedNativeJointAbort<'_>,
+        >,
     ) -> Result<NativeNoEffectIntentRecord> {
         native.require_current(self)?;
         role.require_scope(&request.scope)?;
         role.require_native_identity(native)?;
-        self.require_installed_native_writer_database_for_range(role.current_range())?;
+        if let Some(joint) = joint {
+            joint.require_observer(self, role, request)?;
+        } else {
+            self.require_installed_native_writer_database_for_range(role.current_range())?;
+        }
         if native.abort_protocol_version() != 1
             || native.writer_enforcement_version() != 1
             || native.metadata_initialization_version() != 1
@@ -309,6 +308,13 @@ impl BicDb {
             .ok_or_else(|| invalid("actual Core no-effect candidate unavailable; never infer it from rows or raw Abort"))?;
         record.validate()?;
         record.domain.require_observer(role)?;
+        if let Some(joint) = joint {
+            record.domain.require_protected_joint_data(
+                joint.data(),
+                &request.scope,
+                request.range_index,
+            )?;
+        }
         if record.birth_id != native.birth_id()
             || record.birth_sha256 != native.birth_sha256()
             || record.command.leader_node_id != request.origin_node_id

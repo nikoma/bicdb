@@ -1,5 +1,6 @@
 //! Original Registered receiver's FIRST ordinary policy after actual ALL-new
 //! release/Open. Reuses same service/slot/runtime/socket owner; no INITIAL.
+use super::super::initial_data::hot_recovery::NativeHotRecoveryMaintenance;
 use super::*;
 use crate::distribution_native_host::NativeRegisteredRemoteJointOwner;
 use crate::distribution_range_handoff::NativeJointServingPolicyAdmission;
@@ -52,10 +53,14 @@ impl NativeRegisteredJoinedDataTransfer {
         self,
         listener: Option<ClusterDataServerHandle>,
         dispatcher: Option<Arc<crate::distribution_native_read::NativeStrongEventDispatcher>>,
+        hot_recovery: Option<Arc<NativeHotRecoveryMaintenance>>,
     ) {
         let sender = self.cleanup.clone();
         sender.defer(AssignedCleanup::from_registered_joined(
-            self, listener, dispatcher,
+            self,
+            listener,
+            dispatcher,
+            hot_recovery,
         ));
     }
 }
@@ -175,7 +180,9 @@ impl NativeAssignedDataHost {
         owner: Arc<NativeRegisteredRemoteJointOwner>,
         admission: Arc<NativeJointServingPolicyAdmission>,
     ) -> Result<Self> {
-        admission.require_external_current()?;
+        // The host established the external window before taking install
+        // custody. Construction only retains the original live owners.
+        admission.require_live()?;
         if !parts.factory.spec.initial_ranges.is_empty()
             || !Arc::ptr_eq(&parts.backend.service, owner.service())
             || owner.target().native().local_node_id() != &parts.backend.node_id
@@ -206,7 +213,7 @@ impl NativeAssignedDataHost {
         &mut self,
         admission: Arc<NativeJointServingPolicyAdmission>,
     ) -> Result<()> {
-        admission.require_external_current()?;
+        admission.require_live()?;
         let retained = self.registered.as_mut().ok_or_else(|| {
             invalid("legacy Assigned owner cannot become original Registered Serving")
         })?;
@@ -244,7 +251,9 @@ impl NativeAssignedDataHost {
             .registered
             .as_ref()
             .ok_or_else(|| invalid("Registered Serving provenance absent"))?;
-        retained.admission.require_external_current()?;
+        // The owner checks the complete window after taking the independent
+        // metadata point, immediately before the guarded local proof.
+        retained.admission.require_live()?;
         let route = self
             .parts
             .backend

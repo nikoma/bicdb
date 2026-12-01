@@ -15,7 +15,10 @@ pub(crate) use joint::NativeJointActivationProof;
 #[cfg(feature = "tls-replication")]
 pub(crate) use joint::NativeJointReadOnlyPlanIdentity;
 #[cfg(all(test, feature = "tls-replication"))]
-pub(crate) use joint::{test_arm_bridge_second_window_fault, NativeBridgeSecondWindowFault};
+pub(crate) use joint::{
+    test_arm_bridge_second_window_fault, test_take_second_window_fault,
+    NativeBridgeSecondWindowFault,
+};
 pub(crate) use joint::{
     CommittedNativeJointDecisionObservation, NativeJointActivatedQuorum,
     NativeJointActivationAdmission, NativeJointDecisionData, NativeJointDecisionProof,

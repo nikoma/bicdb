@@ -30,6 +30,79 @@ struct RangeState {
     frozen_owner_dropped: bool,
     capture_pin: Option<Uuid>,
     poisoned: bool,
+    release_observation: Option<ReleaseObservationClaim>,
+}
+
+#[derive(Debug)]
+struct ReleaseObservationClaim {
+    nonce: Uuid,
+    generation: Uuid,
+    request: CancellationToken,
+}
+impl ReleaseObservationClaim {
+    fn is_live(&self, inner: &Inner, range: RangeId) -> bool {
+        !self.request.is_cancel_requested()
+            && self.request.deadline().is_some_and(|d| Instant::now() < d)
+            && inner
+                .serving_generations
+                .lock()
+                .get(&range)
+                .is_some_and(|(id, live)| {
+                    *id == self.generation
+                        && live
+                            .upgrade()
+                            .is_some_and(|live| live.load(Ordering::Acquire))
+                })
+    }
+}
+
+/// A scheduling turn only. It cannot mint a stamp or authorize any observation.
+pub(crate) struct NativeReleaseObservationTurn {
+    inner: Arc<Inner>,
+    range: RangeId,
+    nonce: Uuid,
+}
+impl NativeReleaseObservationTurn {
+    pub(crate) fn wait_quiescent(&self, token: &CancellationToken) -> Result<()> {
+        let deadline = token
+            .deadline()
+            .ok_or_else(|| invalid("release observation wait must be bounded"))?;
+        let mut ranges = self.inner.ranges.lock();
+        loop {
+            token.check()?;
+            let state = ranges.get(&self.range);
+            if !state
+                .and_then(|s| s.release_observation.as_ref())
+                .is_some_and(|claim| {
+                    claim.nonce == self.nonce && claim.is_live(&self.inner, self.range)
+                })
+            {
+                return Err(invalid("release observation turn expired"));
+            }
+            if require_readable_gate(&self.inner, state).is_ok() {
+                return token.check();
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            self.inner
+                .changed
+                .wait_for(&mut ranges, remaining.min(POLL));
+        }
+    }
+}
+impl Drop for NativeReleaseObservationTurn {
+    fn drop(&mut self) {
+        let mut ranges = self.inner.ranges.lock();
+        if let Some(state) = ranges.get_mut(&self.range) {
+            if state
+                .release_observation
+                .as_ref()
+                .is_some_and(|claim| claim.nonce == self.nonce)
+            {
+                state.release_observation = None;
+            }
+        }
+        remove_idle(&mut ranges, self.range);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -130,6 +203,26 @@ impl RangeServingGeneration {
         }
         Ok(())
     }
+
+    #[cfg(any(feature = "tls-replication", test))]
+    pub(crate) fn require_released(&self) -> Result<()> {
+        let inner = self
+            .inner
+            .upgrade()
+            .ok_or_else(|| invalid("native serving gate was dropped"))?;
+        let ranges = inner
+            .ranges
+            .try_lock()
+            .ok_or_else(|| invalid("native recovered serving gate is busy"))?;
+        if ranges.get(&self.range_id).is_some_and(|state| {
+            state.frozen.is_some() || state.frozen_owner_dropped || state.poisoned
+        }) {
+            return Err(invalid("native recovered serving still owns a freeze"));
+        }
+        // Existing ordinary mutations may finish while a new freeze waits
+        // to drain. Acquiring that freeze invalidates this generation.
+        self.require_current()
+    }
 }
 
 /// Owned rather than a borrowed/non-Send lock guard: a leader keeps this token
@@ -215,6 +308,40 @@ impl std::fmt::Debug for FrozenRangeCurrentPublication<'_> {
         f.debug_struct("FrozenRangeCurrentPublication")
             .field("range", &self.range_id)
             .finish_non_exhaustive()
+    }
+}
+
+/// The exact Frozen lease and its admission generation while its source pin
+/// was still live. Validates continuity after the pin is dropped without
+/// authorizing any write or publishing a serving view.
+pub(crate) struct FrozenSourcePinRelease<'a> {
+    frozen: &'a FrozenRangeMutationPermit,
+    generation: Option<Uuid>,
+}
+
+impl FrozenSourcePinRelease<'_> {
+    pub(crate) fn require_quiescent_after_release(&self) -> Result<()> {
+        let frozen = self.frozen;
+        let ranges = frozen
+            .inner
+            .ranges
+            .try_lock()
+            .ok_or_else(|| invalid("source pin release gate busy"))?;
+        let state = ranges.get(&frozen.range_id);
+        require_frozen_owner_publication_state(state, frozen.owner, frozen.lease)?;
+        if frozen
+            .inner
+            .observation_range_generations
+            .lock()
+            .get(&frozen.range_id)
+            .copied()
+            != self.generation
+        {
+            return Err(invalid(
+                "controlled admission changed the source pin release point",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -487,8 +614,63 @@ impl RangeMutationGate {
         }
         Ok(())
     }
+    pub(crate) fn reserve_release_observation(
+        &self,
+        generation: &RangeServingGeneration,
+        request: &CancellationToken,
+    ) -> Result<Option<NativeReleaseObservationTurn>> {
+        request.check()?;
+        if request.deadline().is_none()
+            || !Weak::ptr_eq(&generation.inner, &Arc::downgrade(&self.inner))
+        {
+            return Err(invalid(
+                "release observation requires bounded actual serving generation",
+            ));
+        }
+        let range = generation.range_id;
+        let mut ranges = self.inner.ranges.lock();
+        generation.require_current()?;
+        if !ranges.contains_key(&range) && ranges.len() >= MAX_GATE_RANGES {
+            return Ok(None);
+        }
+        let state = ranges.entry(range).or_default();
+        if state.poisoned
+            || state.pending.is_some()
+            || state.frozen.is_some()
+            || state
+                .release_observation
+                .as_ref()
+                .is_some_and(|c| c.is_live(&self.inner, range))
+        {
+            return Ok(None);
+        }
+        let nonce = Uuid::now_v7();
+        state.release_observation = Some(ReleaseObservationClaim {
+            nonce,
+            generation: generation.generation,
+            request: request.clone(),
+        });
+        Ok(Some(NativeReleaseObservationTurn {
+            inner: Arc::clone(&self.inner),
+            range,
+            nonce,
+        }))
+    }
+
     /// Never waits. Safe at an existing database/service-latch boundary.
     pub(crate) fn try_enter(&self, range_id: RangeId) -> Result<RangeMutationPermit> {
+        self.try_enter_with_priority(range_id, false)
+    }
+
+    pub(crate) fn try_enter_native_origin(&self, range_id: RangeId) -> Result<RangeMutationPermit> {
+        self.try_enter_with_priority(range_id, true)
+    }
+
+    fn try_enter_with_priority(
+        &self,
+        range_id: RangeId,
+        native_origin: bool,
+    ) -> Result<RangeMutationPermit> {
         let mut ranges = self.inner.ranges.lock();
         if !ranges.contains_key(&range_id) && ranges.len() >= MAX_GATE_RANGES {
             return Err(invalid("active range limit reached"));
@@ -501,6 +683,16 @@ impl RangeMutationGate {
             return Err(invalid(format!(
                 "{range_id} is frozen, draining, or invalid"
             )));
+        }
+        if native_origin
+            && state
+                .release_observation
+                .as_ref()
+                .is_some_and(|claim| claim.is_live(&self.inner, range_id))
+        {
+            return Err(invalid(
+                "native origin must yield to a live release observation",
+            ));
         }
         if state.active.len() >= MAX_GATE_RANGES {
             return Err(invalid("range mutation permit bound reached"));
@@ -895,6 +1087,38 @@ impl FrozenRangeMutationPermit {
             _state: state,
         })
     }
+    pub(crate) fn observe_source_pin_release(
+        &self,
+        pin: &SourceCaptureReadPin,
+    ) -> Result<FrozenSourcePinRelease<'_>> {
+        if !Arc::ptr_eq(&self.inner, &pin.inner)
+            || self.range_id != pin.range_id
+            || self.owner != pin.owner
+            || self.lease != pin.owner_lease
+        {
+            return Err(invalid("source pin release changed actual frozen owner"));
+        }
+        let ranges = self
+            .inner
+            .ranges
+            .try_lock()
+            .ok_or_else(|| invalid("source pin release gate busy"))?;
+        let state = ranges.get(&self.range_id);
+        require_frozen_publication_state(state, self.owner, self.lease)?;
+        if state.and_then(|state| state.capture_pin) != Some(pin.lease) {
+            return Err(invalid("source pin release changed actual reader lease"));
+        }
+        let generation = self
+            .inner
+            .observation_range_generations
+            .lock()
+            .get(&self.range_id)
+            .copied();
+        Ok(FrozenSourcePinRelease {
+            frozen: self,
+            generation,
+        })
+    }
     pub(crate) fn observe_identity(&self) -> Result<FrozenRangeMutationIdentity> {
         let point = FrozenRangeMutationIdentity {
             inner: Arc::downgrade(&self.inner),
@@ -940,6 +1164,7 @@ fn remove_idle(ranges: &mut BTreeMap<RangeId, RangeState>, range_id: RangeId) {
     if ranges.get(&range_id).is_some_and(|state| {
         !state.poisoned
             && state.active.is_empty()
+            && state.release_observation.is_none()
             && state.pending.is_none()
             && state.frozen.is_none()
             && state.controlled.is_empty()
@@ -1087,6 +1312,82 @@ mod tests {
         RangeId::new(id).unwrap()
     }
     fn assert_send_sync<T: Send + Sync>() {}
+    #[test]
+    fn recovered_serving_generation_requires_actual_freeze_release() {
+        let gate = RangeMutationGate::default();
+        let id = range(1);
+        let frozen = gate.try_freeze(id, Uuid::now_v7()).unwrap();
+        let opened = gate.bind_serving_generation(id, &frozen).unwrap();
+        opened.require_current().unwrap();
+        assert!(opened.require_released().is_err());
+
+        drop(frozen);
+        opened.require_released().unwrap();
+        let mutation = gate.try_enter(id).unwrap();
+        opened.require_released().unwrap();
+        drop(mutation);
+
+        let replacement = gate.try_freeze(id, Uuid::now_v7()).unwrap();
+        assert!(opened.require_current().is_err());
+        drop(replacement);
+        assert!(opened.require_released().is_err());
+    }
+
+    #[test]
+    fn released_observation_takes_one_origin_turn_after_active_mutation() {
+        let gate = RangeMutationGate::default();
+        let id = range(1);
+        let frozen = gate.try_freeze(id, Uuid::now_v7()).unwrap();
+        let opened = gate.bind_serving_generation(id, &frozen).unwrap();
+        drop(frozen);
+        let active = gate.try_enter_native_origin(id).unwrap();
+        let token = CancellationToken::default()
+            .child_with_deadline(Instant::now() + Duration::from_secs(5));
+        let turn = gate
+            .reserve_release_observation(&opened, &token)
+            .unwrap()
+            .unwrap();
+        assert!(gate.observe_native_read_stamp(id).is_err());
+        assert!(gate.try_enter_native_origin(id).is_err());
+        gate.validate(id, &RangeMutationAuthority::Mutation(&active))
+            .unwrap();
+        drop(gate.try_enter_native_origin(range(2)).unwrap());
+        // Replica apply and recovery still use ordinary admission.
+        drop(gate.try_enter(id).unwrap());
+
+        let (idle_tx, idle_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let wait = token.clone();
+        let observer = thread::spawn(move || {
+            turn.wait_quiescent(&wait).unwrap();
+            idle_tx.send(()).unwrap();
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(turn);
+        });
+        drop(active);
+        idle_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        gate.observe_native_read_stamp(id)
+            .unwrap()
+            .require_current()
+            .unwrap();
+        assert!(gate.try_enter_native_origin(id).is_err());
+        done_tx.send(()).unwrap();
+        observer.join().unwrap();
+        drop(gate.try_enter_native_origin(id).unwrap());
+
+        let turn = gate
+            .reserve_release_observation(&opened, &token)
+            .unwrap()
+            .unwrap();
+        token.cancel();
+        assert!(matches!(
+            turn.wait_quiescent(&token),
+            Err(BicDbError::QueryCanceled)
+        ));
+        drop(gate.try_enter_native_origin(id).unwrap());
+        drop(turn);
+    }
+
     #[test]
     fn frozen_publication_owner_guard_updates_only_original_after_checks() {
         let gate = RangeMutationGate::default();
@@ -1286,6 +1587,21 @@ mod tests {
         gate.validate_source_capture_read_pin(id, &pin).unwrap();
         drop(pin);
         gate.try_enter(id).unwrap();
+    }
+
+    #[test]
+    fn source_pin_release_proof_refuses_even_drained_controlled_admission() {
+        let gate = RangeMutationGate::default();
+        let id = range(1);
+        let frozen = gate.try_freeze(id, Uuid::now_v7()).unwrap();
+        let pin = gate.try_source_capture_read_pin(id, &frozen).unwrap();
+        let release = frozen.observe_source_pin_release(&pin).unwrap();
+        assert!(release.require_quiescent_after_release().is_err());
+        drop(pin);
+        release.require_quiescent_after_release().unwrap();
+        drop(gate.try_controlled_mutation(&frozen).unwrap());
+        gate.validate_quiescent_frozen(id, &frozen).unwrap();
+        assert!(release.require_quiescent_after_release().is_err());
     }
 
     #[test]

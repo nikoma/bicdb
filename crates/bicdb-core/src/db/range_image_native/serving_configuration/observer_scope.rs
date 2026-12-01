@@ -80,8 +80,14 @@ impl NativeReadyObserverReadScope<'_> {
         }
         #[cfg(test)]
         let writer_trace = NativeProbeTraceSpan::current("observer-identity-full-writer");
-        self.writer
-            .require_database(database, observer.current_range())?;
+        self.writer.require_activation_hook_lifetime(database)?;
+        let frozen = prepared.physical_for_completion_scope().actual_frozen();
+        if frozen.owner() != request.scope.freeze_owner()? {
+            return Err(invalid("observer changed the exact current joint freeze"));
+        }
+        database
+            .range_mutation_gate()
+            .validate_quiescent_frozen(request.scope.range_id, frozen)?;
         #[cfg(test)]
         NativeProbeTraceSpan::finish(writer_trace);
         #[cfg(test)]
@@ -214,7 +220,7 @@ impl BicDb {
         let writer = store.native_writer_host_state()?;
         #[cfg(test)]
         let writer_trace = NativeProbeTraceSpan::current("observer-constructor-full-writer");
-        writer.require_database(self, observer.current_range())?;
+        writer.require_activation_hook_lifetime(self)?;
         #[cfg(test)]
         NativeProbeTraceSpan::finish(writer_trace);
         #[cfg(test)]

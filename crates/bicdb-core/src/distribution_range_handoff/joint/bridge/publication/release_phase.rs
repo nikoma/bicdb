@@ -373,6 +373,7 @@ impl NativeJointReleasePhaseRound {
                 member.native.clone(),
                 owner,
                 metadata_point,
+                false,
             )?;
             evidence.require_original_writer_identity(&member.writer)?;
             Ok(evidence)
@@ -512,6 +513,7 @@ impl NativeJointReleasePhaseQuorum {
                 member.native.clone(),
                 owner,
                 metadata_point,
+                false,
             )?;
             evidence.require_original_writer_identity(&member.writer)?;
             Ok(evidence)
@@ -539,6 +541,20 @@ impl NativeJointReleasePhaseQuorum {
     }
 }
 impl NativeJointReleaseAdmission {
+    pub(crate) fn is_protected_remote_release(&self) -> bool {
+        match &self.backing {
+            ReleaseBacking::Local(_) => false,
+            #[cfg(feature = "tls-replication")]
+            ReleaseBacking::Remote(_) => {
+                self.post
+                    .committed()
+                    .native_receipt()
+                    .native_metadata_initialization_version()
+                    == 1
+            }
+        }
+    }
+
     pub(crate) fn native_publication_guard(
         &self,
     ) -> Result<Option<crate::distribution_data::ActualNativeJointMetadataPublicationGuard<'_>>>

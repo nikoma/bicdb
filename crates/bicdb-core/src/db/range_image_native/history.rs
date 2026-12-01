@@ -232,6 +232,84 @@ impl NativeLogicalHistoryEntryV1 {
 }
 
 impl BicDb {
+    /// Read one exact immutable Applied head under the same actual frozen
+    /// recovery owner. This exports history DATA only.
+    pub(crate) fn observe_frozen_joint_applied_head(
+        &self,
+        role: &crate::distribution_range_recovery::RecoveryObservationRoleAdmission,
+        scope: &crate::distribution_range_consensus::RecoveryFenceScope,
+        frozen: &FrozenRangeMutationPermit,
+        point: &crate::distribution_range_recovery::RecoveryNativeHistoryPointV1,
+        command: &crate::RangeWriteCommand,
+        cancellation: &CancellationToken,
+    ) -> Result<NativeLogicalHistoryEntryV1> {
+        cancellation.check()?;
+        role.require_scope(scope)?;
+        let crate::distribution_consensus::MetadataRecoveryRolePurpose::CurrentJointRecovery {
+            joint_decision_sha256,
+        } = &scope.purpose
+        else {
+            return Err(invalid(
+                "applied head observation requires current joint recovery",
+            ));
+        };
+        if role.local_node_id() != &scope.initiator_node_id
+            || command.leader_node_id != scope.initiator_node_id
+            || command.range_id != scope.range_id
+            || command.range_epoch != scope.range_epoch
+            || command.cluster_id != scope.cluster_id
+            || command.index != point.range_index
+            || frozen.owner() != scope.freeze_owner()?
+        {
+            return Err(invalid(
+                "applied head observation changed leader, command or freeze",
+            ));
+        }
+        let previous_index = command
+            .index
+            .checked_sub(1)
+            .ok_or_else(|| invalid("applied head observation has no predecessor"))?;
+        self.range_mutations
+            .validate_quiescent_frozen(scope.range_id, frozen)?;
+        let journal = self.try_native_image_journal()?;
+        let lineage =
+            self.current_native_range_source_lineage_under_journal(scope.range_id, &journal)?;
+        if lineage.current_joint_decision_sha256() != Some(joint_decision_sha256.as_str())
+            || lineage.range_index() != point.range_index
+            || lineage.logical_genesis_sha256() != point.logical_genesis_sha256
+            || lineage.logical_history_sha256() != point.logical_history_sha256
+            || lineage.native_receipt_sha256() != point.native_receipt_sha256
+        {
+            return Err(invalid(
+                "applied head observation changed protected bridge or native point",
+            ));
+        }
+        let head = self.read_native_history_entry(
+            scope.range_id,
+            lineage.history_generation(),
+            command.index,
+        )?;
+        let previous = self.read_native_history_entry(
+            scope.range_id,
+            lineage.history_generation(),
+            previous_index,
+        )?;
+        if head.previous_sha256 != previous.commitment_sha256
+            || head.commitment_sha256 != point.logical_history_sha256
+            || !matches!(&head.outcome, NativeLogicalHistoryOutcomeV1::Applied { command_checksum_sha256 }
+                if command_checksum_sha256 == &command.checksum_sha256)
+        {
+            return Err(invalid(
+                "applied head does not commit to the exact command and predecessor",
+            ));
+        }
+        self.range_mutations
+            .validate_quiescent_frozen(scope.range_id, frozen)?;
+        role.require_scope(scope)?;
+        cancellation.check()?;
+        Ok(head)
+    }
+
     pub(crate) fn export_native_logical_history_step(
         &self,
         lineage: &SourceRangeImageLineage,

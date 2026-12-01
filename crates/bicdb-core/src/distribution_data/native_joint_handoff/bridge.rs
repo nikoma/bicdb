@@ -114,12 +114,17 @@ impl ActualServiceNativeJointPreparedEvidence {
         database: &BicDb,
         store: &crate::distribution_range_consensus::RangeWriteStore,
     ) -> Result<crate::db::NativeJointPhaseOwner> {
+        self.require_original_phase_owner_with(|domain| {
+            domain.require_current(database, store, self.committed.data().activation_range())
+        })
+    }
+
+    fn require_original_phase_owner_with(
+        &self,
+        proof: impl FnOnce(&crate::db::NativeJointWriterDomain) -> Result<()>,
+    ) -> Result<crate::db::NativeJointPhaseOwner> {
         self.require_original_writer_lifetime()?;
-        self.writer_domain.require_current(
-            database,
-            store,
-            self.committed.data().activation_range(),
-        )?;
+        proof(&self.writer_domain)?;
         if !self.writer.same_actual(&self.writer_domain.phase_owner()) {
             return Err(data_error(
                 "joint preparation changed original actual phase owner",
@@ -224,19 +229,60 @@ impl ActualServiceNativeJointPreparedEvidence {
     ) -> Result<crate::db::NativeJointPhaseOwner> {
         let database = checked_database_read(&service.db, &service.storage_policy)?;
         service.require_native_catalog_database(&database)?;
-        // In-memory binding of the FRESH range only. The full writer-domain
-        // re-read that used to run here was repeated, with nothing in
-        // between, by `require_original_phase_owner` on the next line under
-        // this same database read guard; the fresh/original decision
-        // equality below ties the two ranges together.
+        // Check the fresh range's in-memory binding. The fresh/original
+        // decision equality below ties the ranges together.
         self.writer_domain.require_lifetime(
             self.catalogue.database_root(),
             self.catalogue.store_open_id(),
             fresh.data().activation_range(),
         )?;
-        self.require_original_phase_owner(&database, &service.range_writes)?;
+        let protected_custody = matches!(&history, PreparedHistory::Custody(_))
+            && fresh
+                .native_receipt()
+                .native_metadata_initialization_version()
+                == 1;
+        if protected_custody {
+            // The intervening preparation and pin checks only read the same
+            // DB and Store. Bind the retained writer at entry and prove its
+            // current durable state once the entire observation is ready.
+            self.require_phase_writer_lifetime(&self.writer_domain.phase_owner())?;
+        } else {
+            self.require_original_phase_owner(&database, &service.range_writes)?;
+        }
         history.require_current(self, &database)?;
-        fresh.require_current(&database)?;
+        if protected_custody {
+            // The protected preparation readback below re-reads this exact
+            // fresh decision pointer/archive. Keep the live MQ check here.
+            fresh.require_current_metadata_only()?;
+        } else {
+            fresh.require_current(&database)?;
+        }
+        self.require_fresh_preparation_binding(service, fresh)?;
+        self.prepared.require_current(
+            &database,
+            &service.range_writes,
+            fresh,
+            &self.catalogue,
+            self.lease.image(),
+            self.lease.frozen(),
+        )?;
+        let pin = self
+            .pin
+            .try_lock()
+            .ok_or_else(|| data_error("fresh joint phase pin transition busy"))?;
+        let gate = database.range_mutation_gate();
+        if let Some(pin) = pin.as_ref() {
+            gate.validate_source_capture_read_pin(fresh.data().old_range().id, pin)?;
+        } else {
+            gate.validate_quiescent_frozen(fresh.data().old_range().id, self.lease.frozen())?;
+        }
+        self.require_original_phase_owner(&database, &service.range_writes)
+    }
+    fn require_fresh_preparation_binding(
+        &self,
+        service: &ClusterDataNodeService,
+        fresh: &CommittedNativeJointDecisionObservation,
+    ) -> Result<()> {
         let old = self.committed.metadata_anchor();
         let current = fresh.metadata_anchor();
         let preparation = self.prepared.metadata_anchor();
@@ -257,25 +303,7 @@ impl ActualServiceNativeJointPreparedEvidence {
                 "fresh joint phase changed original decision/open or reused old metadata",
             ));
         }
-        self.prepared.require_current(
-            &database,
-            &service.range_writes,
-            fresh,
-            &self.catalogue,
-            self.lease.image(),
-            self.lease.frozen(),
-        )?;
-        let pin = self
-            .pin
-            .try_lock()
-            .ok_or_else(|| data_error("fresh joint phase pin transition busy"))?;
-        let gate = database.range_mutation_gate();
-        if let Some(pin) = pin.as_ref() {
-            gate.validate_source_capture_read_pin(fresh.data().old_range().id, pin)?;
-        } else {
-            gate.validate_quiescent_frozen(fresh.data().old_range().id, self.lease.frozen())?;
-        }
-        self.require_original_phase_owner(&database, &service.range_writes)
+        Ok(())
     }
     pub(crate) fn require_current_under_open_phase(
         &self,
@@ -303,6 +331,85 @@ impl ActualServiceNativeJointPreparedEvidence {
             bridge,
             PreparedHistory::Custody(custody),
         )
+    }
+    #[cfg(feature = "tls-replication")]
+    pub(crate) fn observe_current_open_preparation_custody(
+        &self,
+        service: &ClusterDataNodeService,
+        metadata: crate::distribution_consensus::HostMetadataReadObservation,
+        business: Uuid,
+        point: Option<Arc<crate::distribution_data::ActualNativeJointMetadataPoint>>,
+        bridge: &Arc<crate::db::NativeJointServingBridgeReceipt>,
+        custody: &crate::distribution_range_handoff::NativeJointPreparationCustody,
+    ) -> Result<(
+        CommittedNativeJointDecisionObservation,
+        crate::db::NativeJointPhaseOwner,
+    )> {
+        let range = self.committed.data().old_range().id;
+        let closed = match &self.writer_domain {
+            crate::db::NativeJointWriterDomain::Closed(closed)
+                if self
+                    .committed
+                    .native_receipt()
+                    .native_metadata_initialization_version()
+                    == 1 =>
+            {
+                closed
+            }
+            _ => {
+                let committed = self.observe_fresh_committed_with_point(
+                    service, metadata, business, range, point,
+                )?;
+                let writer = self.require_current_under_open_preparation_custody(
+                    service,
+                    &committed,
+                    bridge.clone(),
+                    custody,
+                )?;
+                return Ok((committed, writer));
+            }
+        };
+        self.require_original_writer_lifetime()?;
+        metadata.require_live_request(business)?;
+        if range != closed.range().id {
+            return Err(data_error("CLOSED joint observer selected another range"));
+        }
+        let local = metadata
+            .committed_topology(business)?
+            .nodes
+            .get(&service.node_id)
+            .ok_or_else(|| data_error("CLOSED joint actual local member missing"))?;
+        let database = checked_database_read(&service.db, &service.storage_policy)?;
+        service.require_native_catalog_database(&database)?;
+        let (scope, decision) = bridge.current_read_scope_and_decision(&database)?;
+        if decision.local_node_id() != &service.node_id
+            || decision.native_admission().local_member_incarnation() != local.incarnation
+            || decision.data() != closed.data()
+        {
+            return Err(data_error(
+                "CLOSED Open scope changed actual local decision or member/incarnation",
+            ));
+        }
+        let committed = CommittedNativeJointDecisionObservation::from_actual_service(
+            super::ActualServiceNativeJointCommittedEvidence {
+                database_incarnation: database.incarnation_id().into(),
+                native: decision,
+                metadata,
+                business,
+                metadata_point: point,
+                closed_writer_domain: Some(self.writer_domain.clone()),
+            },
+        )?;
+        // Keep the complete original owner, Frozen, retained preparation
+        // and activation checks under the journal that read the decision.
+        let writer = self.require_local_open_scope_with_preparation_custody(
+            &scope,
+            &service.range_writes,
+            &committed,
+            bridge.clone(),
+            custody,
+        )?;
+        Ok((committed, writer))
     }
     fn require_current_under_open_history(
         &self,
@@ -400,7 +507,28 @@ impl ActualServiceNativeJointPreparedEvidence {
         bridge: Arc<crate::db::NativeJointServingBridgeReceipt>,
         history: PreparedHistory<'_>,
     ) -> Result<crate::db::NativeJointPhaseOwner> {
-        self.require_original_phase_owner(scope.database(), store)?;
+        let require_owner = || {
+            self.require_original_phase_owner_with(|domain| {
+                domain.require_current_in_open_scope(
+                    scope,
+                    store,
+                    self.committed.data().activation_range(),
+                )
+            })
+        };
+        if matches!(&history, PreparedHistory::Custody(_))
+            && fresh
+                .native_receipt()
+                .native_metadata_initialization_version()
+                == 1
+        {
+            // The same read scope holds the actual journal and Store through
+            // validation. Check the retained owner now and its durable state
+            // after checking the preparation, activation and freeze.
+            self.require_phase_writer_lifetime(&self.writer_domain.phase_owner())?;
+        } else {
+            require_owner()?;
+        }
         history.require_open_scope(self, scope)?;
         fresh.require_current_with_native_read_scope(scope)?;
         let old = self.committed.metadata_anchor();
@@ -436,9 +564,9 @@ impl ActualServiceNativeJointPreparedEvidence {
                 self.lease.try_frozen()?,
             )?;
         } else {
-            self.catalogue.require_current(
+            self.catalogue.require_current_in_open_scope(
                 store,
-                scope.database(),
+                scope,
                 fresh,
                 self.lease.image(),
                 self.lease.try_frozen()?,
@@ -460,7 +588,7 @@ impl ActualServiceNativeJointPreparedEvidence {
                 .range_mutation_gate()
                 .validate_quiescent_frozen(fresh.data().old_range().id, self.lease.try_frozen()?)?;
         }
-        self.require_original_phase_owner(scope.database(), store)
+        require_owner()
     }
     pub(crate) fn require_local_publication_scope(
         &self,
@@ -496,7 +624,20 @@ impl ActualServiceNativeJointPreparedEvidence {
         fresh: &CommittedNativeJointDecisionObservation,
         history: PreparedHistory<'_>,
     ) -> Result<crate::db::NativeJointPhaseOwner> {
-        self.require_original_phase_owner(scope.database(), store)?;
+        if matches!(&history, PreparedHistory::Custody(_))
+            && fresh
+                .native_receipt()
+                .native_metadata_initialization_version()
+                == 1
+        {
+            // These checks only inspect the held journal scope, the retained
+            // preparation and its pin. Prove the full owner once, at the end,
+            // against that same database and Store. Keep lifetime and exact
+            // registration identity checked before the read-only validation.
+            self.require_phase_writer_lifetime(&self.writer_domain.phase_owner())?;
+        } else {
+            self.require_original_phase_owner(scope.database(), store)?;
+        }
         history.require_publication_scope(self, scope)?;
         fresh.require_current_with_publication_scope(scope)?;
         scope.require_owned_preparation(
@@ -549,6 +690,50 @@ impl ActualServiceNativeJointPreparedEvidence {
         fresh: &CommittedNativeJointDecisionObservation,
         custody: &crate::distribution_range_handoff::NativeJointPreparationCustody,
     ) -> Result<()> {
+        if fresh
+            .native_receipt()
+            .native_metadata_initialization_version()
+            == 1
+        {
+            let database = checked_database_read(&service.db, &service.storage_policy)?;
+            let store = &service.range_writes;
+            service.require_native_catalog_database(&database)?;
+            let frozen = self.lease.try_frozen()?;
+            self.require_phase_writer_lifetime(&self.writer_domain.phase_owner())?;
+            self.require_fresh_preparation_binding(service, fresh)?;
+            let scope = self.prepared.publication_read_scope(
+                &database,
+                store,
+                fresh,
+                &self.catalogue,
+                self.lease.image(),
+                frozen,
+            )?;
+            let history = PreparedHistory::Custody(custody);
+            history.require_publication_scope(self, &scope)?;
+            fresh.require_current_with_publication_scope(&scope)?;
+            self.require_original_phase_owner(&database, store)?;
+            let mut pin = self
+                .pin
+                .try_lock()
+                .ok_or_else(|| data_error("custody phase pin busy"))?;
+            let release = frozen.observe_source_pin_release(
+                pin.as_ref()
+                    .ok_or_else(|| data_error("custody phase lost original source pin"))?,
+            )?;
+            // The same service, database and journal still own the native
+            // proof. Refuse if a Controlled admission entered after Drop,
+            // even if it drained before the final freeze check.
+            drop(pin.take());
+            drop(pin);
+            history.require_publication_scope(self, &scope)?;
+            fresh.require_current_with_publication_scope(&scope)?;
+            self.require_original_phase_owner(&database, store)?;
+            fresh.require_native_publication_metadata(&database, store)?;
+            database.check_recovery_state()?;
+            release.require_quiescent_after_release()?;
+            return Ok(());
+        }
         self.require_current_under_preparation_custody(service, fresh, custody)?;
         let dropped = self
             .pin
@@ -612,9 +797,10 @@ impl ClusterDataNodeService {
         parent: &CancellationToken,
     ) -> Result<()> {
         self.reconcile_native_joint_open_phase_with_point(
-            host, business, native, actual, parent, None,
+            host, business, native, actual, parent, None, false,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reconcile_native_joint_open_phase_with_point(
         &mut self,
         host: &crate::distribution_consensus::HostMetadataReadObservation,
@@ -623,11 +809,22 @@ impl ClusterDataNodeService {
         actual: &ActualServiceNativeJointPreparedEvidence,
         parent: &CancellationToken,
         point: Option<&crate::distribution_data::ActualNativeJointMetadataPoint>,
+        followed_by_remote_open_proof: bool,
     ) -> Result<()> {
         parent.check()?;
         host.require_live_request(business)?;
         let database = checked_database_read(&self.db, &self.storage_policy)?;
-        actual.require_original_phase_owner(&database, &self.range_writes)?;
+        // Reconciliation cannot write on a certain Store. The remote caller
+        // will perform the full owner check in the mandatory local Open
+        // proof under the same service guard.
+        let skip_refsync = followed_by_remote_open_proof
+            && point.is_some()
+            && !self.range_writes.needs_native_joint_activation_refsync();
+        if skip_refsync {
+            actual.require_phase_writer_lifetime(&actual.writer_domain.phase_owner())?;
+        } else {
+            actual.require_original_phase_owner(&database, &self.range_writes)?;
+        }
         match point {
             Some(point) => {
                 point.require_request(host, business)?;
@@ -643,6 +840,9 @@ impl ClusterDataNodeService {
                     "protected native Open refsync requires current-MStore point",
                 ))
             }
+        }
+        if skip_refsync {
+            return Ok(());
         }
         self.range_writes
             .current_mut()
@@ -681,17 +881,33 @@ impl ClusterDataNodeService {
             admission.require_local_open_preparation(self)?;
         }
         let database = checked_database_read(&self.db, &self.storage_policy)?;
-        actual.require_original_phase_owner(&database, &self.range_writes)?;
-        self.storage_policy.require_database(&database)?;
-        self.range_writes
-            .current_mut()
-            .refsync_native_joint_catalogue_activation(&database, admission)?;
+        // A certain protected remote Open does no work before its own
+        // kernel owner proof that needs the full lineage. Recovery-only
+        // attempts still re-prove that original owner and its actual durable
+        // activation under the native journal before installation.
+        // Keep the early full owner proof when refsync could write and on
+        // all other Open paths.
+        let skip_refsync = admission.is_protected_remote_open()
+            && !self.range_writes.needs_native_joint_activation_refsync();
+        if skip_refsync {
+            actual.require_phase_writer_lifetime(&actual.writer_domain.phase_owner())?;
+        } else {
+            actual.require_original_phase_owner(&database, &self.range_writes)?;
+        }
+        if !skip_refsync {
+            self.storage_policy.require_database(&database)?;
+            self.range_writes
+                .current_mut()
+                .refsync_native_joint_catalogue_activation(&database, admission)?;
+        }
         self.require_native_catalog_database(&database)?;
-        actual.writer_domain.require_current(
-            &database,
-            &self.range_writes,
-            admission.data().activation_range(),
-        )?;
+        if !skip_refsync {
+            actual.writer_domain.require_current(
+                &database,
+                &self.range_writes,
+                admission.data().activation_range(),
+            )?;
+        }
         traced("phase owner, refsync and writer domain");
         if actual.prepared.local_node_id() != &self.node_id {
             return Err(data_error(
@@ -702,16 +918,25 @@ impl ClusterDataNodeService {
             .range_writes
             .recover_native_joint_catalogue_activation(&database, admission)?
         {
-            self.range_writes
+            traced("existing activation recovery proofs");
+            let installed = self
+                .range_writes
                 .current_mut()
                 .install_native_joint_activated_open(
                     &database,
                     &recovered,
                     actual.lease.try_frozen()?,
-                )?;
+                    skip_refsync && !admission.has_protected_remote_open_window(),
+                );
+            traced(if installed.is_ok() {
+                "existing activation installed"
+            } else {
+                "existing activation installation refused"
+            });
+            installed?;
             parent.check()?;
             admission.require_live()?;
-            traced("existing activation recovered and installed");
+            traced("existing activation final liveness");
             #[cfg(test)]
             {
                 eprintln!("ACTUAL_JOINT_OPEN_RECOVERED exact-protected-activation=true node={} no-catalogue-rewrite=true",self.node_id);
@@ -732,10 +957,28 @@ impl ClusterDataNodeService {
                 parent,
             )?;
         traced("recovery check and activation write");
-        self.range_writes
+        // The certain protected remote write completed its own post-write
+        // proofs under this service and database guard. The installer still
+        // reacquires the native journal and can reuse that fresh scope's
+        // lineage for its terminal CLOSED writer proof.
+        let reuse_protected_closed_lineage = skip_refsync
+            && admission.has_protected_remote_open_window()
+            && admission.passed_commit_point();
+        let installed = self
+            .range_writes
             .current_mut()
-            .install_native_joint_activated_open(&database, &receipt, actual.lease.try_frozen()?)?;
-        traced("activated open installed");
+            .install_native_joint_activated_open(
+                &database,
+                &receipt,
+                actual.lease.try_frozen()?,
+                reuse_protected_closed_lineage,
+            );
+        traced(if installed.is_ok() {
+            "activated open installed"
+        } else {
+            "activated open installation refused"
+        });
+        installed?;
         #[cfg(test)]
         trace.complete();
         Ok(receipt)
@@ -808,13 +1051,24 @@ impl ClusterDataNodeService {
         parent.check()?;
         admission.require_publication_service_entry(self)?;
         let database = checked_database_read(&self.db, &self.storage_policy)?;
-        actual.require_original_phase_owner(&database, &self.range_writes)?;
+        // The protected remote publisher makes no mutation before the exact
+        // original owner is proved under its native journal. On recovery it
+        // also requires that proof before returning the existing bridge.
+        // Both run under this same service and database guard.
+        let protected_remote = admission.is_protected_remote_publication();
+        if protected_remote {
+            actual.require_phase_writer_lifetime(&actual.writer_domain.phase_owner())?;
+        } else {
+            actual.require_original_phase_owner(&database, &self.range_writes)?;
+        }
         self.require_native_catalog_database(&database)?;
-        actual.writer_domain.require_current(
-            &database,
-            &self.range_writes,
-            admission.data().activation_range(),
-        )?;
+        if !protected_remote {
+            actual.writer_domain.require_current(
+                &database,
+                &self.range_writes,
+                admission.data().activation_range(),
+            )?;
+        }
         if actual.prepared.local_node_id() != &self.node_id {
             return Err(data_error(
                 "joint native bridge publishes on another actual service",

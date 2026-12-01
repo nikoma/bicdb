@@ -306,27 +306,34 @@ impl ClusterDataNodeService {
         frozen: &FrozenRangeMutationPermit,
         admission: &crate::distribution_range_handoff::NativeJointReleaseAdmission,
     ) -> Result<()> {
-        self.require_fresh_joint_image_materialization(image, frozen, admission)
+        self.require_fresh_native_joint_release(
+            admission,
+            super::NativeJointReleaseOwnerView::Frozen(frozen),
+        )?;
+        self.require_fresh_joint_image_binding(image, frozen, admission)
     }
     #[cfg(feature = "tls-replication")]
-    pub(crate) fn require_fresh_registered_joint_image_release(
+    pub(crate) fn require_fresh_registered_joint_image_binding(
         &self,
         image: &Arc<crate::distribution_native_host::NativeRegisteredRemoteJointTarget>,
         frozen: &FrozenRangeMutationPermit,
         admission: &crate::distribution_range_handoff::NativeJointReleaseAdmission,
     ) -> Result<()> {
-        self.require_fresh_joint_image_materialization(image, frozen, admission)
+        if !admission.is_protected_remote_release() {
+            self.require_fresh_native_joint_release(
+                admission,
+                super::NativeJointReleaseOwnerView::Frozen(frozen),
+            )?;
+        }
+        self.require_fresh_joint_image_binding(image, frozen, admission)
     }
-    fn require_fresh_joint_image_materialization(
+    fn require_fresh_joint_image_binding(
         &self,
         image: &dyn NativeJointImageMaterialization,
         frozen: &FrozenRangeMutationPermit,
         admission: &crate::distribution_range_handoff::NativeJointReleaseAdmission,
     ) -> Result<()> {
-        self.require_fresh_native_joint_release(
-            admission,
-            super::NativeJointReleaseOwnerView::Frozen(frozen),
-        )?;
+        admission.require_live()?;
         let database = checked_database_read(&self.db, &self.storage_policy)?;
         image.require_materialized_fact_current(&database, &self.range_writes, frozen)?;
         let base = image.base();

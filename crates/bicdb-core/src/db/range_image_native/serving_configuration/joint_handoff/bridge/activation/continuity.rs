@@ -7,8 +7,38 @@ pub(crate) struct NativeJointHistoricalCutScope<'a> {
     journal: NativeJointScopeJournal<'a>,
     contract: SourceRangeImageLineage,
     pending: Option<(u64, String)>,
+    #[cfg(feature = "tls-replication")]
+    closed_decision: Option<NativeJointDecisionReceipt>,
 }
 impl NativeJointServingBridgeReceipt {
+    /// A fresh remote release observation of a dropped owner may contend
+    /// with a live append. Check actual range mutation admission again under
+    /// the journal before reading history, so an observer cannot hold the
+    /// journal through an already admitted append's WAL materialization.
+    pub(crate) fn released_observation_cut_scope<'a>(
+        &'a self,
+        database: &'a BicDb,
+    ) -> Result<(
+        NativeJointHistoricalCutScope<'a>,
+        crate::distribution_range_mutation::NativeRangeReadStamp,
+    )> {
+        let stamp = database
+            .range_mutation_gate()
+            .observe_native_read_stamp(self.record.prepared.range_id)
+            .map_err(|error| invalid(format!("released joint observation is busy: {error}")))?;
+        let journal = database.try_native_image_journal()?;
+        stamp
+            .require_current()
+            .map_err(|error| invalid(format!("released joint observation is busy: {error}")))?;
+        let cut = self
+            .historical_cut_scope_with_journal(database, NativeJointScopeJournal::Owned(journal))?;
+        Ok((cut, stamp))
+    }
+
+    pub(crate) fn uses_protected_release_observation(&self) -> bool {
+        self.native.metadata_initialization_version() == 1
+    }
+
     pub(crate) fn historical_cut_scope<'a>(
         &'a self,
         database: &'a BicDb,
@@ -37,7 +67,7 @@ impl NativeJointServingBridgeReceipt {
         // pending. The immutable old-cut membership/anchor is still verified.
         let contract =
             database.native_range_source_lineage_contract(self.record.prepared.range_id)?;
-        self.record.require_actual_anchor(
+        let _decision = self.record.require_actual_anchor(
             database,
             &self.native,
             &contract.birth,
@@ -72,10 +102,56 @@ impl NativeJointServingBridgeReceipt {
             journal,
             contract,
             pending,
+            #[cfg(feature = "tls-replication")]
+            closed_decision: Some(_decision),
         })
     }
 }
 impl NativeJointHistoricalCutScope<'_> {
+    /// A fresh release frame still requires the strict current bridge point.
+    /// Reuse the contract and pointer/archive already verified by this journal.
+    pub(crate) fn require_current_release_frame_point(&self) -> Result<()> {
+        self.journal.require_database(self.database)?;
+        if self.pending.is_some() {
+            return Err(invalid(
+                "unfinished native command; source range image unavailable",
+            ));
+        }
+        self.database.check_recovery_state()?;
+        self.native
+            .record
+            .require_materialized_point(&self.contract)
+    }
+    #[cfg(feature = "tls-replication")]
+    pub(crate) fn take_closed_writer_decision(&mut self) -> Result<NativeJointDecisionReceipt> {
+        self.journal.require_database(self.database)?;
+        self.closed_decision
+            .take()
+            .ok_or_else(|| invalid("historical scope decision receipt already taken"))
+    }
+
+    /// A CLOSED writer needs the strict no-pending lineage. The historical
+    /// contract is reusable only while this same journal proves that condition.
+    #[cfg(feature = "tls-replication")]
+    pub(in crate::db::range_image_native) fn closed_writer_lineage(
+        &self,
+        database: &BicDb,
+        native: &NativeRecoveryAdmission,
+        decision: &NativeJointDecisionData,
+        local_decision_sha256: &str,
+    ) -> Result<&SourceRangeImageLineage> {
+        self.journal.require_database(database)?;
+        if !std::ptr::eq(database, self.database) || self.pending.is_some() {
+            return Err(invalid(
+                "historical scope lacks a strict locked CLOSED writer point",
+            ));
+        }
+        self.native
+            .require_closed_writer_binding(native, decision, local_decision_sha256)?;
+        database.check_recovery_state()?;
+        Ok(&self.contract)
+    }
+
     /// Actual certified CONTRACT position only; pending physical data can be
     /// ahead, so this is never a current row-read/visibility permission.
     pub(crate) fn certified_contract_index(&self) -> u64 {

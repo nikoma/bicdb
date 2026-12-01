@@ -852,7 +852,12 @@ impl RangeRecoveryRuntime {
         let token = token.child_with_deadline(role.deadline());
         // This cannot create/refresh a durable fence; the service below must
         // find the exact already-persisted session and native DB incarnation.
-        {
+        let frozen = if matches!(
+            scope.purpose,
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            self.source_capture_freeze(scope)?
+        } else {
             let service = loop {
                 token.check()?;
                 if let Some(service) = self.service.try_lock_for(LATCH_POLL) {
@@ -860,8 +865,9 @@ impl RangeRecoveryRuntime {
                 }
             };
             service.require_persisted_recovery_scope(scope)?;
-        }
-        let frozen = self.frozen(scope, &token, false)?;
+            drop(service);
+            self.frozen(scope, &token, false)?
+        };
         let service = loop {
             token.check()?;
             if let Some(service) = self.service.try_lock_for(LATCH_POLL) {
@@ -1121,6 +1127,38 @@ impl RangeRecoveryRuntime {
         );
         Ok(frozen)
     }
+    fn preflight_recovery_with_retained_frozen(
+        &self,
+        service: &ClusterDataNodeService,
+        role: &RecoveryRoleAdmission,
+        scope: &RecoveryFenceScope,
+        token: &CancellationToken,
+    ) -> Result<()> {
+        if matches!(
+            scope.purpose,
+            MetadataRecoveryRolePurpose::CurrentJointRecovery { .. }
+        ) {
+            let frozen = self
+                .sessions
+                .try_lock()
+                .ok_or_else(|| invalid("receiver recovery session busy during fence preflight"))?
+                .current
+                .get(&scope.range_id)
+                .filter(|session| session.scope.same_session(scope))
+                .and_then(|session| session.frozen.clone());
+            if let Some(frozen) = frozen.as_deref() {
+                self.gate
+                    .validate_quiescent_frozen(scope.range_id, frozen)?;
+                return service.preflight_native_recovery_with_frozen(
+                    role,
+                    scope,
+                    Some(frozen),
+                    token,
+                );
+            }
+        }
+        service.preflight_native_recovery(role, scope, token)
+    }
     pub(crate) fn fence_epoch(
         &self,
         initiator: &MetadataReadParticipant,
@@ -1228,7 +1266,7 @@ impl RangeRecoveryRuntime {
             #[cfg(test)]
             crate::distribution_range_recovery::fence_trace::mark("service-preflight-begin");
             // FENCE_TRACE_END
-            service.preflight_native_recovery(&role, scope, &token)?;
+            self.preflight_recovery_with_retained_frozen(&service, &role, scope, &token)?;
             // FENCE_TRACE_BEGIN
             #[cfg(test)]
             crate::distribution_range_recovery::fence_trace::mark("service-preflight-ok");

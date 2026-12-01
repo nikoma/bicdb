@@ -4,6 +4,7 @@
 use super::*;
 mod continuity;
 mod recovery;
+mod recovery_intent;
 use crate::distribution_range_handoff::{
     NativeJointActivationAdmission, NativeJointDecisionData, NativeJointPreparedServingVoteData,
 };
@@ -100,18 +101,22 @@ impl NativeJointServingBridgeRecord {
         &self,
         database: &BicDb,
         native: &NativeRecoveryAdmission,
-    ) -> Result<SourceRangeImageLineage> {
+    ) -> Result<(SourceRangeImageLineage, NativeJointDecisionReceipt)> {
         let actual = database.current_native_range_source_lineage(self.prepared.range_id)?;
-        self.require_actual_point_from_lineage(database, native, &actual)?;
-        Ok(actual)
+        let decision = self.require_actual_point_from_lineage(database, native, &actual)?;
+        Ok((actual, decision))
     }
     fn require_actual_point_from_lineage(
         &self,
         database: &BicDb,
         native: &NativeRecoveryAdmission,
         actual: &SourceRangeImageLineage,
-    ) -> Result<()> {
-        self.require_actual_anchor(database, native, &actual.birth, &actual.base)?;
+    ) -> Result<NativeJointDecisionReceipt> {
+        let decision = self.require_actual_anchor(database, native, &actual.birth, &actual.base)?;
+        self.require_materialized_point(actual)?;
+        Ok(decision)
+    }
+    fn require_materialized_point(&self, actual: &SourceRangeImageLineage) -> Result<()> {
         if actual.range_index() < self.prepared.range_index
             || actual.actual_local_visibility_sequence()
                 < self.prepared.actual_local_visibility_sequence
@@ -134,7 +139,7 @@ impl NativeJointServingBridgeRecord {
         native: &NativeRecoveryAdmission,
         birth: &NativeDatabaseBirth,
         base: &NativeRangeBaseBinding,
-    ) -> Result<()> {
+    ) -> Result<NativeJointDecisionReceipt> {
         native.require_current(database)?;
         self.decision.require_actual_native(native)?;
         if native.birth_id() != self.prepared.birth_id
@@ -205,7 +210,7 @@ impl NativeJointServingBridgeRecord {
                 "joint bridge actual preparation pointer/archive changed",
             ));
         }
-        Ok(())
+        Ok(decision)
     }
 }
 
@@ -366,7 +371,59 @@ pub(crate) struct NativeJointBridgeReadScope<'a> {
     journal: NativeJointScopeJournal<'a>,
     lineage: NativeJointScopeLineage<'a>,
 }
+#[cfg(feature = "tls-replication")]
+impl NativeJointServingBridgeReceipt {
+    fn require_closed_writer_binding(
+        &self,
+        native: &NativeRecoveryAdmission,
+        decision: &NativeJointDecisionData,
+        local_decision_sha256: &str,
+    ) -> Result<()> {
+        let bridge_native = &self.native;
+        if self.data() != decision
+            || self.record.prepared.local_decision_sha256 != local_decision_sha256
+            || native.database_incarnation() != bridge_native.database_incarnation()
+            || native.cluster_id() != bridge_native.cluster_id()
+            || native.bootstrap_id() != bridge_native.bootstrap_id()
+            || native.local_node_id() != bridge_native.local_node_id()
+            || native.local_member_incarnation() != bridge_native.local_member_incarnation()
+            || native.birth_id() != bridge_native.birth_id()
+            || native.birth_sha256() != bridge_native.birth_sha256()
+            || native.abort_protocol_version() != bridge_native.abort_protocol_version()
+            || native.writer_enforcement_version() != bridge_native.writer_enforcement_version()
+            || native.metadata_initialization_version()
+                != bridge_native.metadata_initialization_version()
+            || native.restore_activation() != bridge_native.restore_activation()
+        {
+            return Err(invalid(
+                "joint bridge scope changed CLOSED writer decision/native point",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl NativeJointBridgeReadScope<'_> {
+    /// The journal already validated this member's decision CURRENT, archive,
+    /// provenance and lineage. A CLOSED audit may borrow that exact point
+    /// while it independently proves its own audit, metadata Store and prefix.
+    #[cfg(feature = "tls-replication")]
+    pub(in crate::db::range_image_native) fn closed_writer_lineage(
+        &self,
+        database: &BicDb,
+        native: &NativeRecoveryAdmission,
+        decision: &NativeJointDecisionData,
+        local_decision_sha256: &str,
+    ) -> Result<&SourceRangeImageLineage> {
+        self.journal.require_database(database)?;
+        if !std::ptr::eq(database, self.database) {
+            return Err(invalid("joint open scope substituted actual database"));
+        }
+        self.native
+            .require_closed_writer_binding(native, decision, local_decision_sha256)?;
+        Ok(&self.lineage)
+    }
+
     pub(crate) fn current_range_index(&self) -> u64 {
         self.lineage.range_index()
     }
@@ -482,17 +539,27 @@ impl NativeJointServingBridgeReceipt {
         &'a self,
         database: &'a BicDb,
     ) -> Result<NativeJointBridgeReadScope<'a>> {
+        self.current_read_scope_and_decision(database)
+            .map(|(scope, _)| scope)
+    }
+
+    pub(crate) fn current_read_scope_and_decision<'a>(
+        &'a self,
+        database: &'a BicDb,
+    ) -> Result<(NativeJointBridgeReadScope<'a>, NativeJointDecisionReceipt)> {
         let journal = database.try_native_image_journal()?;
-        // Validate the exact receipt, current pointer/archive and materialized
-        // anchor ONCE under this same retained journal. The returned lineage
-        // is that actual validated read, never a second unlocked observation.
-        let lineage = self.require_current_lineage(database)?;
-        Ok(NativeJointBridgeReadScope {
-            database,
-            native: self,
-            journal: NativeJointScopeJournal::Owned(journal),
-            lineage: NativeJointScopeLineage::Owned(lineage),
-        })
+        // The returned receipt and lineage are the actual validated point,
+        // with the native journal held through the caller's local checks.
+        let (lineage, decision) = self.require_current_lineage(database)?;
+        Ok((
+            NativeJointBridgeReadScope {
+                database,
+                native: self,
+                journal: NativeJointScopeJournal::Owned(journal),
+                lineage: NativeJointScopeLineage::Owned(lineage),
+            },
+            decision,
+        ))
     }
     // Only the actual completion scope supplies this journal + validated
     // lineage. The private enum cannot be constructed by another module.
@@ -635,11 +702,14 @@ impl NativeJointServingBridgeReceipt {
     // Private read reuse only. A borrowed scope acquires its journal BEFORE
     // calling this and keeps it through all local validation; the ordinary
     // currentness API above discards the lineage and returns no scoped grant.
-    fn require_current_lineage(&self, database: &BicDb) -> Result<SourceRangeImageLineage> {
+    fn require_current_lineage(
+        &self,
+        database: &BicDb,
+    ) -> Result<(SourceRangeImageLineage, NativeJointDecisionReceipt)> {
         self.record.validate()?;
-        let lineage = self.record.require_actual_point(database, &self.native)?;
+        let actual = self.record.require_actual_point(database, &self.native)?;
         self.require_pointer_archive(database)?;
-        Ok(lineage)
+        Ok(actual)
     }
     fn require_pointer_archive(&self, database: &BicDb) -> Result<()> {
         let range = self.record.prepared.range_id;
@@ -977,10 +1047,19 @@ impl BicDb {
         let scope =
             prepared.publication_read_scope(self, store, original, catalogue, image, frozen)?;
         traced("publication read scope");
-        admission.require_local_publication_scope(&scope, store)?;
-        admission
-            .committed()
-            .require_native_publication_metadata(self, store)?;
+        // Check for an existing bridge under the same journal that governs
+        // the write. A missing bridge grants nothing. The controlled pre-WAL
+        // boundary below still runs the complete local and MStore checks.
+        let early_existing = admission
+            .has_protected_remote_publication_window()
+            .then(|| scope.actual_existing_bridge())
+            .transpose()?;
+        if !matches!(&early_existing, Some(None)) {
+            admission.require_local_publication_scope(&scope, store)?;
+            admission
+                .committed()
+                .require_native_publication_metadata(self, store)?;
+        }
         if !self.config.fsync || !format::native_joint_data_handoff_active(self.data_path())? {
             return Err(invalid(
                 "scoped native joint publication requires actual fsync/reader fence",
@@ -988,7 +1067,10 @@ impl BicDb {
         }
         traced("local scope and metadata");
         let (term, index, context) = admission.committed().metadata_anchor();
-        let existing = scope.actual_existing_bridge()?;
+        let existing = match early_existing {
+            Some(existing) => existing,
+            None => scope.actual_existing_bridge()?,
+        };
         let recovered = existing.is_some();
         if !recovered {
             // A recovery-only admission never writes.

@@ -5,7 +5,9 @@ use crate::db::{
     NativeWriterServingDomainPublication,
 };
 use crate::distribution_data::NativeJointServingLease;
-use crate::distribution_range_consensus::RangeWriteCoordinator;
+use crate::distribution_range_consensus::{
+    NativeJointCatalogueActivationFact, RangeWriteCoordinator,
+};
 use crate::distribution_range_handoff::NativeJointServingPolicyAdmission;
 
 #[derive(Default)]
@@ -40,6 +42,20 @@ impl NativeHostWriterDataDomains {
             .get(&range)
             .is_some_and(|attempt| attempt.verified())
     }
+    pub(super) fn require_retained_serving_current(
+        &self,
+        range: crate::RangeId,
+        checksum_sha256: &str,
+        generation: Uuid,
+        activation: &NativeJointCatalogueActivationFact,
+        token: &CancellationToken,
+    ) -> Result<()> {
+        self.serving
+            .get(&range)
+            .ok_or_else(|| invalid("writer DATA retained Serving attempt absent"))?
+            .require_retained_publication_current(checksum_sha256, generation, activation, token)
+    }
+
     pub(super) fn unresolved(&self) -> bool {
         self.closed.values().any(|a| a.publication_unresolved())
             || self.serving.values().any(|a| a.publication_unresolved())
@@ -78,6 +94,25 @@ impl NativeHostWriterDataDomains {
         admission: &NativeJointServingPolicyAdmission,
         policy: &NativeWriterDataDomainPolicy,
     ) -> Result<()> {
+        self.serving_attempt(range, admission)?
+            .advance(admission, policy)
+    }
+
+    pub(super) fn advance_serving_with_first_window(
+        &mut self,
+        range: crate::RangeId,
+        admission: &NativeJointServingPolicyAdmission,
+        policy: &NativeWriterDataDomainPolicy,
+    ) -> Result<Option<String>> {
+        self.serving_attempt(range, admission)?
+            .advance_with_first_window(admission, policy)
+    }
+
+    fn serving_attempt(
+        &mut self,
+        range: crate::RangeId,
+        admission: &NativeJointServingPolicyAdmission,
+    ) -> Result<&mut NativeWriterServingDomainPublication> {
         if admission.data().old_range().id != range {
             return Err(invalid(
                 "writer DATA Serving admission changed selected range",
@@ -88,10 +123,7 @@ impl NativeHostWriterDataDomains {
             // Retained by the original host BEFORE the first native write.
             self.serving.insert(range, attempt);
         }
-        self.serving
-            .get_mut(&range)
-            .unwrap()
-            .advance(admission, policy)
+        Ok(self.serving.get_mut(&range).unwrap())
     }
 }
 

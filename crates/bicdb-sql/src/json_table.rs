@@ -15,6 +15,10 @@ use sqlparser::ast::{
 };
 use std::ops::ControlFlow;
 
+mod authored_paths;
+pub(crate) use authored_paths::lower as lower_authored_paths;
+use authored_paths::PathNames;
+
 fn quote_literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
@@ -232,8 +236,14 @@ fn json_table_subquery(
             let args = function_arg_list(function);
             let context = args
                 .first()
-                .map(|arg| (*arg).clone())
                 .ok_or_else(|| SqlError::InvalidSql("invalid JSON_TABLE clauses".into()))?;
+            // If PASSING or ON ERROR is present, the original three-arg
+            // compatibility pass put a second carrier around the path names.
+            let context = match path_names_carrier(context) {
+                Some((inner, _)) if args.len() == 3 => inner,
+                _ => context,
+            };
+            let context = context.clone();
             let vars = args
                 .get(1)
                 .map(|arg| arg.to_string())
@@ -270,31 +280,106 @@ fn json_table_subquery(
 
 const DUPLICATE_COLUMN_MESSAGE: &str = "duplicate JSON_TABLE column or path name: ";
 
-fn require_unique_columns(columns: &[JsonTableColumn], names: &mut BTreeSet<String>) -> Result<()> {
+fn normalized_identifier(name: &str, quoted: bool) -> String {
+    // Session SQL clips identifiers before parsing, while Describe may not.
+    let name = crate::identifier_truncation::clip(name);
+    if quoted {
+        name.to_string()
+    } else {
+        name.to_ascii_lowercase()
+    }
+}
+
+fn path_names_carrier(expr: &Expr) -> Option<(&Expr, PathNames)> {
+    let Expr::Function(function) = expr else {
+        return None;
+    };
+    if !object_name(&function.name).is_ok_and(|name| name == JT_ARGS_FUNCTION) {
+        return None;
+    }
+    let FunctionArguments::List(args) = &function.args else {
+        return None;
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(context)), _, _, FunctionArg::Unnamed(FunctionArgExpr::Expr(metadata))] =
+        args.args.as_slice()
+    else {
+        return None;
+    };
+    Some((context, PathNames::from_carrier(metadata)?))
+}
+
+fn path_names(json_expr: &Expr) -> Option<PathNames> {
+    if let Some((_, names)) = path_names_carrier(json_expr) {
+        return Some(names);
+    }
+    let Expr::Function(function) = json_expr else {
+        return None;
+    };
+    if !object_name(&function.name).is_ok_and(|name| name == JT_ARGS_FUNCTION) {
+        return None;
+    }
+    let args = function_arg_list(function);
+    if args.len() == 3 {
+        path_names_carrier(args.first()?).map(|(_, names)| names)
+    } else {
+        None
+    }
+}
+
+fn insert_name(names: &mut BTreeSet<String>, name: String) -> Result<()> {
+    if !names.insert(name.clone()) {
+        return Err(SqlError::data_exception(
+            "42712",
+            format!("{DUPLICATE_COLUMN_MESSAGE}{name}"),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+fn require_unique_columns(
+    columns: &[JsonTableColumn],
+    nested_aliases: &mut Option<std::vec::IntoIter<Option<String>>>,
+    names: &mut BTreeSet<String>,
+) -> Result<()> {
     for column in columns {
         let name = match column {
             JsonTableColumn::Named(column) => &column.name,
             JsonTableColumn::ForOrdinality(name) => name,
             JsonTableColumn::Nested(nested) => {
-                require_unique_columns(&nested.columns, names)?;
+                if let Some(aliases) = nested_aliases {
+                    let alias = aliases.next().ok_or_else(|| {
+                        SqlError::InvalidSql("invalid JSON_TABLE path names".into())
+                    })?;
+                    if let Some(alias) = alias {
+                        insert_name(names, alias)?;
+                    }
+                }
+                require_unique_columns(&nested.columns, nested_aliases, names)?;
                 continue;
             }
         };
-        // Session SQL already clips identifiers before parsing. Metadata
-        // inference can reach this visitor without that lexer preflight.
-        let clipped = crate::identifier_truncation::clip(&name.value);
-        let name = if name.quote_style.is_some() {
-            clipped.to_string()
-        } else {
-            clipped.to_ascii_lowercase()
-        };
-        if !names.insert(name.clone()) {
-            return Err(SqlError::data_exception(
-                "42712",
-                format!("{DUPLICATE_COLUMN_MESSAGE}{name}"),
-                None,
-            ));
-        }
+        insert_name(
+            names,
+            normalized_identifier(&name.value, name.quote_style.is_some()),
+        )?;
+    }
+    Ok(())
+}
+
+fn require_unique_path_and_column_names(
+    json_expr: &Expr,
+    columns: &[JsonTableColumn],
+) -> Result<()> {
+    let path_names = path_names(json_expr);
+    let mut names = BTreeSet::from([path_names
+        .as_ref()
+        .and_then(|paths| paths.root.clone())
+        .unwrap_or_else(|| "json_table_path_0".to_string())]);
+    let mut nested_aliases = path_names.map(|paths| paths.nested.into_iter());
+    require_unique_columns(columns, &mut nested_aliases, &mut names)?;
+    if nested_aliases.is_some_and(|mut aliases| aliases.next().is_some()) {
+        return Err(SqlError::InvalidSql("invalid JSON_TABLE path names".into()));
     }
     Ok(())
 }
@@ -313,11 +398,15 @@ pub(crate) fn validate_authored_columns(db: &BicDb, statements: &[Statement]) ->
         type Break = SqlError;
 
         fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<SqlError> {
-            if let TableFactor::JsonTable { columns, .. } = factor {
+            if let TableFactor::JsonTable {
+                json_expr, columns, ..
+            } = factor
+            {
                 match oracle::is_oracle_database(self.0) {
                     Ok(true) => {}
                     Ok(false) => {
-                        if let Err(error) = require_unique_columns(columns, &mut BTreeSet::new()) {
+                        if let Err(error) = require_unique_path_and_column_names(json_expr, columns)
+                        {
                             return ControlFlow::Break(error);
                         }
                     }

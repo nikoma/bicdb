@@ -252,6 +252,14 @@ fn parse_statements_with_session(
     let sql = recursive
         .as_ref()
         .map_or(sql, |lowered| lowered.sql.as_str());
+    let lowered_paths = match authored_db {
+        Some(db) => crate::json_table::lower_authored_paths(db, sql)?,
+        None => None,
+    };
+    if let Some(lowered) = &lowered_paths {
+        reject_oversized_sql(lowered)?;
+    }
+    let sql = lowered_paths.as_deref().unwrap_or(sql);
     let parse_sql = rewrite_postgres_parse_compat(sql);
     let sql_for_parse = parse_sql.as_deref().unwrap_or(sql);
     let conflict_targets = crate::conflict_inference::lower(sql_for_parse);

@@ -700,6 +700,84 @@ fn json_table_column_names_share_one_namespace() {
 }
 
 #[test]
+fn json_table_path_names_and_implicit_paths_match_postgres() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db =
+        BicDb::open_with_config(dir.path(), DbConfig::default().with_fsync(false)).unwrap();
+    let collisions = [
+        (
+            "SELECT * FROM JSON_TABLE(jsonb '[]', '$' AS a COLUMNS (b int, NESTED PATH '$' AS a COLUMNS (c int))) jt",
+            "a",
+        ),
+        (
+            "SELECT * FROM JSON_TABLE(jsonb '[]', '$' COLUMNS (b int, NESTED PATH '$' AS b COLUMNS (c int))) jt",
+            "b",
+        ),
+        (
+            "SELECT * FROM JSON_TABLE(jsonb '[]', '$' COLUMNS (NESTED PATH '$' AS a COLUMNS (b int), NESTED PATH '$' COLUMNS (NESTED PATH '$' AS a COLUMNS (c int)))) jt",
+            "a",
+        ),
+        (
+            "SELECT * FROM JSON_TABLE(jsonb '[]', '$' COLUMNS (json_table_path_0 int PATH '$')) jt",
+            "json_table_path_0",
+        ),
+        (
+            r#"SELECT * FROM JSON_TABLE(jsonb '[]', '$' AS "A""B" COLUMNS (NESTED PATH '$' AS "A""B" COLUMNS (c int))) jt"#,
+            r#"A"B"#,
+        ),
+    ];
+    for (sql, name) in collisions {
+        let diagnostic = format!("duplicate JSON_TABLE column or path name: {name}");
+        let (state, message) = error(&mut SqlSession::new(&mut db), sql);
+        assert_eq!(state, "42712", "{sql}");
+        assert!(message.contains(&diagnostic), "{message}");
+
+        let describe = bicdb_sql::infer_query_result_columns_for_describe(&db, sql).unwrap_err();
+        assert_eq!(describe.sqlstate(), "42712", "{sql}");
+        assert!(describe.to_string().contains(&diagnostic), "{describe}");
+    }
+    let mut session = SqlSession::new(&mut db);
+    let distinct =
+        "SELECT * FROM JSON_TABLE(jsonb '[]', '$' AS a COLUMNS (b int, NESTED PATH '$' AS n_a COLUMNS (c int))) jt";
+    assert_eq!(rows(&mut session, distinct), strings(&[&["", ""]]));
+    let quotes = r#"SELECT * FROM JSON_TABLE(jsonb '{"a":1,"a\"b":"hit","n":[{"v": 7}]}', '$' AS "A" COLUMNS (A int, "a""b" text, NESTED PATH '$.n[*]' AS "N""P" COLUMNS (v int))) jt"#;
+    let result = session.execute(quotes).unwrap();
+    assert_eq!(result.columns, ["a", r#"a"b"#, "v"]);
+    assert_eq!(
+        result.rows,
+        [vec![
+            SqlValue::Int(1),
+            SqlValue::String("hit".into()),
+            SqlValue::Int(7)
+        ]]
+    );
+    let passing = r#"SELECT * FROM JSON_TABLE('[{"v":1},{"v":2}]'::jsonb, '$[*] ? (@.v > $lim)' AS r PASSING 1 AS lim COLUMNS (v int) ERROR ON ERROR)"#;
+    assert_eq!(rows(&mut session, passing), strings(&[&["2"]]));
+
+    let deeper = error(
+        &mut session,
+        "SELECT * FROM JSON_TABLE(jsonb '[]', '$' COLUMNS (NESTED PATH '$' AS a COLUMNS (b int), NESTED PATH '$' COLUMNS (NESTED PATH '$' AS other COLUMNS (c int)))) jt",
+    );
+    assert!(
+        deeper.1.contains("under sibling NESTED PATH clauses"),
+        "{deeper:?}"
+    );
+
+    // The generated name of an unnamed nested path is assigned only after
+    // duplicate checking, unlike the generated root name.
+    let generated = "SELECT * FROM JSON_TABLE(jsonb '[]', '$' AS root COLUMNS (json_table_path_0 int, NESTED PATH '$' COLUMNS (v int))) jt";
+    assert_eq!(rows(&mut session, generated), strings(&[&["", ""]]));
+    assert_eq!(
+        error(
+            &mut session,
+            "SELECT * FROM JSON_TABLE('[]', '$' AS select COLUMNS (v int))"
+        )
+        .0,
+        "42601"
+    );
+}
+
+#[test]
 fn datetime_special_values_zones_and_templates() {
     with_session(|s| {
         s.execute("SET timezone = 'America/Los_Angeles'").unwrap();
